@@ -270,11 +270,11 @@ pub struct VulkanBackend {
     set_layouts: [vk::DescriptorSetLayout; 2],
     pipe_layout: vk::PipelineLayout,
     dbx: ash::ext::descriptor_buffer::Device,
-    /// Descriptor sizes per set-0 binding, and the sampler descriptor size.
-    dsz: [u64; 7],
+    /// Descriptor sizes per set-0 family binding, and the sampler descriptor size.
+    dsz: [u64; 2],
     /// The null descriptor of each set-0 binding (made once in `null_fill`: a slot is nulled tens of
     /// thousands of times a frame, and each `vkGetDescriptorEXT` of the same constant cost a call).
-    null_blobs: [Blob; 7],
+    null_blobs: [Blob; 2],
     sampler_size: u64,
     boff: Vec<u64>,
     dbuf0: Buf,
@@ -679,21 +679,24 @@ impl VulkanBackend {
             let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
             d.instance.get_physical_device_properties2(d.phys, &mut p2);
+            // The two mutable bindings (layout.rs): each family takes its types' largest size.
             let dsz = [
-                props.sampled_image_descriptor_size as u64,
-                props.storage_image_descriptor_size as u64,
-                props.uniform_texel_buffer_descriptor_size as u64,
-                props.storage_texel_buffer_descriptor_size as u64,
-                props.storage_buffer_descriptor_size as u64,
-                props.storage_buffer_descriptor_size as u64,
-                props.uniform_buffer_descriptor_size as u64,
+                (props.sampled_image_descriptor_size.max(props.storage_image_descriptor_size)) as u64,
+                (props.uniform_texel_buffer_descriptor_size.max(props.storage_texel_buffer_descriptor_size).max(props.storage_buffer_descriptor_size).max(props.uniform_buffer_descriptor_size)) as u64,
             ];
             let sampler_size = props.sampler_descriptor_size as u64;
-            let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();
+            let boff: Vec<u64> = (0..2).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i as u32)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
             let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
+            // One line so a fault address decodes offline against these numbers (they are
+            // deterministic; cmdpool-fault.md "For the next occurrence").
+            eprintln!(
+                "vkback: descriptor buffers: heap slots {n}, layout size {size0:#x}, dsz {dsz:?}, boff {boff:?}, \
+                 dbuf0 {:#x}+{size0:#x}, dbuf1 {:#x}+{:#x}",
+                dbuf0.addr, dbuf1.addr, dbuf1.size,
+            );
             let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
@@ -716,7 +719,7 @@ impl VulkanBackend {
                 pipe_layout,
                 dbx,
                 dsz,
-                null_blobs: [Blob::new(0); 7],
+                null_blobs: [Blob::new(0); 2],
                 sampler_size,
                 boff,
                 dbuf0,
@@ -1013,12 +1016,12 @@ impl VulkanBackend {
         Ok(())
     }
 
-    /// Descriptor blobs (the GPU's own format) for the descriptor types we write.
-    fn img_blob(&self, binding: u32, view: vk::ImageView) -> Blob {
-        let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.dsz[1]) };
+    /// Descriptor blobs (the GPU's own format) for the descriptor types we write: one image
+    /// descriptor per slot (binding 0), either form serving the other's reads (`vk-mutprobe`).
+    fn img_blob(&self, srv: bool, view: vk::ImageView) -> Blob {
         let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
-        let mut out = Blob::new(sz);
-        let g = if binding == 0 { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_sampled_image: &info }) } else { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_storage_image: &info }) };
+        let mut out = Blob::new(self.dsz[0]);
+        let g = if srv { vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLED_IMAGE).data(vk::DescriptorDataEXT { p_sampled_image: &info }) } else { vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_IMAGE).data(vk::DescriptorDataEXT { p_storage_image: &info }) };
         unsafe { self.dbx.get_descriptor(&g, &mut out) };
         out
     }
@@ -1107,11 +1110,16 @@ impl VulkanBackend {
     /// instead of faulting the GPU; samplers start as a default sampler.
     fn null_fill(&mut self) -> Result<(), String> {
         let counts = layout::desc_counts(self.cfg.heap_slots);
-        for (b, &cnt) in counts.iter().enumerate() {
-            let blob = if b < 2 { self.img_blob(b as u32, vk::ImageView::null()) } else { self.buf_blob(b as u32, 0, 0, vk::Format::UNDEFINED) };
-            self.null_blobs[b] = blob;
-            self.fill_array(b as u32, cnt, &blob)?;
-        }
+        // The image family's null as the storage form: it serves the sampled fetch too
+        // (`vk-mutprobe`'s payload matrix), and it is the only form that is null for a
+        // storage op - with the sampled form the title hit its init assert a few seconds
+        // into its init compute (learnings descriptor-heap-array.md, 2026-12-02).
+        let img = self.img_blob(false, vk::ImageView::null());
+        self.null_blobs[0] = img;
+        self.fill_array(0, counts[0], &img)?;
+        let buf = self.buf_blob(descjob::BufTy::Storage, 0, 0, vk::Format::UNDEFINED);
+        self.null_blobs[1] = buf;
+        self.fill_array(1, counts[1], &buf)?;
         self.desc_ctx_reset();
         let s = self.make_sampler(None, false)?;
         let blob = self.sampler_blob(s);
@@ -1698,6 +1706,13 @@ impl VulkanBackend {
         let old1 = std::mem::replace(&mut self.dbuf1, b1);
         let olds = self.strides.replace(bs).unwrap();
         desccheck::set_bases(self.dbuf0.addr, self.dbuf1.addr);
+        // The final addresses shaders use; a fault address decodes against them (the line above, init).
+        eprintln!(
+            "vkback: descriptor buffers (direct): dbuf0 {:#x}+{:#x}, dbuf1 {:#x}+{:#x}, strides {:#x}+{:#x}",
+            self.dbuf0.addr, self.dbuf0.size,
+            self.dbuf1.addr, self.dbuf1.size,
+            self.strides.as_ref().map_or(0, |b| b.addr), self.strides.as_ref().map_or(0, |b| b.size),
+        );
         // Staged writes not flushed yet name the old buffers, which go now: they land in the new
         // ones (host-visible), in queue order. Without this they were copied into freed buffers at
         // the next op (a RADV segfault in vkCmdCopyBuffer, flatimpl 2026-11-29: the views over title

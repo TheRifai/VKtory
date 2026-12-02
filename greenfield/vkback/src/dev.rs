@@ -32,6 +32,9 @@ pub struct Dev {
     /// VK_KHR_present_id + VK_KHR_present_wait are enabled (umem's device): the presenter learns when each
     /// frame reached the display (`present::shown`, the display-interval trace).
     pub present_wait: bool,
+    /// VK_EXT_mutable_descriptor_type is enabled (`layout::make`'s one-array-per-family bindings need
+    /// it; `Dev::from_umem`'s device is umem's `full_features`, which enables every offered extension).
+    pub mutable: bool,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
     /// One sampler per distinct description, kept to the device's end (`layout::sampler`).
@@ -78,9 +81,13 @@ impl Dev {
             // Pipeline statistics and the compiled code of a pipeline (the offline cost tool, vk-xlcost):
             // RADV only keeps them for pipelines made with the capture flags, so the other tools pay nothing.
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+            // Mutable descriptor types (one array per family instead of one per type, layout.rs);
+            // the layout fails loudly without it.
+            let mut mutf = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
             let has_deriv = has_ext(&instance, phys, umem::KHR_COMPUTE_SHADER_DERIVATIVES);
+            let has_mut = has_ext(&instance, phys, ash::ext::mutable_descriptor_type::NAME);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -90,6 +97,9 @@ impl Dev {
             }
             if has_deriv {
                 f2 = f2.push_next(&mut deriv);
+            }
+            if has_mut {
+                f2 = f2.push_next(&mut mutf);
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // RADV reports primitiveFragmentShadingRateMeshShader on, but enabling it without
@@ -113,6 +123,9 @@ impl Dev {
             if has_deriv {
                 exts.push(umem::KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr());
             }
+            if has_mut {
+                exts.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+            }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
             let queue = dev.get_device_queue(family, 0);
@@ -126,7 +139,7 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, keep: None, samplers: Default::default() })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, mutable: has_mut && mutf.mutable_descriptor_type == vk::TRUE, keep: None, samplers: Default::default() })
         }
     }
 
@@ -172,7 +185,7 @@ impl Dev {
                 crate::fmt::D16S8_AS_D32.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), keep: Some(m), samplers: Default::default() })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), mutable: m.has_mutable(), keep: Some(m), samplers: Default::default() })
         }
     }
 

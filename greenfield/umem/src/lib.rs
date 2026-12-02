@@ -624,6 +624,10 @@ impl Memory {
                 if has(KHR_COMPUTE_SHADER_DERIVATIVES) { exts.push(KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr()); g2 = g2.push_next(&mut deriv); }
                 // The driver's account of a lost device (fault.rs).
                 if has(ash::ext::device_fault::NAME) { exts.push(ash::ext::device_fault::NAME.as_ptr()); g2 = g2.push_next(&mut fault); }
+                // Mutable descriptor types: vkback's descriptor layout makes one array per descriptor family
+                // instead of one per type (layout.rs), which needs the feature.
+                let mut mutf = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+                if has(ash::ext::mutable_descriptor_type::NAME) { exts.push(ash::ext::mutable_descriptor_type::NAME.as_ptr()); g2 = g2.push_next(&mut mutf); }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -744,6 +748,19 @@ impl Memory {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
             unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
             f.custom_border_colors == vk::TRUE && f.custom_border_color_without_format == vk::TRUE
+        }
+    }
+
+    /// VK_EXT_mutable_descriptor_type enabled (full_features and offered and supported):
+    /// vkback's one-array-per-family descriptor layout needs it (layout.rs).
+    pub fn has_mutable(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::mutable_descriptor_type::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.mutable_descriptor_type == vk::TRUE
         }
     }
 

@@ -411,7 +411,6 @@ impl VulkanBackend {
             self.write_null_slot(index);
             return Exit::Final("the words name a view record without a description");
         };
-        let binding = if srv { 0 } else { 1 };
         if resource != 0 && !self.images.contains_key(&resource) && self.lazy.contains_key(&resource) {
             match self.ensure_image_or(resource, !self.index_slots) {
                 residency::Ensured::Made => {}
@@ -542,8 +541,8 @@ impl VulkanBackend {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
-                let blob = self.img_blob(binding, view);
-                self.queue_desc(binding, index, &blob);
+                let blob = self.img_blob(srv, view);
+                self.queue_desc(0, index, &blob);
                 self.show_image(index, im);
                 self.slot_flags.set(index, slotcache::FLAG_IMAGE);
                 if self.placed_keys.contains_key(&resource) || self.evictable(resource) {

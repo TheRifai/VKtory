@@ -14,9 +14,15 @@
 #include <string>
 #include <vector>
 
-// Descriptor-heap layout (identical bindings would be used by a VK_EXT_descriptor_buffer / descriptor_heap backend).
+// Descriptor-heap layout: set 0 is two VK_DESCRIPTOR_TYPE_MUTABLE_EXT bindings, one array per
+// descriptor family (layout.rs; vkd3d-proton's VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED with the
+// texel buffers in the buffer family, issue #57). The probe `vk-mutprobe` proved one mutable slot
+// holds one descriptor that serves every kind of its family, so the image kinds share binding 0 and
+// the buffer kinds (both texel types, SSBO, UBO) share binding 1 - differently typed variables on
+// one set/binding are valid descriptor aliasing (tests/alias_binding.rs). Set 3's meta bindings keep
+// their own numbers.
 enum : unsigned {
-	SET_RES = 0, B_SAMPLED = 0, B_STORAGE_IMG = 1, B_UTB = 2, B_STB = 3, B_SSBO_RO = 4, B_SSBO_RW = 5, B_UBO = 6,
+	SET_RES = 0, B_SAMPLED = 0, B_STORAGE_IMG = 0, B_UTB = 1, B_STB = 1, B_SSBO_RO = 1, B_SSBO_RW = 1, B_UBO = 1,
 	SET_SAMPLER = 1,   // binding 0: sampler heap
 	SET_STATIC = 2,    // binding n: static sampler s<n> (space 0)
 	SET_META = 3,      // 0: raw heap view (RO SSBO), 1: heap size UBO
@@ -77,10 +83,10 @@ static dxil_spv_bool srv_cb(void *u, const dxil_spv_d3d_binding *b, dxil_spv_srv
 	case DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER:
 		heap_bind(&v, SET_RES, B_UTB, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER); break;
 	case DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE:
-		// Set 0 declares bindings 0-6 only; a heap RTAS handle would name a binding the pipeline
+		// Set 0 declares bindings 0-1 only; a heap RTAS handle would name a binding the pipeline
 		// layout lacks. No translated program uses one today (the title walks its BVH as buffers
 		// and structure views are nulled). Fail loudly instead of emitting an invalid binding
-		// (rule 32, issue #71); this also keeps the table complete for the one-array port (#57).
+		// (rule 32, issue #71); this also keeps the table complete for the two-family port (#57).
 		fail(c, "heap RTAS (no binding)", b); break;
 	default: heap_bind(&v, SET_RES, B_SAMPLED, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY); break;
 	}

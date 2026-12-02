@@ -237,15 +237,12 @@ impl VulkanBackend {
             },
             || format!("{:#x} len {}", key.addr, key.len),
         );
-        // The bindings `write_buffer` gives each kind, and its raw twin's (`write_twin`).
-        let writes: &[(u32, u32)] = match key.kind {
-            ExactKind::Shader => &[(4, index), (4, index + crate::RAW_TWIN)],
-            ExactKind::Unordered => &[(5, index), (4, index), (4, index + crate::RAW_TWIN), (5, index + crate::RAW_TWIN)],
-            ExactKind::Constant => &[(6, index), (4, index + crate::RAW_TWIN)],
-        };
-        for &(b, i) in writes {
-            let blob = self.buf_blob(b, at, key.bytes(), vk::Format::UNDEFINED);
-            self.queue_desc(b, i, &blob);
+        // The buffer family's one array: the storage form at the slot and its raw twin's
+        // (`write_buffer`, `write_twin`); one storage descriptor serves every access kind of the
+        // family (`vk-mutprobe`'s payload matrix).
+        for i in [index, index + crate::RAW_TWIN] {
+            let blob = self.buf_blob(crate::descjob::BufTy::Storage, at, key.bytes(), vk::Format::UNDEFINED);
+            self.queue_desc(1, i, &blob);
         }
         self.exact.read(index);
     }
@@ -256,9 +253,9 @@ impl VulkanBackend {
         let Some((key, off)) = self.exact.home_of(index) else { return };
         let Some((vf, _)) = crate::fmt::dxgi(format, false) else { return };
         let at = self.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
-        let binding = if srv { 2 } else { 3 };
-        let blob = self.buf_blob(binding, at, key.len, vf);
-        self.queue_desc(binding, index, &blob);
+        let ty = if srv { crate::descjob::BufTy::UniformTexel } else { crate::descjob::BufTy::StorageTexel };
+        let blob = self.buf_blob(ty, at, key.len, vf);
+        self.queue_desc(1, index, &blob);
     }
 
     /// Before an op (`pre_op`): the homes of the slots read for it are copied from title memory,
