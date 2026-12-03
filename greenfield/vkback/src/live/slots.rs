@@ -148,11 +148,19 @@ impl Live {
                 line.truncate(400);
                 let _ = writeln!(t, "{line}");
             }
+            let unchanged = tracing && self.slot_cache.holds(r.addr, r.words);
+            // In a list the op reads what is written below, not what the slot showed until now: that part
+            // of the read follows the write (a twin's first op was not seen as writing it, twin.rs).
+            let after = !index_slots && !unchanged;
             match known_index {
+                _ if after => {
+                    crate::tlcap::slot_read(r.addr);
+                    self.be.slot_read_noted(r.addr);
+                }
                 Some(index) => self.be.slot_read_at_index(r.addr, index),
                 None => self.be.slot_read_at(r.addr),
             }
-            if tracing && self.slot_cache.holds(r.addr, r.words) {
+            if unchanged {
                 continue;
             }
             // Cached: slots that resolved, and slots whose words are no view at all (`NotAView`: the tag alone
@@ -204,6 +212,12 @@ impl Live {
                 }
             }
             self.be.write_slot_uncounted_at(r.addr, known_index, r.words, resolved);
+            if after {
+                self.be.slot_shown_read(r.addr);
+                if let Some(index) = known_index {
+                    self.be.twin_slot_new(index);
+                }
+            }
             written += 1;
             self.forget_slots();
         }

@@ -106,11 +106,24 @@ impl VulkanBackend {
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
     #[inline]
     pub fn slot_read_at(&mut self, addr: u64) {
-        self.arena.held_read(addr);
         crate::tlcap::slot_read(addr);
+        self.slot_read_noted(addr);
+        self.slot_shown_read(addr);
+    }
+
+    /// The part of `slot_read_at` that is about the slot, whatever it shows.
+    #[inline]
+    pub(crate) fn slot_read_noted(&mut self, addr: u64) {
+        self.arena.held_read(addr);
         if self.precise && !self.direct {
             self.cur_reads.insert(addr);
         }
+    }
+
+    /// The part of `slot_read_at` that is about what the slot shows: after the write when the read
+    /// brings new words, since the op reads those.
+    #[inline]
+    pub(crate) fn slot_shown_read(&mut self, addr: u64) {
         if self.twins.is_empty() && self.exact.is_empty() && self.texback.slots_empty() {
             return;
         }
@@ -125,10 +138,7 @@ impl VulkanBackend {
     /// [`VulkanBackend::slot_read_at`] with a precomputed primary-heap `index`.
     #[inline]
     pub fn slot_read_at_index(&mut self, addr: u64, index: u32) {
-        self.arena.held_read(addr);
-        if self.precise && !self.direct {
-            self.cur_reads.insert(addr);
-        }
+        self.slot_read_noted(addr);
         if self.twins.is_empty() && self.exact.is_empty() && self.texback.slots_empty() {
             return;
         }
@@ -521,6 +531,11 @@ impl VulkanBackend {
                     self.write_null_slot(index);
                     return Exit::Final("the device cannot store to the view's format, or the image was made without storage usage (noted in uav_key)");
                 };
+                if depth {
+                    // Whether it has a twin yet or not: the twin comes with the first unordered view.
+                    self.depth_slots.insert(index, resource);
+                    self.slot_flags.set(index, slotcache::FLAG_HOOK);
+                }
                 self.view_for(key, depth)
             }
         };
@@ -638,6 +653,7 @@ impl VulkanBackend {
         let prev = self.slot_flags.take_bits(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER);
         if (prev & slotcache::FLAG_HOOK) != 0 || oob {
             self.twin_slots.remove(&index);
+            self.depth_slots.remove(&index);
             self.texback_slot(index, None);
             self.exact.detach(index, self.serial + 1);
         }
@@ -682,9 +698,6 @@ impl VulkanBackend {
                 self.slot_img.resize(index as usize + 1, 0);
             }
             self.slot_img[index as usize] = id;
-            if !self.twins.is_empty() && self.has_twin(id) {
-                self.slot_flags.set(index, slotcache::FLAG_HOOK);
-            }
             let n = self.naming.entry(id).or_insert(0);
             *n += 1;
             let naming = *n as usize;
