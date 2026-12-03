@@ -100,3 +100,30 @@ Asks (rule 32, if the walker quality is pursued next): the xlcost input assets (
 the title's shader containers for `greenfield/tools/xlcost/run.sh`'s `ALL`, and the console
 ISA dumps for rank.md's console counts) live in the maintainer's scratch; and how RGP
 captures are read on this project (the tool is Windows-only).
+
+## The title-thread hotspot identified: Wine's memory query scan (2026-12-03, later same day)
+
+perf named `get_vprot_range_size` at ~27 % of title-main. Neither our sources nor the title's
+own binary contain that name - it is **Wine's ntdll.so** (GE-Proton's unix side): the
+virtual-protection range scan behind `NtQueryVirtualMemory`/`VirtualQueryEx`. The chain:
+
+- the title imports `XMemVirtualQuery`, `XMemGetWorkingSetStatistics` and, directly,
+  `VirtualQueryEx`;
+- our HLE implements the X-Apis by forwarding: `XMemVirtualQuery` calls Wine's
+  `VirtualQueryEx(process, ...)` (`crates/victory-hle/src/modules/xmem.rs:303`),
+  `XMemGetWorkingSetStatistics` similarly (`xmem.rs:2396`; TASKS already suspects it
+  over-reports ~2x), and `cpuprobe.rs:111` uses `VirtualQuery` too;
+- Wine answers by scanning its page-protection ranges (`get_vprot_range_size`), which is
+  O(mapped ranges) per query - and the title asks constantly: the scan is ~27 % of the
+  title-main thread (~13 ms a frame of the ~50 ms title wall).
+
+**Lever (ours): answer the memory queries from our own bookkeeping.** umem knows every title
+mapping (base, size, state, protection) - `XMemVirtualQuery` and `XMemGetWorkingSetStatistics`
+can be computed from umem state without Wine, and the working-set numbers stop being a Wine
+guess (the over-report suspicion included). Direct `VirtualQueryEx` calls from the title
+would still hit Wine; how much of the load is X-API versus direct is the first thing to
+measure when this is picked up.
+
+Attempted and dead: AMD IBS sampling for the caller chains - the IBS PMU cannot exclude
+kernel (`PERF_PMU_CAP_NO_EXCLUDE`), so unprivileged opens fail EACCES at
+`perf_event_paranoid=2` (syscall-verified: no-exclude EACCES, exclude_kernel EINVAL).
