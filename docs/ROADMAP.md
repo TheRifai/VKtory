@@ -24,11 +24,11 @@ when the game plays **at console parity or better**, meaning all four of these h
 
 | Area | State |
 |---|---|
-| Speed, city run (`city70`) | about 21-23 fps, median 43-47 ms. A rough figure from 2026-12-02 logs; a fresh baseline is due. |
+| Speed, city run (`city70`) | p50 36.5 ms, mean 47.2 ms (21.2 fps), p99 165.6 ms; renderer 25.7, title wait 18.3, GPU 22.7 ms. From an uncontrolled play session (2026-12-03 22:20, with BCPack tables); a controlled baseline with scripted turns is due. |
 | Speed, prison cell (`prison`) | about 22-23 fps, mean 43-45 ms. Measured 2026-11-29; predates several merges. |
 | Speed, boat start with its cutscenes | about 22 fps, mean 45 ms, about 86 % of frames over 33.3 ms (2026-12-03, T6). |
 | Speed, house (`rt1`-`rt3`) | about 17-19 fps when the view takes in the city. Used mainly as the validation and picture scene. |
-| Where a heavy frame goes | Both sides are at the line: the renderer CPU thread is at about 29-55 ms depending on the scene, and the GPU at about 30-43 ms. Both must drop. |
+| Where a heavy frame goes | City70 in play: renderer about 26 ms, title wait about 18 ms, GPU about 23 ms; the frame is bound by the CPU chain, and streaming makes the tail. The house save's view of the city is the GPU-heavy case: GPU 45.5 ms (learnings/city-view-gpu.md). |
 | Picture | Most scenes render correctly: prison RT light, boat and cutscenes, faces, glass, video. Open: hair flicker, headlights, LOD cross-fades, a shadow flicker in a boat cutscene, long-session black world. |
 | Validation | One known Vulkan validation error left (`06409`, the 128 GiB buffer); the three descriptor-limit errors are gone since the two-family layout merged. |
 | Stability | 45-minute sessions without a crash; a rare title crash and a rare device loss remain open. |
@@ -66,11 +66,12 @@ makes speed numbers meaningless) or come after it.
 
 ### 2. Speed: GPU time
 - Ray tracing and GI compute (the biggest single dispatches). The ray-walker "memflat" change has a GPU A/B pending (`learnings/gpu-time.md`).
-- Overhead that the console does not have: barriers, depth-twin copies, texture refills, clamp prologues.
+- Overhead that the console does not have: depth-twin copies, texture refills, clamp prologues.
 - Memory placement: VRAM vs GTT for hot resources. Hardware BVH node tests.
+- Barriers: closed, measured no gain (a read-only skip saves 0.1 %; the 4.8 ms sync class is mostly profiler overhead).
 
 ### 3. Speed: spikes and stutter (the p99, not the mean)
-- Page remaps during streaming (presents waiting up to about 200 ms), the texture refill loop, placed image creation in the streaming phase, seconds-long title stalls.
+- Page remaps during streaming (presents waiting up to about 200 ms), placed image creation in the streaming phase, seconds-long title stalls. (The texture refill loop moved to Phase 1: it is also the largest streaming cost per present.)
 - Present pacing: VRR full screen (in review), pacing without VRR, native Wayland.
 
 ### 4. Picture parity (TASKS "Parity and correctness")
@@ -78,6 +79,7 @@ makes speed numbers meaningless) or come after it.
 - Headlights cast no light. LOD cross-fades ignore the per-pixel sample mask.
 - A shadow flicker on a character in a boat cutscene. Clothing drawn see-through after long sessions.
 - Ray tracing and GI parity in all scenes, not only the prison cell.
+- Texture pops at fast turns and camera cuts; TV video blocks after a cut; one teal head (play issues P2, P7, P4).
 
 ### 5. Stability
 - A rare device loss on a command-buffer page, the title crash in the upload-chunk node list, the title exiting with code 1, one-draw frames after a cutscene.
@@ -103,12 +105,17 @@ makes speed numbers meaningless) or come after it.
 - Take baselines on current main in the city, prison and boat scenes.
 - Merge the GTT age sweep.
 - Settle PR #2 (hair).
+- Controlled city70 (scripted turns) and prison baselines with BCPack tables.
 
 Exit: every PR can be judged with one command, and the baseline numbers are recorded.
 
 **Phase 1: the biggest frame-time wins.**
-- Profile the city and the prison (renderer CPU per label, GPU per pass).
-- Take the largest items from tracks 1 and 2, one change per PR, each proven by A/B/B/A in the city and the prison.
+One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
+1. The texture streaming path: no null gap when the title swaps a texture chain (the pops), then refill only what changed. This comes before any title-side speed-up, because a faster title otherwise only buys more refills (learnings/cpu-perf-1.md "The refill loop").
+2. Memory queries answered from umem instead of Wine (issue #3).
+3. Heap sync on the title thread (TASKS "The serial frame chain").
+4. Index slots.
+5. GPU: the memflat walker A/B, then clamp prologues.
 
 Exit: the mean frame time in the city and the prison is under 33.3 ms.
 
