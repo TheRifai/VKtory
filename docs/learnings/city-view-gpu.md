@@ -65,3 +65,38 @@ RGP on a standing frame (world+60, after the pipeline-cache window; `MESA_VK_TRA
 serialised marks cannot show overlap — whether the RT/GI swarm's 14 ms is dispatch/barrier
 overhead we can batch away or execution time decides the lever. The same capture reads the
 context rolls between the tiny dispatches.
+
+## RGP capture (2026-12-03, frame 3652, standing view; answered by other means)
+
+The capture worked (`scratch/rgp/city-rgp-frame3652.rgp`, 769 MB; the trigger file's name is
+`victory.exe_<date>_<time>_frame<N>.rgp` in /tmp — not the trigger's name). Parsing it with
+the format from `ac_rgp.c` (Mesa src/amd/common): 56-byte header, then 16-byte chunk headers
+`{id u32 (type:8, index:8), minor u16, major u16, size_in_bytes i32 (includes the header),
+padding i32}` — CPU_INFO, ASIC_INFO, API_INFO, CODE_OBJECT_DATABASE (168 MB of pipeline
+ELFs), LOADER_EVENTS, PSO_CORRELATION, QUEUE_EVENT_TIMINGS, CLOCK_CALIBRATION, then four
+~148 MB SQTT_DATA chunks (one per shader engine).
+
+Conclusions the file supports on Linux RADV:
+
+- **The swarm is execution-bound, not dispatch-overhead-bound.** Serialised op spans 48.4 ms
+  against the packed GPU busy 45.5 ms leaves ~3 ms of overlap/gap loss for the whole frame;
+  dispatch starts (~2,226 x 1-2 us) are at most that. The RT/GI 14 ms is real shader
+  execution - the translated walker quality (TASKS "GPU time", the xlcost item), not
+  batching. The lever order flips accordingly.
+- **The barriers are ours and numerous**: the run's sync stats count **978,688 title
+  barriers per 150 s run (~585 a frame)** against 26,468 attachment barriers; the profiled
+  frame's sync spans total 4.8 ms (barriers + descriptor copies, ~16k spans). The TASKS note
+  about skipping the read-only barrier groups ("~3-5 % of the barriers", gain not measured)
+  sits right here, and so does any batching of the per-dispatch sync.
+
+Limits hit: Linux RADV fills no GPU timestamps into QUEUE_EVENT_TIMINGS (`is_semaphore_
+queue_timing_etw` is the Windows ETW path - the 777 queue events carry CPU times only), and
+the SQTT wave records (per-wave start/stop, instruction timing) follow AMD's hardware packet
+format, which is not in Mesa - only AMD's RGP tool reads them. So per-dispatch GPU times are
+not extractable from the file with public code; the two numbers above (packed-vs-serialised
+delta, sync stats) answer the lever question within ±3 ms anyway.
+
+Asks (rule 32, if the walker quality is pursued next): the xlcost input assets (a folder of
+the title's shader containers for `greenfield/tools/xlcost/run.sh`'s `ALL`, and the console
+ISA dumps for rank.md's console counts) live in the maintainer's scratch; and how RGP
+captures are read on this project (the tool is Windows-only).
