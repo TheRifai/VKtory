@@ -111,11 +111,12 @@ Exit: every PR can be judged with one command, and the baseline numbers are reco
 
 **Phase 1: the biggest frame-time wins.**
 One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
-1. The texture streaming path: no null gap when the title swaps a texture chain (the pops), then refill only what changed. This comes before any title-side speed-up, because a faster title otherwise only buys more refills (learnings/cpu-perf-1.md "The refill loop").
-2. Memory queries answered from umem instead of Wine (issue #3).
+1. The texture streaming path: no null gap when the title swaps a texture chain (the pops), then refill only what changed. Title-side work may run alongside; every A/B reports refills per arm (learnings/prison30.md superseded the all-GTT result).
+2. Wine's protection scan: find our caller (the title makes no memory queries; task 10), then fix it.
 3. Heap sync on the title thread (TASKS "The serial frame chain").
 4. Index slots.
 5. GPU: the memflat walker A/B, then clamp prologues.
+6. Frames of 100 ms or more: remapper waits at present, waits inside Execute.
 
 Exit: the mean frame time in the city and the prison is under 33.3 ms.
 
