@@ -95,8 +95,9 @@ validated in the game: the house scene renders and loads (the fixup chain F1-F4,
   bits and three write positions, per-family nulls, `desccheck.rs`'s canary refill on the
   buffer family, `exact.rs`/`flatviews.rs` home at the buffer family, `dev.rs`/umem the
   feature). The translator half (the remapper's binding constants in
-  `greenfield/vkback/tools/probe.cpp`, `TRANSLATOR_VERSION`, the whole-store diff) is the
-  same change (rule 23).
+  `greenfield/vkback/tools/probe.cpp`, the whole-store diff; `shader.rs::tools_fingerprint`
+  hashes the rebuilt `dxil-probe`, so `TRANSLATOR_VERSION` does not change) is the same
+  change (rule 23).
 
 ## Open
 

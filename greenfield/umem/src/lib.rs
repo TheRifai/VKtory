@@ -754,11 +754,13 @@ impl Memory {
     /// VK_EXT_mutable_descriptor_type enabled (full_features and offered and supported):
     /// vkback's one-array-per-family descriptor layout needs it (layout.rs).
     pub fn has_mutable(&self) -> bool {
+        // SAFETY: `self.instance` and `self.pdev` are a live Vulkan instance and one of its physical devices.
         let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
             .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::mutable_descriptor_type::NAME)));
         offered && {
             let mut f = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            // SAFETY: `self.pdev` belongs to `self.instance`, and `f2` and `f` remain live for the call.
             unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
             f.mutable_descriptor_type == vk::TRUE
         }

@@ -44,6 +44,26 @@ pub fn desc_counts(heap_slots: u32) -> [u32; 2] {
     [typed, typed + crate::RAW_TWIN]
 }
 
+/// Checks that each set-0 mutable binding's layout stride matches the descriptor size (`dsz`)
+/// passed to `vkGetDescriptorEXT` (`descjob.rs`, `VulkanBackend::desc_off`).
+pub fn check_strides(counts: [u32; 2], boff: &[u64], size0: u64, dsz: [u64; 2]) -> Result<(), String> {
+    if boff.len() < 2 || boff[1] < boff[0] || size0 < boff[1] || counts[0] == 0 || counts[1] == 0 {
+        return Err(format!("invalid set-0 layout geometry: counts {counts:?}, boff {boff:?}, size0 {size0:#x}"));
+    }
+    let span = [boff[1] - boff[0], size0 - boff[1]];
+    for b in 0..2 {
+        let count = u64::from(counts[b]);
+        let stride = span[b] / count;
+        if stride != dsz[b] || span[b] != count * dsz[b] {
+            return Err(format!(
+                "mutable descriptor binding {b} stride disagrees with dsz[{b}] {}: span {:#x} across {count} slots (effective stride {stride})",
+                dsz[b], span[b]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The heap's view slots: the title's 1,245,184 (both console versions). The run and the tools (vk-xlcost,
 /// vk-mutprobe) all take it from here.
 pub const HEAP_SLOTS: u32 = 1_245_184;
@@ -236,5 +256,17 @@ mod desc_count_tests {
         let twin = typed + crate::RAW_TWIN;
         assert_eq!(desc_counts(HEAP_SLOTS), [typed, twin]);
         assert!(typed <= crate::RAW_TWIN, "the family slots and their reserve slots stay below the raw twins");
+    }
+
+    #[test]
+    fn stride_check_catches_padded_or_mismatched_bindings() {
+        let counts = desc_counts(HEAP_SLOTS);
+        let dsz = [32, 16];
+        let b1 = u64::from(counts[0]) * dsz[0];
+        let size0 = b1 + u64::from(counts[1]) * dsz[1];
+        assert!(super::check_strides(counts, &[0, b1], size0, dsz).is_ok());
+        assert!(super::check_strides(counts, &[0, b1 + 32], size0 + 32, dsz).is_err());
+        assert!(super::check_strides(counts, &[0, b1], size0 + u64::from(counts[1]) * 16, dsz).is_err());
+        assert!(super::check_strides(counts, &[0], size0, dsz).is_err());
     }
 }

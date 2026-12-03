@@ -2,9 +2,9 @@
 //! `VulkanBackend`: drives the frame replayer's `Backend` on Vulkan (RADV),
 //! with shaders from victory-shader -> dxil-spirv (greenfield/shaders).
 //!
-//! Descriptors: three persistent update-after-bind sets (0: one bindless
-//! array per descriptor type, indexed by the title's descriptor slot number;
-//! 1: samplers; 2: static samplers). Images stay in GENERAL layout; every
+//! Descriptors: three descriptor-buffer sets (0: one mutable bindless array
+//! per descriptor family - image, buffer + raw twins - indexed by the title's
+//! descriptor slot number; 1: samplers; 2: static samplers). Images stay in GENERAL layout; every
 //! dispatch/draw is followed by a global barrier (correct, not fast).
 /// `std::env::var(name)`, read once per call site: the per-op paths test debug variables, and a
 /// read of the environment takes its lock and scans it (Wine's is long).
@@ -687,6 +687,10 @@ impl VulkanBackend {
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..2).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i as u32)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
+            if let Err(msg) = layout::check_strides(layout::desc_counts(n), &boff, size0, dsz) {
+                umem::loud::invariant("mutable descriptor binding stride disagrees with descriptor size", || msg.clone());
+                return Err(msg);
+            }
             let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);

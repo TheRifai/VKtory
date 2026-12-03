@@ -114,7 +114,7 @@ impl Bound {
 /// that runs with the old base (or base 0, the same address) then reads the old null descriptors
 /// instead of faulting, and any write it makes through a storage binding lands in the canary;
 /// `sentinel_check` (once a second, renderer) notes the first changed word and counts hits. Read-only
-/// bindings cannot show a read. Costs the old buffer's VRAM (384 MiB on RADV gfx12). Removal: once
+/// bindings cannot show a read. Costs the old buffer's VRAM (89 MiB on RADV gfx12). Removal: once
 /// the m2 loss is explained.
 pub(crate) fn sentinel_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -131,12 +131,11 @@ impl crate::VulkanBackend {
     pub(crate) fn sentinel_prepare(&mut self) -> Result<crate::dev::Buf, String> {
         let canary = self.d.buffer(CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
         unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
-        // The buffer family's one array (binding 1), refilled with the canary as a texel-form
-        // descriptor: its range field is elements for a texel read (CANARY / 4 of them = the
-        // canary's bytes) and bytes for a storage read (CANARY / 4, inside the canary), so a
-        // stale write through either form stays inside the canary.
+        // The buffer family's one array (binding 1), refilled with the canary as a storage-texel
+        // descriptor (`VkDescriptorAddressInfoEXT::range` is always in bytes, even for texel
+        // buffers, and `StorageTexel` matches `canary`'s `STORAGE_TEXEL_BUFFER` usage).
         let counts = crate::layout::desc_counts(self.cfg.heap_slots);
-        let blob = self.buf_blob(crate::descjob::BufTy::UniformTexel, canary.addr, CANARY / 4, vk::Format::R32_UINT);
+        let blob = self.buf_blob(crate::descjob::BufTy::StorageTexel, canary.addr, CANARY, vk::Format::R32_UINT);
         if let Err(e) = self.fill_array(1, counts[1], &blob) {
             self.d.free_buf(canary);
             return Err(e);

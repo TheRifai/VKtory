@@ -384,24 +384,20 @@ impl Ctx {
             let urange = self.view_range(notes, index, addr, len, &loc, RangeKind::Uniform).unwrap_or(0);
             let ubo = if urange == 0 { self.null[1] } else { buf_blob(&self.dbx, &self.dsz, BufTy::Uniform, loc.device_address, urange, vk::Format::UNDEFINED) };
             self.desc(out, 1, index, &ubo);
-            self.desc(out, 1, index + RAW_TWIN, &ssbo);
-        } else if let Some((srv, format)) = j.texel {
+        } else if let Some((srv, format)) = j.texel
+            && let Some((vf, bytes)) = fmt::dxgi(format, false)
+        {
             // `write_texel` (the view is on 4 bytes and committed): the texel form takes the slot.
-            if let Some((vf, bytes)) = fmt::dxgi(format, false) {
-                let blob = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
-                    Some(range) => buf_blob(&self.dbx, &self.dsz, if srv { BufTy::UniformTexel } else { BufTy::StorageTexel }, loc.device_address, range, vf),
-                    None => self.null[1],
-                };
-                self.desc(out, 1, index, &blob);
-            } else {
-                self.desc(out, 1, index, &ssbo);
-            }
-            self.desc(out, 1, index + RAW_TWIN, &ssbo);
+            let blob = match self.view_range(notes, index, addr, len, &loc, RangeKind::Texel(bytes)) {
+                Some(range) => buf_blob(&self.dbx, &self.dsz, if srv { BufTy::UniformTexel } else { BufTy::StorageTexel }, loc.device_address, range, vf),
+                None => self.null[1],
+            };
+            self.desc(out, 1, index, &blob);
         } else {
             self.desc(out, 1, index, &ssbo);
-            if j.twin {
-                self.desc(out, 1, index + RAW_TWIN, &ssbo);
-            }
+        }
+        if j.cbv || j.twin {
+            self.desc(out, 1, index + RAW_TWIN, &ssbo);
         }
         Located::Yes
     }
@@ -935,6 +931,8 @@ mod tests {
         assert_eq!(cbv.write_mask(), (1 << 1) | (1 << 2));
         let no_twin = BufJob { index: 10, kind: 0, cbv: false, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
         assert_eq!(no_twin.write_mask(), 1 << 1);
+        let no_twin_texel = BufJob { index: 10, kind: 0, cbv: false, twin: false, addr: 0x1000, len: 64, texel: Some((true, 28)), entry: None, null_mask: 0 };
+        assert_eq!(no_twin_texel.write_mask(), 1 << 1);
 
         let collect = |mask: u16| {
             let mut out = Vec::new();

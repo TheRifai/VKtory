@@ -287,6 +287,7 @@ const SPIRV_ASM: &str = r#"
 
 /// A one-binding mutable set 0 of `count` slots with the allowed types `ty`.
 fn mutable_layout(d: &Dev, count: u32, ty: &[vk::DescriptorType]) -> Result<vk::DescriptorSetLayout, String> {
+    // SAFETY: a layout creation on the live device; the create-info chain borrows locals that outlive the call.
     unsafe {
         let list = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(ty)];
         let mut lists = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&list);
@@ -350,6 +351,9 @@ fn main() -> Result<(), String> {
         }
     }
     let e = |x: vk::Result| format!("vulkan: {x}");
+    // SAFETY: Vulkan calls on handles this function creates and destroys itself, on one thread; every create-info
+    // borrows locals that outlive its call; GPU results are read only after `Dev::one_shot` has waited for the
+    // submission, and everything is destroyed after `device_wait_idle`.
     unsafe {
         let entry = ash::Entry::load().map_err(|er| er.to_string())?;
         let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
@@ -492,6 +496,8 @@ fn main() -> Result<(), String> {
         let slot = (size - base_off) / count as u64;
         let usage = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
         let dbuf = d.buffer_bar(size, usage)?;
+        // SAFETY: `dbuf` is a mapped BAR buffer of `size` bytes that lives to the end of main; the GPU reads it
+        // only inside `one_shot`, which waits, so no submission runs while this slice is written.
         let dbuf_mem = std::slice::from_raw_parts_mut(dbuf.ptr, size as usize);
         let slot_base = |s: u32| base_off + s as u64 * slot;
 
@@ -637,6 +643,8 @@ fn main() -> Result<(), String> {
         }
 
         let out = d.buffer(16 * 1024, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+        // SAFETY: `out` is a mapped host-visible buffer of 16 KiB (4096 words) that lives to the end of main; the
+        // words are read only after `one_shot` has waited for the dispatch that writes them.
         let out_words: &[u32] = std::slice::from_raw_parts(out.ptr as *const u32, 4096);
         let push_of = |kind: u32, idx: u32| {
             let mut b = [0u8; 16];
