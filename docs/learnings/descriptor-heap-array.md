@@ -1,22 +1,24 @@
 # Descriptor heap as one array (vk-mutprobe, 2026-12-01)
 
-## Current state (2026-12-01)
+## Current state (2026-12-02)
 
 The probe (`greenfield/vkback/src/bin/vk-mutprobe.rs`, docs/tools.md "One-mutable-binding
 descriptor heap probe") answered the design questions for replacing set 0's seven typed
-bindings with one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding on the reference card
+bindings with two `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` family bindings on the reference card
 (RX 9070 XT, RADV GFX1201, Mesa 26.3.1). Everything below is *Solid* for this driver; the
 slot payload layout is the driver's own, so it is re-probed after a Mesa bump
-(`cargo run -p vkback --bin vk-mutprobe`, seconds). No game run; the probe builds its own
-device and one test pipeline. The direction decision itself is open (docs/TASKS.md
-"Descriptor heap as one array", issue #57, the maintainer holds it).
+(`cargo run -p vkback --bin vk-mutprobe`, seconds). The two-family port (2026-12-02) is
+validated in the game: the house scene renders and loads (the fixup chain F1-F4, issue
+#57; the run's own nulls below are the load-bearing detail, see the null bullet).
 
 - `VK_EXT_mutable_descriptor_type` and the `mutableDescriptorType` feature are offered, and so is
   `VK_EXT_descriptor_heap` (features `descriptorHeap`, `descriptorHeapCaptureReplay`): RADV 26.3
   advertises it unless `RADV_DEBUG=noheap` is set (`radv_physical_device.c`:
   `.EXT_descriptor_heap = !(RADV_DEBUG(instance, NO_HEAP))`). vk-mutprobe and vulkaninfo on the
-  reference system both report it (2026-12-01); a first probe run that printed `false` had it hidden
-  some other way. Both routes are open.
+  reference system both report it (2026-12-01). A first probe run that printed `false` ran in a
+  distrobox container whose Ubuntu 24.04 deps carry Mesa 25.2.8, which does not offer the heap
+  extension yet; the final test runs use the host system's Mesa 26.3.1 (issue #57 comment
+  7329466891).
 - Per-type descriptor sizes (GFX12): sampled/storage image 32 B, uniform/storage texel
   16 B, uniform buffer 16 B, storage buffer 16 B; descriptor buffer offset alignment 4.
 - Today's seven typed bindings (layout::make): 235 MiB of set-0 layout and 12,910,592
@@ -56,7 +58,11 @@ device and one test pipeline. The direction decision itself is open (docs/TASKS.
   (exactly what descjob does today into the typed bindings).
 - Null slots read zero through every kind with no fault, using the run's own null forms:
   a buffer descriptor at address 0 with `VK_WHOLE_SIZE` range (descjob's `buf_blob`) and
-  an image descriptor with a null view under `nullDescriptor`.
+  an image descriptor with a null view under `nullDescriptor`. In the game (2026-12-02)
+  the image null must be the **storage** form: with the sampled form the title hit its
+  init assert a few seconds into its init compute (the sampled-form null reads zero
+  through every kind - the matrix - but a storage op through it is not null for RADV);
+  the storage form serves the sampled fetch too and the house scene loads with it.
 - Pipelines over descriptor-buffer sets need
   `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` (vkback's `pipejob::make` sets it; the
   probe's first build did not and VVL flagged 08117/08600).
@@ -67,17 +73,43 @@ device and one test pipeline. The direction decision itself is open (docs/TASKS.
   confirmed on RADV. A two-binding shape (image family and buffer family as separate
   mutable bindings) is the same result.
 
+## Backend shape (the port)
+
+- **Decided (maintainer, 2026-12-01, issue #57 comment 7321536527): two mutable family
+  bindings now** - the shape of the port (vkd3d-proton's `VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED`,
+  with the texel buffers moved into the buffer family where the matrix proves they belong):
+  - binding 0, the image family (`SAMPLED_IMAGE`, `STORAGE_IMAGE`), count `heap_slots`;
+  - binding 1, the buffer family (`UNIFORM_TEXEL_BUFFER`, `STORAGE_TEXEL_BUFFER`,
+    `STORAGE_BUFFER`, `UNIFORM_BUFFER`), count `heap_slots + RAW_TWIN` (the raw twins stay
+    in its index space).
+  Per-stage 4,589,577, set 0 **89 MiB**; the write path shrinks from 9 positions to 3
+  (image family at the slot; buffer family at the slot - a typed view its format-carrying
+  texel form, an untyped view and a CBV their storage/uniform form - and the buffer family
+  at the raw twin); nulls stay per family, so a cross-family read still lands on the same
+  family's null like today's seven arrays. `VK_EXT_descriptor_heap` later, with the new
+  shader translator, as an optional path with the two families kept as the fallback
+  (docs/AGENTS.md rule 38); the strict one array and raw records/addresses are not taken
+  (the cross-family fault and the lowering cost).
+- The backend half is this branch's change (`layout.rs` two mutable bindings via
+  `MutableDescriptorTypeCreateInfoEXT`, `descjob.rs` one `ALL_BINDINGS` of three mask
+  bits and three write positions, per-family nulls, `desccheck.rs`'s canary refill on the
+  buffer family, `exact.rs`/`flatviews.rs` home at the buffer family, `dev.rs`/umem the
+  feature). The translator half (the remapper's binding constants in
+  `greenfield/vkback/tools/probe.cpp`, the whole-store diff; `shader.rs::tools_fingerprint`
+  hashes the rebuilt `dxil-probe`, so `TRANSLATOR_VERSION` does not change) is the same
+  change (rule 23).
+
 ## Open
 
-- The matrix proves the buffer family with R32UI descriptors. Whether a typed view's
-  texel-form descriptor (a non-R32 DXGI format) also serves the structured and raw reads
-  of the same slot is untested - a desccheck-style test with real strides and formats is
-  the next check before any game run.
-- The direction decision (issue #57): one array, a family split, raw records or raw
-  addresses. A two-family backend is measured in a local branch (binding 0 image family,
-  count `heap_slots`; binding 1 buffer family incl. the texel buffers, count
-  `heap_slots + RAW_TWIN`; per-stage 4,589,577, set 0 89 MiB, write path 9 positions to
-  3) and is held until the call.
+- (resolved 2026-12-01, `vk-mutprobe`) The matrix proved the buffer family with R32UI
+  descriptors; the typed view's texel form with a non-R32 DXGI format
+  (`R16G16B16A16_SFLOAT`, the form `descjob.rs`'s `buf_blob` really writes for a typed
+  view) also serves the structured and raw reads and the UBO reads of the same slot
+  bit-exact (`aaaa0000`, then the live `bbbb0000` after a raw store through the same
+  slot), its texel fetches convert through the descriptor's format field (the
+  `R32ui`-typed shader fetch of the 16f descriptor reads the format-converted value, not
+  the raw word), and the raw SSBO store works: no faults in any buffer-family cell. The
+  buffer family is one array including non-R32 typed views.
 
 ## Notes
 

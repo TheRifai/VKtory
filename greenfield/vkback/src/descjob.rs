@@ -47,25 +47,27 @@
 use crate::*;
 use std::sync::{Arc, Condvar, Mutex};
 
-/// All 9 bindings a slot can write in `dbuf0`: 0..=6 at `index`, plus 4 and 5 at `index + RAW_TWIN`.
-pub(crate) const ALL_BINDINGS: u16 = 0x1ff;
+/// All positions a slot can write in `dbuf0`: bindings 0 and 1 at `index`, plus binding 1 at
+/// `index + RAW_TWIN` (the raw twin).
+pub(crate) const ALL_BINDINGS: u16 = 0x7;
 
-/// Per-slot bitmask of bindings in `dbuf0` that may hold a non-null descriptor (`0..RAW_TWIN`).
+/// Per-slot bitmask of the positions in `dbuf0` that may hold a non-null descriptor (`0..RAW_TWIN`).
 ///
 /// Reference & invalidation rules (`AGENTS.md` rule 17):
 /// - `victory-gpu` (`HostHeap::make_at` / `null_for`) wrote one D3D12 descriptor per slot; `vkback`
-///   fans a console slot across 9 Vulkan descriptor-buffer bindings (`0..=6` at `index`, plus
-///   `4`/`5` at `index + RAW_TWIN`), so tracking which bindings were written skips redundant null
-///   writes to bindings that still hold `null_blobs[b]`.
-/// - Startup state: `null_fill` initializes every slot across all 9 bindings to
+///   fans a console slot across 3 descriptor-buffer positions (binding 0, the image family, and
+///   binding 1, the buffer family, at `index`; binding 1 also at `index + RAW_TWIN` for the raw
+///   twin), so tracking which positions were written skips redundant null writes to positions
+///   that still hold `null_blobs[b]`.
+/// - Startup state: `null_fill` initializes every slot across both bindings and the twins to
 ///   `null_blobs[b]`, and `use_direct_descriptors` copies `dbuf0` byte-for-byte,
 ///   so initial mask `0` matches `dbuf0`.
-/// - Marking: every non-null descriptor write to `dbuf0` ORs its binding bits via `queue_desc`
+/// - Marking: every non-null descriptor write to `dbuf0` ORs its position bits via `queue_desc`
 ///   (-> `aside_mark_desc`) or `run_job` (`BufJob::write_mask`).
 /// - Clearing: bits clear only when `write_null_slot` (-> `aside_null_slot`)
 ///   queues `Job::Null` for all dirty bits, or when a synchronous `BufJob` fails
 ///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
-/// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x1ff`), never skipping a null write.
+/// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x7`), never skipping a null write.
 /// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
 ///   descriptor job (`queue_write_raw`), so a new writer that would bypass the marks is caught loudly.
 #[derive(Default)]
@@ -77,18 +79,10 @@ impl SlotMasks {
     #[inline]
     fn bit_of(binding: u32, index: u32) -> Option<(u32, u16)> {
         if index < crate::RAW_TWIN {
-            (binding < 7).then_some((index, 1u16 << binding))
+            (binding < 2).then_some((index, 1u16 << binding))
         } else {
             let slot = index - crate::RAW_TWIN;
-            if slot < crate::RAW_TWIN {
-                match binding {
-                    4 => Some((slot, 1 << 7)),
-                    5 => Some((slot, 1 << 8)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
+            (binding == 1 && slot < crate::RAW_TWIN).then_some((slot, 1 << 2))
         }
     }
 
@@ -142,9 +136,8 @@ fn null_bindings(index: u32, mask: u16, mut f: impl FnMut(u32, u32)) {
         let b = m.trailing_zeros();
         m &= m - 1;
         match b {
-            0..=6 => f(b, index),
-            7 => f(4, index + crate::RAW_TWIN),
-            8 => f(5, index + crate::RAW_TWIN),
+            0 | 1 => f(b, index),
+            2 => f(1, index + crate::RAW_TWIN),
             _ => {}
         }
     }
@@ -172,24 +165,14 @@ pub(crate) struct BufJob {
 }
 
 impl BufJob {
-    /// Bindings in `dbuf0` this buffer job can make non-null.
+    /// Positions in `dbuf0` this buffer job can make non-null: the buffer family at the slot
+    /// (binding 1; a CBV's uniform form or a view's storage/texel form) and, with the raw twin,
+    /// its storage form there.
     #[inline]
     fn write_mask(&self) -> u16 {
-        let mut m = if self.cbv {
-            (1 << 6) | (1 << 7)
-        } else if self.kind == 0 {
-            1 << 4
-        } else {
-            (1 << 4) | (1 << 5)
-        };
-        if self.twin {
-            m |= 1 << 7;
-            if self.kind != 0 {
-                m |= 1 << 8;
-            }
-        }
-        if let Some((srv, _)) = self.texel {
-            m |= if srv { 1 << 2 } else { 1 << 3 };
+        let mut m = 1 << 1;
+        if self.cbv || self.twin {
+            m |= 1 << 2;
         }
         m
     }
@@ -263,34 +246,55 @@ impl Notes {
 pub(crate) struct Ctx {
     /// Mapped pointers of the resource and sampler descriptor buffers and the stride table.
     ptr: [usize; 3],
-    boff: [u64; 7],
-    dsz: [u64; 7],
+    boff: [u64; 2],
+    dsz: [u64; 2],
     /// Slots per binding (`desc_counts`).
-    cnt: [u32; 7],
-    null: [Blob; 7],
+    cnt: [u32; 2],
+    null: [Blob; 2],
     dbx: ash::ext::descriptor_buffer::Device,
     /// maxStorageBufferRange, maxUniformBufferRange, maxTexelBufferElements.
     lim: [u64; 3],
 }
 
-/// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
+/// The buffer descriptor forms of set 0's binding 1 (all 16 bytes on RADV; `dsz[1]` is the
+/// largest of them).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BufTy {
+    UniformTexel,
+    StorageTexel,
+    Storage,
+    Uniform,
+}
+
+impl BufTy {
+    fn ty(self) -> vk::DescriptorType {
+        match self {
+            BufTy::UniformTexel => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            BufTy::StorageTexel => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            BufTy::Storage => vk::DescriptorType::STORAGE_BUFFER,
+            BufTy::Uniform => vk::DescriptorType::UNIFORM_BUFFER,
+        }
+    }
+}
+
+/// A buffer descriptor of `ty`. `addr` 0 gives the null descriptor.
 #[track_caller]
-pub(crate) fn buf_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: &[u64; 7], binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
+pub(crate) fn buf_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: &[u64; 2], ty: BufTy, addr: u64, range: u64, format: vk::Format) -> Blob {
     // The null descriptor takes VK_WHOLE_SIZE (VUID-VkDescriptorAddressInfoEXT-nullDescriptor-08938).
     let range = if addr == 0 { vk::WHOLE_SIZE } else { range };
     if range == 0 {
         // Callers turn an empty view into the null descriptor (`view_range`, `exact_view`): deliberately unhandled here.
-        umem::loud::invariant("buffer descriptor of 0 bytes (deliberately unhandled: callers null empty views)", || format!("binding {binding} {addr:#x}"));
+        umem::loud::invariant("buffer descriptor of 0 bytes (deliberately unhandled: callers null empty views)", || format!("{ty:?} {addr:#x}"));
     }
     let ai = vk::DescriptorAddressInfoEXT::default().address(addr).range(range).format(format);
-    let (ty, data) = match binding {
-        2 => (vk::DescriptorType::UNIFORM_TEXEL_BUFFER, vk::DescriptorDataEXT { p_uniform_texel_buffer: &ai }),
-        3 => (vk::DescriptorType::STORAGE_TEXEL_BUFFER, vk::DescriptorDataEXT { p_storage_texel_buffer: &ai }),
-        4 | 5 => (vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorDataEXT { p_storage_buffer: &ai }),
-        _ => (vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorDataEXT { p_uniform_buffer: &ai }),
+    let data = match ty {
+        BufTy::UniformTexel => vk::DescriptorDataEXT { p_uniform_texel_buffer: &ai },
+        BufTy::StorageTexel => vk::DescriptorDataEXT { p_storage_texel_buffer: &ai },
+        BufTy::Storage => vk::DescriptorDataEXT { p_storage_buffer: &ai },
+        BufTy::Uniform => vk::DescriptorDataEXT { p_uniform_buffer: &ai },
     };
-    let mut out = Blob::new(dsz[binding as usize]);
-    let g = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+    let mut out = Blob::new(dsz[1]);
+    let g = vk::DescriptorGetInfoEXT::default().ty(ty.ty()).data(data);
     unsafe { dbx.get_descriptor(&g, &mut out) };
     out
 }
@@ -366,42 +370,34 @@ impl Ctx {
             self.null_slot(out, index, j.null_mask);
             return Located::Short;
         };
-        // The view's descriptors, each made once: an SRV is one storage-buffer descriptor (slot), a
-        // UAV the same bytes in bindings 5 and 4 (and its raw twin's, `write_twin`), a CBV a
-        // uniform-buffer descriptor plus the storage-buffer one of its raw twin. Bindings 4 and 5
-        // are both STORAGE_BUFFER of one size (`dsz`), so their descriptors are the same bytes.
-        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, loc.device_address, range, vk::Format::UNDEFINED);
+        // The view's descriptors, each made once, into the buffer family's one array (one mutable
+        // slot holds ONE descriptor, and one buffer descriptor serves the shader's texel fetch,
+        // structured and raw loads and stores, and UBO loads alike - `vk-mutprobe`'s payload
+        // matrix): a typed view its format-carrying texel form at the slot and its storage form at
+        // the raw twin, an untyped view (raw or structured, a CBV's twin included) its storage
+        // form at both, a CBV its uniform form at the slot (the table's constant-buffer reads)
+        // plus the storage form at the twin (the heap-picked reads). The twin views the same
+        // bytes (`write_twin`).
+        let ssbo = buf_blob(&self.dbx, &self.dsz, BufTy::Storage, loc.device_address, range, vk::Format::UNDEFINED);
         if j.cbv {
             // (maxUniformBufferRange may be below the storage limit: its own cut.)
             let urange = self.view_range(notes, index, addr, len, &loc, RangeKind::Uniform).unwrap_or(0);
-            let ubo = if urange == 0 { self.null[6] } else { buf_blob(&self.dbx, &self.dsz, 6, loc.device_address, urange, vk::Format::UNDEFINED) };
-            self.desc(out, 6, index, &ubo);
-            self.desc(out, 4, index + RAW_TWIN, &ssbo);
-        } else if j.kind == 0 {
-            self.desc(out, 4, index, &ssbo);
+            let ubo = if urange == 0 { self.null[1] } else { buf_blob(&self.dbx, &self.dsz, BufTy::Uniform, loc.device_address, urange, vk::Format::UNDEFINED) };
+            self.desc(out, 1, index, &ubo);
+        } else if let Some((srv, format)) = j.texel
+            && let Some((vf, bytes)) = fmt::dxgi(format, false)
+        {
+            // `write_texel` (the view is on 4 bytes and committed): the texel form takes the slot.
+            let blob = match self.view_range(notes, index, addr, len, &loc, RangeKind::Texel(bytes)) {
+                Some(range) => buf_blob(&self.dbx, &self.dsz, if srv { BufTy::UniformTexel } else { BufTy::StorageTexel }, loc.device_address, range, vf),
+                None => self.null[1],
+            };
+            self.desc(out, 1, index, &blob);
         } else {
-            self.desc(out, 5, index, &ssbo);
-            self.desc(out, 4, index, &ssbo);
+            self.desc(out, 1, index, &ssbo);
         }
-        if j.twin {
-            // `write_twin`: the twin views the same bytes; null binding 5 only if it was dirty.
-            self.desc(out, 4, index + RAW_TWIN, &ssbo);
-            if j.kind == 1 {
-                self.desc(out, 5, index + RAW_TWIN, &ssbo);
-            } else if j.null_mask & (1 << 8) != 0 {
-                self.desc(out, 5, index + RAW_TWIN, &self.null[5]);
-            }
-        }
-        if let Some((srv, format)) = j.texel {
-            // `write_texel` (the view is on 4 bytes and committed).
-            if let Some((vf, bytes)) = fmt::dxgi(format, false) {
-                let b = if srv { 2 } else { 3 };
-                let blob = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
-                    Some(range) => buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf),
-                    None => self.null[b as usize],
-                };
-                self.desc(out, b, index, &blob);
-            }
+        if j.cbv || j.twin {
+            self.desc(out, 1, index + RAW_TWIN, &ssbo);
         }
         Located::Yes
     }
@@ -585,8 +581,8 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     #[track_caller]
-    pub(crate) fn buf_blob(&self, binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
-        buf_blob(&self.dbx, &self.dsz, binding, addr, range, format)
+    pub(crate) fn buf_blob(&self, ty: BufTy, addr: u64, range: u64, format: vk::Format) -> Blob {
+        buf_blob(&self.dbx, &self.dsz, ty, addr, range, format)
     }
 
     fn desc_ctx(&mut self) -> Arc<Ctx> {
@@ -906,16 +902,17 @@ mod tests {
         assert_eq!(m.get(5), 0);
         assert_eq!(m.take(5), 0);
 
-        // Normal bindings 0..6 and twin bindings 4/5 at index + RAW_TWIN.
+        // The image family (binding 0) and the buffer family (binding 1) at the slot, the twin's
+        // buffer family at index + RAW_TWIN.
         m.mark_desc(0, 5);
-        m.mark_desc(4, 5 + crate::RAW_TWIN);
-        m.mark_desc(5, 5 + crate::RAW_TWIN);
-        assert_eq!(m.get(5), (1 << 0) | (1 << 7) | (1 << 8));
-        assert_eq!(m.take(5), (1 << 0) | (1 << 7) | (1 << 8));
+        m.mark_desc(1, 5);
+        m.mark_desc(1, 5 + crate::RAW_TWIN);
+        assert_eq!(m.get(5), (1 << 0) | (1 << 1) | (1 << 2));
+        assert_eq!(m.take(5), (1 << 0) | (1 << 1) | (1 << 2));
         assert_eq!(m.get(5), 0);
 
-        m.mark(7, 1 << 4);
-        assert_eq!(m.get(7), 1 << 4);
+        m.mark(7, 1 << 1);
+        assert_eq!(m.get(7), 1 << 1);
         m.clear(7);
         assert_eq!(m.get(7), 0);
 
@@ -927,11 +924,15 @@ mod tests {
     #[test]
     fn buf_job_write_mask_and_null_bindings() {
         let srv = BufJob { index: 10, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
-        assert_eq!(srv.write_mask(), (1 << 4) | (1 << 7));
+        assert_eq!(srv.write_mask(), (1 << 1) | (1 << 2));
         let uav_texel = BufJob { index: 10, kind: 1, cbv: false, twin: true, addr: 0x1000, len: 64, texel: Some((false, 28)), entry: None, null_mask: 0 };
-        assert_eq!(uav_texel.write_mask(), (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8));
-        let cbv = BufJob { index: 10, kind: 0, cbv: true, twin: true, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
-        assert_eq!(cbv.write_mask(), (1 << 6) | (1 << 7));
+        assert_eq!(uav_texel.write_mask(), (1 << 1) | (1 << 2));
+        let cbv = BufJob { index: 10, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
+        assert_eq!(cbv.write_mask(), (1 << 1) | (1 << 2));
+        let no_twin = BufJob { index: 10, kind: 0, cbv: false, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
+        assert_eq!(no_twin.write_mask(), 1 << 1);
+        let no_twin_texel = BufJob { index: 10, kind: 0, cbv: false, twin: false, addr: 0x1000, len: 64, texel: Some((true, 28)), entry: None, null_mask: 0 };
+        assert_eq!(no_twin_texel.write_mask(), 1 << 1);
 
         let collect = |mask: u16| {
             let mut out = Vec::new();
@@ -940,11 +941,8 @@ mod tests {
         };
         assert_eq!(collect(0), vec![]);
         assert_eq!(collect(1 << 0), vec![(0, 10)]);
-        assert_eq!(collect(srv.write_mask()), vec![(4, 10), (4, 10 + crate::RAW_TWIN)]);
-        assert_eq!(
-            collect(ALL_BINDINGS),
-            vec![(0, 10), (1, 10), (2, 10), (3, 10), (4, 10), (5, 10), (6, 10), (4, 10 + crate::RAW_TWIN), (5, 10 + crate::RAW_TWIN)]
-        );
+        assert_eq!(collect(srv.write_mask()), vec![(1, 10), (1, 10 + crate::RAW_TWIN)]);
+        assert_eq!(collect(ALL_BINDINGS), vec![(0, 10), (1, 10), (1, 10 + crate::RAW_TWIN)]);
     }
 
     #[test]
@@ -956,16 +954,16 @@ mod tests {
 
         // Clean slot with owed stride zero or addr==0 entry collects a single fused Job::Null.
         assert_eq!(a.collect_null(5, Some(0x8000_0004)), None);
-        a.dirty.mark_desc(4, 5);
+        a.dirty.mark_desc(1, 5); // the buffer family, the slot's non-null view
         assert_eq!(a.collect_null(5, Some(0)), None);
-        a.dirty.mark_desc(6, 6);
+        a.dirty.mark_desc(0, 6); // the image family
         assert_eq!(a.collect_null(6, None), None);
         assert!(matches!(
             a.jobs.as_slice(),
             [
                 Job::Null { index: 5, mask: 0, stride_entry: Some(0x8000_0004) },
-                Job::Null { index: 5, mask: 16, stride_entry: Some(0) },
-                Job::Null { index: 6, mask: 64, stride_entry: None },
+                Job::Null { index: 5, mask: 2, stride_entry: Some(0) },
+                Job::Null { index: 6, mask: 1, stride_entry: None },
             ]
         ));
 

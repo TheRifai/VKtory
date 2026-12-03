@@ -64,17 +64,15 @@ impl VulkanBackend {
         let base = self.mem_base;
         for k in 0..FLAT_VIEWS {
             let (start, len) = view_range(k);
-            for b in [4u32, 5] {
-                let blob = self.buf_blob(b, da + start, len, vk::Format::UNDEFINED);
-                self.queue_desc(b, base + k, &blob);
-            }
+            let blob = self.buf_blob(crate::descjob::BufTy::Storage, da + start, len, vk::Format::UNDEFINED);
+            self.queue_desc(1, base + k, &blob);
         }
         match self.d.buffer_readback(FLAT_PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
             Ok(b) => {
                 // SAFETY: host-visible and FLAT_PAST_BYTES long; no GPU work names it yet.
                 unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };
-                let blob = self.buf_blob(5, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
-                self.queue_desc(5, base + FLAT_PAST, &blob);
+                let blob = self.buf_blob(crate::descjob::BufTy::Storage, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
+                self.queue_desc(1, base + FLAT_PAST, &blob);
                 self.flat_past = Some(b);
             }
             Err(e) => self.fail("no past-the-window count buffer: such accesses go uncounted", || e),

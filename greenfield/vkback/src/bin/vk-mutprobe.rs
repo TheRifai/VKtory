@@ -3,13 +3,14 @@
 //! On the first discrete GPU it answers what a one-`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`-binding set 0
 //! needs (`VK_EXT_mutable_descriptor_type`; the VALVE alias is the same mechanism), and it records
 //! the reference system's answers in its output (2026-12-01, RX 9070 XT / RADV GFX1201):
-//! 1. The extension and feature are offered; so is `VK_EXT_descriptor_heap` (RADV 26.3 hides it only
-//!    with `RADV_DEBUG=noheap`).
+//! 1. The extension and feature are offered; so is `VK_EXT_descriptor_heap` (RADV 26.3 hides it
+//!    only with `RADV_DEBUG=noheap`; the distrobox container this tool first ran in had Mesa 25.2.8,
+//!    which does not offer the heap extension yet — issue #57 comment 7329466891).
 //! 2. Sizes: per-type descriptor sizes (sampled/storage image 32, texel/ubo/ssbo 16, offset
-//!    alignment 4); today's seven typed bindings (layout::make, 235 MiB of set 0 and
-//!    12,910,592 per-stage descriptors) against one mutable binding with the six allowed types:
-//!    32 bytes a slot, 102 MiB for the full 3,342,336 slots and 3,344,393 per-stage descriptors -
-//!    and it allocates device local and BAR-mapped.
+//!    alignment 4); the current `layout::make` (two mutable family bindings, layout.rs, 89 MiB of
+//!    set 0 and 4,589,577 per-stage descriptors) against one mutable binding with the six allowed
+//!    types: 32 bytes a slot, 102 MiB for the full 3,342,336 slots and 3,344,393 per-stage
+//!    descriptors - and it allocates device local and BAR-mapped.
 //! 3. One slot = ONE descriptor at the slot start: the ACO assembly loads the whole slot
 //!    (`s_load_b256`, index x 32) and every access kind runs on those bytes (buffer loads, texel
 //!    formats and UBO on the first 16 bytes, image loads on all 32). The payload matrix shows one
@@ -21,6 +22,9 @@
 //!    descriptors are written as concrete types with `vkGetDescriptorEXT` at the slot start.
 //! 5. Null descriptors (buffer address 0 with WHOLE_SIZE range, image view null under
 //!    `nullDescriptor`) read zero through every kind, no fault.
+//! 6. A non-R32 texel form (R16G16B16A16_SFLOAT, the port's real typed-view blob) serves the
+//!    structured and raw reads AND the UBO reads of the same slot bit-exact; its texel fetches
+//!    convert through the descriptor's format field (no faults, all buffer-family kinds).
 //!
 //! The test shader is assembled with `spirv-as` (PATH) from the source in this file; `--asm <file>`
 //! writes the test shader's ACO assembly out for reading. Run under `VK_LAYER_KHRONOS_validation`
@@ -439,12 +443,12 @@ fn main() -> Result<(), String> {
         // source of truth) and the allocation tests reuse the run's own buffer helpers.
         let mem = instance.get_physical_device_memory_properties(phys);
         let limits = instance.get_physical_device_properties(phys).limits;
-        let d = Dev { entry, instance: instance.clone(), phys, dev: dev.clone(), queue, family, mem, pool, name: name.clone(), limits, m5: None, min_lod: false, depth_bounds: false, conservative: false, custom_border: false, present_wait: false, mesh_queries: false, keep: None, samplers: Default::default() };
+        let d = Dev { entry, instance: instance.clone(), phys, dev: dev.clone(), queue, family, mem, pool, name: name.clone(), limits, m5: None, min_lod: false, depth_bounds: false, conservative: false, custom_border: false, present_wait: false, mesh_queries: false, mutable: true, keep: None, samplers: Default::default() };
         let heap_slots = vkback::layout::HEAP_SLOTS;
         let base = vkback::layout::make(&d, heap_slots)?;
         let base_size = dbx.get_descriptor_set_layout_size(base.sets[0]);
         println!(
-            "today's seven typed bindings (heap_slots {heap_slots}): set 0 layout {} MiB, per-stage descriptors {}",
+            "the current layout::make (heap_slots {heap_slots}): set 0 layout {} MiB, per-stage descriptors {}",
             base_size >> 20,
             4 * heap_slots + 2 * (heap_slots + RAW_TWIN) + heap_slots
         );
@@ -585,16 +589,17 @@ fn main() -> Result<(), String> {
                 _ => vk::DescriptorDataEXT { p_storage_buffer: a },
             }
         }
-        let get = |kind: usize, ty: vk::DescriptorType, out: &mut [u8]| {
+        let get = |kind: usize, ty: vk::DescriptorType, ai: &vk::DescriptorAddressInfoEXT, out: &mut [u8]| {
             dbx.get_descriptor(
-                &vk::DescriptorGetInfoEXT::default().ty(ty).data(data_of(kind, &addr, &texel, &info)),
+                &vk::DescriptorGetInfoEXT::default().ty(ty).data(data_of(kind, &addr, ai, &info)),
                 out,
             );
         };
         let mut blobs = vec![vec![0u8; 64]; 6];
         for t in 0..6 {
             let bl = &mut blobs[t];
-            get(t, KINDS[t], &mut bl[..sizes[t]]);
+            let ai = if t == 2 || t == 3 { &texel } else { &addr };
+            get(t, KINDS[t], ai, &mut bl[..sizes[t]]);
             let extent = bl.iter().rposition(|x| *x != 0).map(|x| x + 1).unwrap_or(0);
             println!("blob [{:>12}] size {} written extent {extent}: {}", KIND_NAMES[t], sizes[t], hex(&bl[..sizes[t].min(32)]));
         }
@@ -662,7 +667,8 @@ fn main() -> Result<(), String> {
         let mut mbl = vec![0u8; slot as usize];
         for t in 0..6 {
             mbl.iter_mut().for_each(|x| *x = 0);
-            get(t, MUTABLE, &mut mbl);
+            let ai = if t == 2 || t == 3 { &texel } else { &addr };
+            get(t, MUTABLE, ai, &mut mbl);
             let extent = mbl.iter().rposition(|x| *x != 0).map(|x| x + 1).unwrap_or(0);
             println!("MUTABLE get_descriptor [{:>12}]: wrote {extent} of {slot} bytes: {}", KIND_NAMES[t], hex(&mbl[..extent.min(8)]));
         }
@@ -756,6 +762,32 @@ fn main() -> Result<(), String> {
             dispatch(1, 0)?;
             let ok = out_words[1] & 0xff00_0000 == 0x3f00_0000;
             println!("image_store through the {nm} descriptor: reads back {:08x} (0.5, unorm-quantized: {})", out_words[1], if ok { "yes" } else { "NO" });
+        }
+        // A typed view's texel form with a non-R32 DXGI format (the one format table maps
+        // DXGI_FORMAT_R16G16B16A16_FLOAT to R16G16B16A16_SFLOAT, a view kind the heap holds): the
+        // port writes that one form for a typed view, and the buffer family's other kinds may read
+        // the same slot. The R32_UINT texel of the matrix is the special case above.
+        let texel16f = vk::DescriptorAddressInfoEXT::default().address(data.addr).range(64 * 1024).format(vk::Format::R16G16B16A16_SFLOAT);
+        for (nm, kind) in [("uniform_texel", 2usize), ("storage_texel", 3)] {
+            let s = slot_base(0) as usize;
+            dbuf_mem[s..s + slot as usize].fill(0);
+            let mut bl = vec![0u8; slot as usize];
+            get(kind, KINDS[kind], &texel16f, &mut bl[..sizes[kind]]);
+            dbuf_mem[s..s + sizes[kind]].copy_from_slice(&bl[..sizes[kind]]);
+            let mut oks = Vec::new();
+            for &dst in &[2usize, 3, 4, 5] {
+                dispatch(dst as u32, 0)?;
+                let ok = out_words[dst] == expected(dst, 0);
+                oks.push(format!("{}: {:08x}{}", KIND_NAMES[dst], out_words[dst], if ok { " (right)" } else { "" }));
+            }
+            dispatch(7, 0)?;
+            dispatch(4, 0)?;
+            let store_ok = out_words[4] == 0xBBBB_0000;
+            println!(
+                "non-R32 texel descriptor [{nm:>12}]: {} raw store: {}",
+                oks.join(", "),
+                if store_ok { "right (bbbb0000)" } else { "NO" }
+            );
         }
         for (nm, src) in [("uniform_texel", 2usize), ("ssbo", 4)] {
             let s = slot_base(0) as usize;

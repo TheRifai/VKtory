@@ -114,7 +114,7 @@ impl Bound {
 /// that runs with the old base (or base 0, the same address) then reads the old null descriptors
 /// instead of faulting, and any write it makes through a storage binding lands in the canary;
 /// `sentinel_check` (once a second, renderer) notes the first changed word and counts hits. Read-only
-/// bindings cannot show a read. Costs the old buffer's VRAM (384 MiB on RADV gfx12). Removal: once
+/// bindings cannot show a read. Costs the old buffer's VRAM (89 MiB on RADV gfx12). Removal: once
 /// the m2 loss is explained.
 pub(crate) fn sentinel_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -131,15 +131,14 @@ impl crate::VulkanBackend {
     pub(crate) fn sentinel_prepare(&mut self) -> Result<crate::dev::Buf, String> {
         let canary = self.d.buffer(CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
         unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
+        // The buffer family's one array (binding 1), refilled with the canary as a storage-texel
+        // descriptor (`VkDescriptorAddressInfoEXT::range` is always in bytes, even for texel
+        // buffers, and `StorageTexel` matches `canary`'s `STORAGE_TEXEL_BUFFER` usage).
         let counts = crate::layout::desc_counts(self.cfg.heap_slots);
-        for b in [3u32, 4, 5] {
-            let fmt = if b == 3 { vk::Format::R32_UINT } else { vk::Format::UNDEFINED };
-            let range = if b == 3 { CANARY / 4 } else { CANARY };
-            let blob = self.buf_blob(b, canary.addr, range, fmt);
-            if let Err(e) = self.fill_array(b, counts[b as usize], &blob) {
-                self.d.free_buf(canary);
-                return Err(e);
-            }
+        let blob = self.buf_blob(crate::descjob::BufTy::StorageTexel, canary.addr, CANARY, vk::Format::R32_UINT);
+        if let Err(e) = self.fill_array(1, counts[1], &blob) {
+            self.d.free_buf(canary);
+            return Err(e);
         }
         eprintln!("vkback: dbuf0 sentinel: old resource descriptor buffer kept at {:#x} (+{:#x}), storage bindings -> canary {:#x}", self.dbuf0.addr, self.dbuf0.size, canary.addr);
         Ok(canary)
@@ -193,5 +192,15 @@ mod tests {
         check_bind([0, 0x2000]);
         assert_eq!(COUNTS[0].load(Relaxed), before + 1);
         assert!(take_notes().iter().any(|n| n.0 == KINDS[0]));
+        // The reserve slot past the title's views (`HEAP_SLOTS`) is a real slot of every family
+        // (null-filled; the reverted view clamp of 9c21137 will target it again once the flat
+        // views are excluded from the clamp); the slot after it is not, for the image family
+        // (the buffer family's twins live there).
+        let counts = crate::layout::desc_counts(crate::layout::HEAP_SLOTS);
+        for b in 0..2 {
+            assert!(check_slot(b, crate::layout::HEAP_SLOTS, counts[b as usize]), "binding {b}");
+        }
+        assert!(!check_slot(0, crate::layout::HEAP_SLOTS + 1, counts[0]), "binding 0 past its reserve slot");
+        assert!(check_slot(1, crate::layout::HEAP_SLOTS + 1, counts[1]), "the buffer family's twins start there");
     }
 }
