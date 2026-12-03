@@ -127,3 +127,28 @@ measure when this is picked up.
 Attempted and dead: AMD IBS sampling for the caller chains - the IBS PMU cannot exclude
 kernel (`PERF_PMU_CAP_NO_EXCLUDE`), so unprivileged opens fail EACCES at
 `perf_event_paranoid=2` (syscall-verified: no-exclude EACCES, exclude_kernel EINVAL).
+
+## The barrier lever measured closed (2026-12-03, evening)
+
+The house run with a cause-split census (diagnostic counters at the three barrier emission
+sites, `barrier_all` included, and a read-only-group census in `barrier_groups`: a group
+barrier whose SyncAfter is NONE orders nothing; a call whose groups all order nothing is the
+skip candidate; no behaviour change):
+
+- 2,445,468 emitted barriers in 150 s (~1,427 a frame): inline epoch heads 2,047,031 (84 %),
+  clamp-prologue barriers 345,932 (14 %), legacy `barrier_all` 6,117, precise-prologue
+  barriers 0 (direct mode, no staged copies in this run).
+- **The read-only skip removes 0.1 %**: 696,910 of 7,683,246 group barriers order nothing
+  (9.1 % of individual barriers), but only 2,579 of 1,742,591 calls (1.5 a frame) are fully
+  read-only - a call only skips when every group in it does. The gpu-time.md trace's
+  "20-33 a frame" counted more loosely. Skipping is not worth its epoch-placement risk;
+  dropped (rule 24). The maintainer's "barrier groups: almost all needed" stands confirmed
+  by a live census.
+- New observation, not this item: **12,752,653 indirect-argument clamp dispatches** in the
+  run (~7,400 a frame, 37 per clamp prologue, 345,932 clamp prologues) - the indirect-clamp
+  system is itself a per-frame GPU+CPU workload worth its own look when the indirect tasks
+  are next touched.
+
+With this, the GPU levers rank: (1) walker execution (14 ms, xlcost assets pending from the
+maintainer), (2) the title-thread Wine vprot scan (section above, ours), (3) nothing else
+measured above noise today.
