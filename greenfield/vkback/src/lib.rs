@@ -1051,41 +1051,6 @@ impl VulkanBackend {
         self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize]
     }
 
-    /// `queue_write` (descjob.rs) without its `dbuf0` check: for `queue_desc` and the descriptor jobs' sink.
-    pub(crate) fn queue_write_raw(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
-        if self.direct {
-            // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
-            if self.collecting()
-                && let Some(sel) = self.sel_of(buf)
-            {
-                let mut data = [0u8; DESC_MAX];
-                data[..bytes.len()].copy_from_slice(bytes);
-                self.desc_job(descjob::Job::Bytes { sel, len: bytes.len() as u8, off, data });
-                return;
-            }
-            // (As `run_job`'s check, for the bytes written without a job: image and sampler
-            // descriptors, audit A0.)
-            if self.aside_in_flight() {
-                let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
-                self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
-            }
-            let ptr = if buf == self.dbuf0.buf {
-                self.dbuf0.ptr
-            } else if buf == self.dbuf1.buf {
-                self.dbuf1.ptr
-            } else {
-                self.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
-            };
-            if !ptr.is_null() {
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), bytes.len()) };
-                return;
-            }
-        }
-        let mut data = [0u8; DESC_MAX];
-        data[..bytes.len()].copy_from_slice(bytes);
-        self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
-    }
-
     fn queue_desc(&mut self, binding: u32, index: u32, blob: &[u8]) {
         // Past the binding's slots the bytes would land in the next binding or past the buffer:
         // not written, counted (desccheck.rs).

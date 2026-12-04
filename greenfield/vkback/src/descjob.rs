@@ -648,6 +648,44 @@ impl VulkanBackend {
         self.queue_write_raw(buf, off, bytes);
     }
 
+    /// `queue_write` without its `dbuf0` check: for `queue_desc` and the descriptor jobs' sink.
+    pub(crate) fn queue_write_raw(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
+        if self.direct {
+            // An Execute's slots made aside: behind the helper's jobs, in order (the order rule above).
+            if self.collecting()
+                && let Some(sel) = self.sel_of(buf)
+            {
+                let mut data = [0u8; DESC_MAX];
+                data[..bytes.len()].copy_from_slice(bytes);
+                self.desc_job(Job::Bytes { sel, len: bytes.len() as u8, off, data });
+                return;
+            }
+            // (As `run_job`'s check, for the bytes written without a job: image and sampler
+            // descriptors, audit A0.)
+            if self.aside_in_flight() {
+                let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
+                self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
+            }
+            let ptr = if buf == self.dbuf0.buf {
+                self.dbuf0.ptr
+            } else if buf == self.dbuf1.buf {
+                self.dbuf1.ptr
+            } else {
+                self.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
+            };
+            if !ptr.is_null() {
+                // SAFETY: `ptr` maps the whole buffer `buf` (host-visible, mapped for the backend's
+                // life), and every caller writes inside it (`desccheck::check_slot`, the stride table's
+                // fixed layout).
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), bytes.len()) };
+                return;
+            }
+        }
+        let mut data = [0u8; DESC_MAX];
+        data[..bytes.len()].copy_from_slice(bytes);
+        self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
+    }
+
     #[inline]
     pub(crate) fn aside_mark_desc(&self, binding: u32, index: u32) {
         self.aside.borrow_mut().dirty.mark_desc(binding, index);
