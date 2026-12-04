@@ -49,6 +49,49 @@ pub struct Buf {
     pub addr: u64,
 }
 
+/// The oldest Mesa whose RADV has neither of two known driver bugs this code can reach (vkd3d-proton's
+/// workaround table, `libs/vkd3d/device_workarounds.c`, which works around both on older RADV):
+/// - before 26.2, a NULL page read through a scalar (SMEM) load hangs the GPU on a bogus page fault
+///   instead of returning 0; umem's sparse title windows leave unmapped pages bound to nothing;
+/// - before 26.3.1, coherent images were not handled right in the Vulkan memory model
+///   (MakeTexelVisible), which the translated shaders use.
+///
+/// A warning, not a stop: neither bug shows in every run, and an older driver still runs.
+const MESA_MINIMUM: (u32, u32, u32) = (26, 3, 1);
+
+/// The start-up warning for a RADV older than [`MESA_MINIMUM`]; `None` for a recent one or another
+/// driver. `version` is `driverVersion`: Mesa puts its own release there as VK_MAKE_VERSION(major,
+/// minor, patch), and a development build as just below the release it leads to (`vk_get_driver_version`,
+/// `src/vulkan/util/vk_util.c`: 26.3.0-devel reads as 26.2.99).
+fn old_mesa(driver: vk::DriverId, version: u32, info: &str) -> Option<String> {
+    let v = (version >> 22, (version >> 12) & 0x3ff, version & 0xfff);
+    let (a, b, c) = MESA_MINIMUM;
+    (driver == vk::DriverId::MESA_RADV && v < MESA_MINIMUM).then(|| {
+        format!(
+            "vkback: warning: RADV {}.{}.{} ({info}) is older than Mesa {a}.{b}.{c}, the oldest without two known driver bugs: \
+             a GPU hang when a scalar load reads an unbound sparse page (fixed in 26.2), and coherent images mishandled in the \
+             Vulkan memory model (fixed in 26.3.1). Hangs or stale texels in a run on this driver may be the driver's.",
+            v.0, v.1, v.2
+        )
+    })
+}
+
+/// Logs [`old_mesa`]'s warning for the device `phys` (once, where the device is set up).
+fn warn_old_mesa(instance: &Instance, phys: vk::PhysicalDevice) {
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    // Read before `driver`: `Properties2` holds a mutable borrow of the chained struct while it is alive.
+    let version = {
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: `phys` is a physical device of `instance`; `props` and its chain live through the call.
+        unsafe { instance.get_physical_device_properties2(phys, &mut props) };
+        props.properties.driver_version
+    };
+    let info = driver.driver_info_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(w) = old_mesa(driver.driver_id, version, &info) {
+        eprintln!("{w}");
+    }
+}
+
 /// Whether the physical device offers the extension `name`.
 fn has_ext(instance: &Instance, phys: vk::PhysicalDevice, name: &std::ffi::CStr) -> bool {
     unsafe { instance.enumerate_device_extension_properties(phys) }.is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(name)))
@@ -62,6 +105,7 @@ impl Dev {
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
             let phys = umem::choose_device(&instance).map_err(|e| e.to_string())?;
+            warn_old_mesa(&instance, phys);
             let props = instance.get_physical_device_properties(phys);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             crate::pipejob::LANES.store(crate::shader::Host::of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
@@ -152,6 +196,7 @@ impl Dev {
             let dev = m.device().clone();
             let phys = m.physical_device();
             let family = m.queue_family();
+            warn_old_mesa(&instance, phys);
             let name = instance.get_physical_device_properties(phys).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             crate::pipejob::LANES.store(crate::shader::Host::of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
             let queue = dev.get_device_queue(family, 0);
@@ -331,4 +376,29 @@ static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Held while submitting to (or presenting on, or waiting idle for) the device queue.
 pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
     umem::lockwait::lock(&QUEUE).unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn mesa(major: u32, minor: u32, patch: u32) -> u32 {
+        (major << 22) | (minor << 12) | patch
+    }
+
+    #[test]
+    fn a_radv_older_than_the_minimum_is_warned_about() {
+        let radv = vk::DriverId::MESA_RADV;
+        // Below: the release before (and 26.3.1-devel, which reads as 26.3.0), an older one, a development build.
+        assert!(old_mesa(radv, mesa(26, 3, 0), "Mesa 26.3.0").is_some());
+        assert!(old_mesa(radv, mesa(26, 1, 6), "Mesa 26.1.6").is_some());
+        assert!(old_mesa(radv, mesa(25, 99, 99), "Mesa 26.0.0-devel").is_some());
+        // At or above it, a later development build, and any other driver.
+        assert!(old_mesa(radv, mesa(26, 3, 1), "Mesa 26.3.1").is_none());
+        assert!(old_mesa(radv, mesa(26, 99, 99), "Mesa 27.0.0-devel").is_none());
+        assert!(old_mesa(radv, mesa(27, 0, 0), "Mesa 27.0.0").is_none());
+        assert!(old_mesa(vk::DriverId::AMD_PROPRIETARY, mesa(2, 0, 0), "").is_none());
+        let w = old_mesa(radv, mesa(26, 1, 6), "Mesa 26.1.6").unwrap();
+        assert!(w.contains("RADV 26.1.6") && w.contains("Mesa 26.3.1"), "{w}");
+    }
 }

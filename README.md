@@ -118,8 +118,8 @@ merged, however useful they are elsewhere. Work on other platforms happens in yo
 
 Requirements:
 
-- Linux on x86-64, Mesa/RADV, a Vulkan 1.3 driver with the extensions vkback asks for (it says
-  which one is missing at start).
+- Linux on x86-64, Mesa/RADV 26.3.1 or newer, a Vulkan 1.3 driver with the extensions vkback asks for (it says
+  which one is missing at start). Older RADV has two known bugs this code can reach; vkback warns at start then.
 - Rust via rustup; `rust-toolchain.toml` pins the version and the `x86_64-pc-windows-msvc` target.
 - [cargo-xwin](https://github.com/rust-cross/cargo-xwin) for the Windows (PE) side.
 - `glslc` (shaderc) for vkback's helper shaders.
