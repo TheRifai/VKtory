@@ -18,7 +18,8 @@
 #                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
-#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given.
+#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given;
+#                   leave a burst time to finish (about frames/25 s) before the next shot event.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -94,8 +95,9 @@ world_at() {
                 frames=${arg:-1}
                 [ "$kind" = shot ] && frames=1
                 [[ $frames =~ ^[1-9][0-9]*$ ]] || { echo "world_at: bad frame count in '$ev'"; continue; }
-                printf '%s\n' "$frames" > "$D/shot.req"
-                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm"
+                # Written whole, then renamed: vkback reads a .req it finds empty as one frame.
+                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
                 shots=$((shots + frames)) ;;
             *) echo "world_at: unknown event '$ev' (want key, burst or shot)" ;;
         esac
