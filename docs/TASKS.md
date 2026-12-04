@@ -2,9 +2,12 @@
 
 Open work for contributors, grouped by area. Each item has a goal, what is already known, and where to start.
 Measurements and the reasoning behind them live in `docs/learnings/`; read the "Current state" section of the
-topic file before you start. Every number below was measured on the reference system (AMD RX 9070 XT / RDNA4,
-16 GB VRAM, Ryzen 7 5800X, 32 GB DDR4-3600 CL18 (2x16 GB), Mesa/RADV 26.3, Linux, KWin/Wayland via Xwayland, Proton 11), unless noted. Re-measure on
-other hardware before you rely on one.
+topic file before you start. The reference system is an AMD RX 9070 XT (RDNA4, 16 GB VRAM), a Ryzen 7 9800X3D
+with SMT off (8 cores, 8 logical CPUs), 32 GB DDR5-6000, Mesa/RADV 26.3, Linux, KWin/Wayland via Xwayland and
+Proton 11. Numbers dated 2026-12-03 or later were measured on it, unless noted. Earlier and undated numbers
+may come from the previous CPU and memory (Ryzen 7 5800X, 16 logical CPUs, 32 GB DDR4-3600 CL18), same card.
+Where a number depends on the CPU count (thread pools follow `cores::scaled`), on single-core speed or on
+memory speed, or when you are on other hardware, re-measure it before you rely on it.
 
 Ground rules that apply to every item:
 
