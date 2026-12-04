@@ -20,7 +20,15 @@ impl VulkanBackend {
         self.texw.publish();
     }
 
-    /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on.
+    /// Live: a copy into `dst` was recorded: counted (`census_copy_dst`), then [`Self::gpu_wrote`].
+    pub(crate) fn copy_wrote(&mut self, dst: u64) {
+        self.census_copy_dst(dst);
+        self.gpu_wrote(dst);
+    }
+
+    /// Live: the GPU wrote `id` (a copy or resolve into it): its host image is the contents from now
+    /// on. Called only once that command is recorded: a copy refused or not recorded wrote nothing, so
+    /// the title's bytes still are the contents and the watch stays.
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
         if self.texw.watched(id) {
             self.texw.remove(id);

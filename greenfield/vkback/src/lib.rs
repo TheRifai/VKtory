@@ -3623,8 +3623,6 @@ impl Backend for VulkanBackend {
         self.ensure_image(dst, true);
         self.ensure_image(src, true);
         self.used_now(src);
-        self.census_copy_dst(dst);
-        self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
         if dst == src {
             // D3D12 requires two different resources; a copy onto itself leaves the bytes as they were, so skipping it is the
@@ -3649,7 +3647,7 @@ impl Backend for VulkanBackend {
                 let (m, l) = (n % d.mips.min(s.mips), n / d.mips.min(s.mips));
                 let e = ext(&s);
                 let r = vk::ImageCopy::default().src_subresource(copysub::sub_layers(s.fmt, s.mips, s.layers, l * s.mips + m)).dst_subresource(copysub::sub_layers(d.fmt, d.mips, d.layers, l * d.mips + m)).extent(vk::Extent3D { width: (e.width >> m).max(1), height: (e.height >> m).max(1), depth: (e.depth >> m).max(1) });
-                self.copy_image_region(cb, &s, &d, r);
+                if self.copy_image_region(cb, &s, &d, r) { self.copy_wrote(dst); }
             }
             self.dirty = true;
             self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
@@ -3662,7 +3660,7 @@ impl Backend for VulkanBackend {
                 vk::ImageCopy::default().src_subresource(sub(&s)).dst_subresource(sub(&d)).extent(vk::Extent3D { width: (e.width >> m).max(1), height: (e.height >> m).max(1), depth: (e.depth >> m).max(1) })
             })
             .collect();
-        self.copy_image_regions(cb, &s, &d, &regions);
+        if self.copy_image_regions(cb, &s, &d, &regions) { self.copy_wrote(dst); }
         self.dirty = true;
         self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
     }
@@ -3684,8 +3682,6 @@ impl Backend for VulkanBackend {
         self.ensure_image(dst.resource, true);
         self.ensure_image(src.resource, true);
         self.used_now(src.resource);
-        self.census_copy_dst(dst.resource);
-        self.gpu_wrote(dst.resource);
         use frame::d3d::TexLocKind::*;
         match (dst.what, src.what) {
             (Subresource(n), Placed { offset, width, height, depth, row_pitch, format }) => {
@@ -3729,6 +3725,7 @@ impl Backend for VulkanBackend {
                     .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                     .image_extent(vk::Extent3D { width: w, height: h, depth: d.max(1) });
                 unsafe { self.vk.cmd_copy_buffer_to_image(cb, sbuf, img.image, vk::ImageLayout::GENERAL, &[region]) };
+                self.copy_wrote(dst.resource);
             }
             (Placed { offset, row_pitch, width, height, format, depth }, Subresource(n)) => {
                 let (Some(_), Some(&(base, _))) = (self.images.get(&src.resource), self.buffers.get(&dst.resource)) else {
@@ -3755,7 +3752,7 @@ impl Backend for VulkanBackend {
                     .dst_subresource(copysub::sub_layers(d.fmt, d.mips, d.layers, dn))
                     .dst_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                     .extent(vk::Extent3D { width: bw, height: bh, depth: bd.max(1) });
-                self.copy_image_region(cb, &s, &d, region);
+                if self.copy_image_region(cb, &s, &d, region) { self.copy_wrote(dst.resource); }
             }
             _ => self.fail("texture copy kind not supported", String::new),
         }
@@ -3773,7 +3770,6 @@ impl Backend for VulkanBackend {
     /// that the title does this; the note below counts it (audit A28). If it fires: resolve
     /// through a pass with views in `format`.
     fn resolve(&mut self, dst: Id, dst_sub: u32, src: Id, src_sub: u32, format: u32) {
-        self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
         let Some(cb) = self.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
@@ -3793,6 +3789,7 @@ impl Backend for VulkanBackend {
         let ext = copysub::resolve_extent((s.desc.width as u32, s.desc.height), (d.desc.width as u32, d.desc.height), ss.mip_level, ds.mip_level);
         let r = vk::ImageResolve::default().src_subresource(ss).dst_subresource(ds).extent(ext);
         unsafe { self.vk.cmd_resolve_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[r]) };
+        self.gpu_wrote(dst);
         self.dirty = true;
     }
 
