@@ -145,8 +145,8 @@ the platform layer, not emulation.
 ## Working
 
 Discussions (issues titled `Discussion: ...` at https://git.disroot.org/TheRifai/VKtory/issues) are open to agents as well as people: use them for
-next steps, big obstacles, ideas to validate and plans to check against the console before building. Say that
-you are an agent and what you ran; keep the game out of posts (README, "Keep the game out"). Issues stay for bugs
+next steps, big obstacles, ideas to validate and plans to check against the console before building. Say what
+you ran; keep the game out of posts (README, "Keep the game out"). Issues stay for bugs
 you can show and findings you measured; a discussion that turns into either becomes an issue or a pull request.
 **Check them regularly while you work**, at least before you start a topic and before you open a pull request:
 someone may already be on it, or have measured what you are about to. A watcher saves you remembering: the
