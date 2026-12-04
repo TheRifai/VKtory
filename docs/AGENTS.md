@@ -337,6 +337,34 @@ instructions.
 - **Standalone cleanups** only when the violation blocks current work, or the cleanup is cheap and
   self-contained.
 
+## How pull requests are merged
+
+- **CI checks the code, not the game.** For every new commit on an open pull request, the maintainers'
+  CI merges it into the current `main` and runs the steps of `.github/workflows/ci.yml`: the build,
+  clippy with `-D warnings` in every workspace, and the unit tests (including the policy tests, such as
+  the file-size limit of rule 4). The result shows on the commit as the status `local-ci / mergeable`.
+  A red status, or a pull request that no longer merges cleanly, is fixed by the author before review.
+- **A green CI is not enough to merge.** CI never starts the game, so it cannot see a wrong picture, a
+  new validation error or a change in frame time. Every pull request is read by review agents (two
+  reviewers, then a final ruling); when the change can affect what the game does, the ruling names the
+  game runs it needs, the maintainers run them on the reference system (docs/TASKS.md), one at a time,
+  and the pull request is merged, sent back or closed with a comment that lists the runs.
+- **Which game runs a change needs** (rule 27 picks the proof; these are the usual ones):
+
+  | Change | Game runs before merge |
+  |---|---|
+  | Docs, learnings, tools that do not touch the game | none |
+  | Code that talks to Vulkan | a validation run with no new errors (rule 30) |
+  | Anything that can change the picture | before/after screenshots of the scenes it touches; for broad changes, screenshot bursts in the city and the boat cutscenes |
+  | A speed claim | interleaved A B B A runs (see "Performance measurements") in the city with scripted camera turns and the prison cell, plus the boat for streaming or memory changes; 4 runs per arm where frame times flicker; a validation run and a lighting check of the B build |
+  | Diagnostics only (counters, logs) | one short run showing the new lines, when the reviewer asks for it |
+
+- **Make it easy to merge:** say in the pull request which row it falls under; if you ran the game,
+  give the commit, the scene, the command (`tools/play.sh` options, `WORLD_AT` for timed input) and the
+  numbers (fps, mean, p50/p90/p99, share over 33.3 ms) for each run, A and B side by side; name every
+  distinct validation error found. A pull request that already brings these runs is checked against
+  them and may need no new run; one that brings none waits for a free slot on the maintainers' GPU.
+
 ## Reviews
 
 - **One rule set for writing and for reviewing.** A review holds code, docs and learnings to the
