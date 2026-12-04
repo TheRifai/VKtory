@@ -414,6 +414,7 @@ impl Live {
                 crate::maporder::stop();
                 let fault = self.be.d.keep.as_ref().and_then(|m| m.device_fault()).unwrap_or_else(|| "the driver gives no account".into());
                 (self.log)(&format!("vkback live: DEVICE LOST at present {}: {fault}; the renderer stops recording and frees its work (issues: {:?})", self.stats.presents, self.be.issues.iter().filter(|(k, _)| k.contains("lost") || k.contains("failed")).collect::<Vec<_>>()));
+                self.be.stage_lost();
                 self.be.release_after_loss();
             }
             self.answer_signals(d);
@@ -651,7 +652,10 @@ impl Live {
                 // Slots written again from title memory (`Live::retry_slot_reads`).
                 let retry = self.retry_slot_reads();
                 self.stats.slots_retried += retry.len() as u64;
+                // vkback writes these again with unchanged words (counted apart by descstage).
+                self.be.retry_pass(true);
                 self.slot_reads(&retry, seq);
+                self.be.retry_pass(false);
                 self.be.index_slots_end();
                 let drop = self.lag > self.lag_limit;
                 // Textures whose memory was written since: filled again ahead of these lists.

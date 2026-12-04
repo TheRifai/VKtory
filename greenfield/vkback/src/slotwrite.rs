@@ -248,7 +248,7 @@ impl VulkanBackend {
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
         // that cannot be made below reads as null, not as the slot's previous view, as victory-gpu's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
-        self.slot_reset(index);
+        let shown_before = self.slot_reset(index);
         self.slot_writes.0 += 1;
         // Replay statistics only: a set of every slot ever written was a cache miss per write live.
         if !self.live && !self.written.insert(index) {
@@ -545,7 +545,7 @@ impl VulkanBackend {
                 self.texback_slot(index, (!srv).then_some(resource));
                 // An image made while earlier batches may still run shows only once they ran
                 // (devlost-3, `hold_new`; victory-gpu show_new_later): null until then.
-                if self.hold_new(addr, index, im) {
+                if self.hold_new(addr, index, im, resource, shown_before) {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
@@ -568,6 +568,7 @@ impl VulkanBackend {
         let exit = body();
         self.slot_exit(addr, known_index, exit);
         self.stride_zeros_owed();
+        self.stage_write_end();
     }
 
     pub(crate) fn slot_retry_fail(&mut self, addr: u64) -> u32 {
@@ -639,8 +640,11 @@ impl VulkanBackend {
     }
 
     /// Before a slot is written (`write_view`): what it showed goes (its image, twin, copy of an
-    /// unaligned view, stride table entries).
-    pub(crate) fn slot_reset(&mut self, index: u32) {
+    /// unaligned view, stride table entries), tagged `serial + 1` (`descstage` checks the tag
+    /// against a staging's carrier). Returns the slot's `slotcache` flags before the reset
+    /// (`FLAG_IMAGE`, `FLAG_BUFFER`, `FLAG_HOOK`).
+    pub(crate) fn slot_reset(&mut self, index: u32) -> u8 {
+        self.stage_reset(index);
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
         let prev = self.slot_flags.take_bits(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER);
         if (prev & slotcache::FLAG_HOOK) != 0 || oob {
@@ -661,6 +665,7 @@ impl VulkanBackend {
         if (prev & slotcache::FLAG_BUFFER) != 0 {
             self.stride_owed = Some(index);
         }
+        prev
     }
 
     /// The zero stride entries `slot_reset` owes, unless `write_buffer` wrote the slot's own.

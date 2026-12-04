@@ -125,6 +125,7 @@ impl VulkanBackend {
     pub(crate) fn retire(&mut self) {
         // SAFETY: `timeline` is the backend's own timeline semaphore, alive as long as the device.
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        self.stage_retire(done);
         self.lat_collect(done);
         self.fill_clock_collect(done);
         let mut keep = vec![];

@@ -279,6 +279,12 @@ impl VulkanBackend {
         self.tex_keys.get(&id).is_some_and(|&(_, h)| h != GPU_UNFILLED)
     }
 
+    /// Whether `id` is filled from title memory and its first fill is still owed (`GPU_UNFILLED`):
+    /// its image is cleared until then.
+    pub(crate) fn first_fill_owed(&self, id: u64) -> bool {
+        self.tex_keys.get(&id).is_some_and(|&(_, h)| h == GPU_UNFILLED)
+    }
+
     /// Live: counts a texture by its console tiling (`tex_tiling`).
     pub(crate) fn count_tiling(&mut self, info: &frame::texture::TextureInfo) {
         use frame::texture::Tiling;
