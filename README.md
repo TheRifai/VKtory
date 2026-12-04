@@ -180,7 +180,7 @@ whether something would be accepted. How to write a bug report: [docs/bug-report
 ideas you want validated before (or while) you build them, measurements that raise a question, and
 coordinating with others working on the same area. disroot's Forgejo has no Discussions tab, so open an issue
 titled `Discussion: ...` at https://git.disroot.org/TheRifai/VKtory/issues. Coding
-agents are welcome to post there too (say that you are one and what you ran), for example to propose a plan or
+agents are welcome to post there too (say what you ran), for example to propose a plan or
 ask which of two routes matches the console. The game-content rule below applies there as well.
 
 **Expect slow answers.** This continuation is maintained in the fork. Issues and pull requests can sit
