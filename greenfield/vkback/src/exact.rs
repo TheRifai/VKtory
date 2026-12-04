@@ -436,4 +436,26 @@ mod tests {
         assert_eq!(h.attach(1, key(0x2, MOST + 1), 1), None);
         assert!(h.is_empty());
     }
+
+    /// A setup flush while lists are open moves the tags of homes let go to the lists' serial
+    /// (`retire::move_list_tags`): `passed` names what `retire` frees, by the moved tags.
+    #[test]
+    fn homes_let_go_follow_a_moved_tag() {
+        let mut h = Homes::default();
+        let _ = h.attach(1, key(0x1002, 6), 1).unwrap();
+        let _ = h.attach(2, key(0x2002, 6), 1).unwrap();
+        let _ = h.attach(3, key(0x3002, 6), 1).unwrap();
+        // Two homes let go by the open lists (serial 10, tag 11), one before them (tag 10).
+        h.detach(1, 11);
+        h.detach(2, 11);
+        h.detach(3, 10);
+        assert_eq!(crate::retire::move_tag(h.later_tags(), 11, 12), 2);
+        // The setup batch at 11 is done: only the older home goes.
+        assert_eq!(h.passed(11).collect::<Vec<_>>(), vec![10]);
+        h.retire(11);
+        assert_eq!(h.passed(11).count(), 0);
+        assert_eq!(h.passed(12).collect::<Vec<_>>(), vec![12, 12]);
+        h.retire(12);
+        assert_eq!(h.passed(u64::MAX).count(), 0);
+    }
 }

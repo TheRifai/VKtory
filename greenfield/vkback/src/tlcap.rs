@@ -901,4 +901,15 @@ mod tests {
         cleared(0x40);
         with(|s| assert!(!s.nulled.contains_key(&0x40)));
     }
+
+    /// Readbacks recorded into open lists go with the lists' serial at a setup flush.
+    #[test]
+    fn readbacks_follow_a_moved_tag() {
+        let pend = |serial| Pending { serial, off: 0, len: 4, file: String::new() };
+        with(|s| s.pending = vec![pend(11), pend(10), pend(11)]);
+        assert_eq!(move_tags(11, 12), 2);
+        with(|s| assert_eq!(s.pending.iter().map(|p| p.serial).collect::<Vec<_>>(), vec![12, 10, 12]));
+        assert_eq!(move_tags(11, 12), 0);
+        with(|s| s.pending.clear());
+    }
 }

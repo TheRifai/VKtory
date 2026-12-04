@@ -693,4 +693,20 @@ mod tests {
         assert_eq!(a.release(7), vec![(0x2000, 7)]);
         assert!(!a.held_read(0x2000));
     }
+
+    /// An image whose memory did not bind leaves no hold behind; others keep theirs.
+    #[test]
+    fn an_unmade_image_is_not_fresh() {
+        use vk::Handle;
+        let mut a = Arena::default();
+        let (i, j) = (vk::Image::from_raw(0x10), vk::Image::from_raw(0x20));
+        a.made(i, 5);
+        a.made(j, 5);
+        a.unmade(i);
+        assert!(!a.is_fresh(i));
+        assert!(a.is_fresh(j));
+        // Not made at all: nothing to drop.
+        a.unmade(vk::Image::from_raw(0x30));
+        assert!(a.is_fresh(j));
+    }
 }
