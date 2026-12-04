@@ -17,7 +17,8 @@ const QUEUE: u64 = 0x6200_0000;
 /// A slot's words that are no view.
 const EMPTY: [u32; 3] = [0; 3];
 
-fn setup() -> Live {
+/// A live backend on a umem device of its own, with no title (also flatviews.rs's zero-check test).
+pub(crate) fn setup() -> Live {
     let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
     let dir = std::env::temp_dir().join("vkback-twinslots");
     let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
