@@ -20,16 +20,16 @@ when the game plays **at console parity or better**, meaning all four of these h
 4. **Reach.** The same on the reference card (RX 9070 XT, RADV) first, then smaller cards (8 GB), other drivers
    and the Series S version.
 
-## Where it stands (2026-12-03)
+## Where it stands (2026-12-04)
 
 | Area | State |
 |---|---|
-| Speed, city run (`city70`) | p50 36.5 ms, mean 47.2 ms (21.2 fps), p99 165.6 ms; renderer 25.7, title wait 18.3, GPU 22.7 ms. From an uncontrolled play session (2026-12-03 22:20, with BCPack tables); a controlled baseline with scripted turns is due. |
-| Speed, prison cell (`prison`) | about 22-23 fps, mean 43-45 ms. Measured 2026-11-29; predates several merges. |
+| Speed, city run (`city70`, scripted turns) | mean 40.0-41.1 ms (24.4-25.0 fps), p99 70-81 ms, 83-85 % of frames over 33.3 ms. Controlled A/B/B/A main arms, 140 world s, warm store, BCPack tables (2026-12-04, on 2ae0319). |
+| Speed, prison cell (`prison`) | mean 37.1-37.4 ms (26.7-26.9 fps), p99 122-132 ms, 56-57 % of frames over 33.3 ms. Controlled A/B/B/A main arms, 140 world s (2026-12-04, on 2ae0319). |
 | Speed, boat start with its cutscenes | about 22 fps, mean 45 ms, about 86 % of frames over 33.3 ms (2026-12-03, T6). |
 | Speed, house (`rt1`-`rt3`) | about 17-19 fps when the view takes in the city. Used mainly as the validation and picture scene. |
 | Where a heavy frame goes | City70 in play: renderer about 26 ms, title wait about 18 ms, GPU about 23 ms; the frame is bound by the CPU chain, and streaming makes the tail. The house save's view of the city is the GPU-heavy case: GPU 45.5 ms (learnings/city-view-gpu.md). |
-| Picture | Most scenes render correctly: prison RT light, boat and cutscenes, faces, glass, video. Open: hair flicker, headlights, LOD cross-fades, a shadow flicker in a boat cutscene, long-session black world. |
+| Picture | Most scenes render correctly: prison RT light, boat and cutscenes, faces, glass, video. Hair flicker fixed by PR #2 (merged 2026-12-04). Open: headlights, LOD cross-fades, a shadow flicker in a boat cutscene, long-session black world. |
 | Validation | One known Vulkan validation error left (`06409`, the 128 GiB buffer); the three descriptor-limit errors are gone since the two-family layout merged. |
 | Stability | 45-minute sessions without a crash; a rare title crash and a rare device loss remain open. |
 
@@ -65,7 +65,7 @@ makes speed numbers meaningless) or come after it.
 - Scaling with crowds: the city and prison cost more because of the number of characters. Measure how renderer time grows with draw count.
 
 ### 2. Speed: GPU time
-- Ray tracing and GI compute (the biggest single dispatches). The ray-walker "memflat" change has a GPU A/B pending (`learnings/gpu-time.md`).
+- Ray tracing and GI compute (the biggest single dispatches). Next: an offline ACO census of the heavy shaders, then pipeline robustness on the 14 shaders that need it (`learnings/gpu-time.md`).
 - Overhead that the console does not have: depth-twin copies, texture refills, clamp prologues.
 - Memory placement: VRAM vs GTT for hot resources. Hardware BVH node tests.
 - Barriers: closed, measured no gain (a read-only skip saves 0.1 %; the 4.8 ms sync class is mostly profiler overhead).
@@ -75,7 +75,7 @@ makes speed numbers meaningless) or come after it.
 - Present pacing: VRR full screen (in review), pacing without VRR, native Wayland.
 
 ### 4. Picture parity (TASKS "Parity and correctness")
-- Hair brightness flicker. PR #2 (depth twins) is under test.
+- Hair brightness flicker: fixed by PR #2 (depth twins, merged 2026-12-04).
 - Headlights cast no light. LOD cross-fades ignore the per-pixel sample mask.
 - A shadow flicker on a character in a boat cutscene. Clothing drawn see-through after long sessions.
 - Ray tracing and GI parity in all scenes, not only the prison cell.
@@ -95,6 +95,7 @@ makes speed numbers meaningless) or come after it.
 
 ### 8. Tooling and process
 - `tools/bench`: one command that runs the reference scenes with scripted input, A/B/B/A against main, and a report that names what failed.
+- Timed input from world entry (`WORLD_AT` in tools/play.sh, in review), so scripted runs need no second process.
 - Recorded walk scripts through the city and the prison, so moving through crowds is measured too, not only standing.
 - On-card GPU tests in CI, or a nightly bench on the reference card. The picture gate as part of every PR check.
 
@@ -102,21 +103,20 @@ makes speed numbers meaningless) or come after it.
 
 **Phase 0: a trustworthy baseline (now).**
 - Finish `tools/bench`.
-- Take baselines on current main in the city, prison and boat scenes.
+- City (scripted turns) and prison baselines on main: recorded 2026-12-04 (see above). The boat baseline is still due.
 - Merge the GTT age sweep.
-- Settle PR #2 (hair).
-- Controlled city70 (scripted turns) and prison baselines with BCPack tables.
 
 Exit: every PR can be judged with one command, and the baseline numbers are recorded.
 
 **Phase 1: the biggest frame-time wins.**
 One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
-1. The texture streaming path: no null gap when the title swaps a texture chain (the pops), then refill only what changed. Title-side work may run alongside; every A/B reports refills per arm (learnings/prison30.md superseded the all-GTT result).
-2. Wine's protection scan: find our caller (the title makes no memory queries; task 10), then fix it.
-3. Heap sync on the title thread (TASKS "The serial frame chain").
-4. Index slots.
-5. GPU: the memflat walker A/B, then clamp prologues.
-6. Frames of 100 ms or more: remapper waits at present, waits inside Execute.
+1. The texture streaming path: hold the old image instead of a null gap when the title swaps a texture (hold-old, under test), then bound the refill to what changed. Every A/B reports refills per arm (learnings/prison30.md superseded the all-GTT result).
+2. Heap sync on the title thread, step A then step B (TASKS "The serial frame chain").
+3. Remap release stuck behind the sparse-bind flush lock.
+4. Wine's protection scan: find our caller, and fix it only if it costs 2 ms a frame or more.
+5. Index slots.
+6. GPU: an offline ACO census, then pipeline robustness on the 14 shaders; clamp prologues.
+7. The remaining frames of 100 ms or more: remapper waits at present, waits inside Execute.
 
 Exit: the mean frame time in the city and the prison is under 33.3 ms.
 
