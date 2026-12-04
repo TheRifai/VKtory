@@ -1,6 +1,4 @@
-//! Work spread over threads kept for it (`each_view`, `each_under`): the heaps' records and the
-//! views picked by index (`descriptor::sync`), and the page watch's asks (`watch`). Taken from
-//! the D3D12 path's landing (land.rs, removed 2026-11-29), whose pool these were.
+//! Worker pool for copying heap records during descriptor sync.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::OnceLock;
@@ -128,18 +126,17 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
     Some((work, state.next - 1))
 }
 
-/// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`; with this one, 4, 6
-/// for records, on 24 logical processors, scaled to these: 3 and 4 on 16;
-/// 1: on this one alone). Those for `records`, the heaps' records copied as
-/// bytes, are others than those for the views picked by index: submissions
-/// wait for the first, lists for the second, and each kept the other waiting.
-pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
-    static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
-    POOLS[usize::from(records)]
+/// Calls `f` with every number below `count` on this thread and the heap-record workers.
+/// `VICTORY_VIEW_THREADS` sets the pool size including this thread.
+pub(crate) fn each_view(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| crate::cores::scaled(if records { 6 } else { 4 }, 1));
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+            let threads = std::env::var("VICTORY_VIEW_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| crate::cores::scaled(6, 1));
+            Pool::new("victory-records", threads.clamp(1, 16))
         })
         .each(count, f);
 }

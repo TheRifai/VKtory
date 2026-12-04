@@ -118,7 +118,7 @@ pub(crate) fn sync_heaps() {
         let in_place = step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
-        crate::spread::each_view(true, found.len(), &|n| {
+        crate::spread::each_view(found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
