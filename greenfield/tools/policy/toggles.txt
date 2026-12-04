@@ -68,6 +68,7 @@ VICTORY_WAVE_WHY debug
 
 # --- greenfield: vkback, vkback-unix, umem
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
+VKB_DESC_ORDERED       ab     1 = a new image's slot bytes are staged into the setup buffer behind the batches before it, instead of held null (descstage.rs, Goal H b''); strict 0|1
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)

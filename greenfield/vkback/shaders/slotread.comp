@@ -1,0 +1,13 @@
+#version 460
+// slotread.comp: the staged descriptor copies' device tests (src/descstage/gpu_tests.rs). Reads one
+// texel of the storage image in slot `slot` of a descriptor-buffer array, picked by index in the
+// shader as the title's shaders pick theirs, and stores it at `at` of the output buffer.
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D slots[8];
+layout(buffer_reference, std430) buffer Out { uint v[]; };
+layout(push_constant) uniform Pc { Out o; uint slot; uint at; } pc;
+
+void main() {
+    pc.o.v[pc.at] = imageLoad(slots[pc.slot], ivec2(0, 0)).x;
+}

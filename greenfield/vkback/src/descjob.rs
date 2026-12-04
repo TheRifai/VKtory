@@ -1084,6 +1084,35 @@ mod tests {
         assert_eq!(collect(ALL_BINDINGS), vec![(0, 10), (1, 10), (1, 10 + crate::RAW_TWIN)]);
     }
 
+    /// The guard comes before the collect split (ruling change 2): while collecting, a pending
+    /// slot's null job and buffer view job are not collected (they run on the renderer and their
+    /// bytes go through the sink, `queue_write_raw`, into the stage list); a slot not pending and
+    /// mode 0 collect as before.
+    #[test]
+    fn a_pending_slots_jobs_are_not_collected_in_mode_1() {
+        let buf = |index| Job::Buf(BufJob { index, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(4), null_mask: 0 });
+        let mut a = Aside { collecting: true, ..Default::default() };
+        a.stage.mode = 1;
+        a.dirty.mark_desc(0, 5);
+        a.dirty.mark_desc(0, 6);
+        a.dirty.set_pending(5);
+        assert_eq!(a.collect_null(5, None), Some(1), "pending: runs now");
+        assert!(a.dirty.pending(5), "the null's take keeps the pending bit");
+        assert!(!a.collect_job(Job::Null { index: 5, mask: 1, stride_entry: None }));
+        assert!(!a.collect_job(buf(5)));
+        assert!(a.jobs.is_empty(), "nothing of slot 5 reaches the helper");
+        assert_eq!(a.collect_null(6, None), None, "not pending: collected");
+        assert!(a.collect_job(buf(6)));
+        assert!(a.collect_job(Job::Bytes { sel: 0, len: 4, off: 0, data: [0; crate::DESC_MAX] }));
+        assert_eq!(a.jobs.len(), 3);
+        // Mode 0 counts only: a pending bit never set there, and collection is unchanged.
+        let mut z = Aside { collecting: true, ..Default::default() };
+        z.dirty.mark_desc(0, 5);
+        z.dirty.set_pending(5);
+        assert_eq!(z.collect_null(5, None), None);
+        assert!(z.collect_job(buf(5)));
+    }
+
     #[test]
     fn collect_null_and_stride_writes_fuse_or_skip_empty() {
         let mut a = Aside { collecting: true, ..Default::default() };

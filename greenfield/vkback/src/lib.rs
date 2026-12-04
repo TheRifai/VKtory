@@ -1064,6 +1064,7 @@ impl VulkanBackend {
 
     /// Fills a whole descriptor array with one blob (initial state), through staging, immediately.
     fn fill_array(&mut self, binding: u32, count: u32, blob: &[u8]) -> Result<(), String> {
+        self.stage_none_pending("fill_array");
         let sz = blob.len() as u64;
         let total = u64::from(count) * sz;
         let base = self.boff[binding as usize];
@@ -1601,6 +1602,7 @@ impl VulkanBackend {
             }
         };
         self.wait_gpu();
+        self.stage_none_pending("use_direct_descriptors");
         let st = self.strides.as_ref().unwrap().buf;
         let pairs = [(self.dbuf0.buf, b0.buf, self.dbuf0.size), (self.dbuf1.buf, b1.buf, self.dbuf1.size), (st, bs.buf, bs.size)];
         let r = self.d.one_shot(|cb| unsafe {
@@ -1693,12 +1695,6 @@ impl VulkanBackend {
         self.prof.borrow_mut().clear();
         // The 24 costliest timed labels, then every count-only one (`pf_count`: no time to sort by).
         v.iter().filter(|(_, (t, _))| *t > 0.0).take(24).chain(v.iter().filter(|(_, (t, _))| *t == 0.0)).map(|(k, (t, n))| format!("{k} {:.0} ms/{n}", t * 1e3)).collect::<Vec<_>>().join("; ")
-    }
-
-    /// Live debugging: every op submitted and waited for alone, with pipeline statistics per draw.
-    pub fn debug_ops(&mut self, on: bool) {
-        self.batch = !on;
-        self.qstats = on && self.qpool != vk::QueryPool::null();
     }
 
     /// A pipeline's graphics state and shaders, for the live trace.
@@ -3855,6 +3851,7 @@ impl Backend for VulkanBackend {
         let mut cbs = std::mem::take(&mut self.ended);
         // The setup work (image init, uploads, fills) goes first, in the same submission.
         let setup = self.take_setup();
+        self.stage_left_behind("submit");
         if let Some((first, _)) = &setup {
             cbs.splice(0..0, first.iter().copied());
         }

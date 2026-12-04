@@ -39,10 +39,27 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// The most bytes one vkCmdUpdateBuffer takes (VUID-vkCmdUpdateBuffer-dataSize-00037).
 pub const MAX_UPDATE: usize = 65536;
 
-/// `VKB_DESC_ORDERED`: 0 here (counting only); the switch comes with the next change. The backend
-/// keeps it in `Stage::mode` (`stage_init`), which the tests set.
+/// `VKB_DESC_ORDERED` (ab, default 0): `0` holds a new image's slot null until the batches sent
+/// before it ran (`hold_new`, today's path) and counts what mode 1 would stage; `1` stages the
+/// slot's bytes into the setup buffer (this module). Read here only, once; any other value stops
+/// the start (`Live::new` reads it first, `stage_init`). The backend keeps it in `Stage::mode`.
+/// Owner: Goal H (staged descriptor copies b'', Fable's point-1 ruling 2026-12-04). Reason: a held
+/// slot shows nothing for a frame or more (the one-frame pop, docs/TASKS.md "Newly made images show
+/// empty for a frame"); whether staging removes those pops with no device loss, no wrong picture
+/// and no cost is the open question of the Goal H gate. Removal: once the gate answers it, mode 1
+/// becomes plain code and `hold_new`'s hold path and mode 0 go (rule 23), or this module goes.
 pub(crate) fn mode() -> u8 {
-    0
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(crate::envc!("VKB_DESC_ORDERED").ok()).unwrap_or_else(|e| panic!("{e}")))
+}
+
+/// The switch's value: unset is 0; `0` or `1` exactly; anything else is an error.
+pub(crate) fn parse_mode(v: Option<&str>) -> Result<u8, String> {
+    match v {
+        None | Some("0") => Ok(0),
+        Some("1") => Ok(1),
+        Some(v) => Err(format!("VKB_DESC_ORDERED={v:?}: must be 0 or 1")),
+    }
 }
 
 /// Whether a hold case can be staged: a slot of the primary heap (`heap`, the range `slot_index`
@@ -706,7 +723,28 @@ impl VulkanBackend {
     pub fn stage_init(&mut self) {
         self.aside.borrow_mut().stage.mode = mode();
     }
+
+    /// Change 10 of the ruling, at every submission that carries lists or the setup: the staged
+    /// records went with the setup buffer `take_setup` just took; any left behind would reach the
+    /// GPU after this submission, later than the old image they replace is kept alive for.
+    pub(crate) fn stage_left_behind(&self, site: &'static str) {
+        let a = self.aside.borrow();
+        if !a.stage.recs_empty() {
+            umem::loud::invariant("staged descriptor records left behind at a submission", || format!("{site}: serial {}", self.serial));
+        }
+    }
+
+    /// Where no slot may be pending and no record open (`fill_array` at startup, the switch to
+    /// direct descriptors, after the debug switch's drain): their writes are not guarded.
+    pub(crate) fn stage_none_pending(&self, site: &'static str) {
+        let a = self.aside.borrow();
+        if a.stage.any() || !a.stage.recs_empty() {
+            umem::loud::invariant("descriptor slots pending where none may be (staged copies)", || format!("{site}: serial {}", self.serial));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod gpu_tests;

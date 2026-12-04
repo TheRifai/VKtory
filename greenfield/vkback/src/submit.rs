@@ -111,6 +111,7 @@ impl VulkanBackend {
     pub fn flush_setup(&mut self) {
         let t0 = crate::tick::Tick::now();
         let taken = self.take_setup();
+        self.stage_left_behind("flush_setup");
         self.pf("rec:  setup flush: take_setup (fill phases recorded, ended)", t0);
         let Some((cbs, temps)) = taken else { return };
         if self.submitter.is_some() && self.batch {
@@ -154,6 +155,22 @@ impl VulkanBackend {
         self.open.setup_sent(self.serial);
     }
 
+    /// Live debugging: every op submitted and waited for alone, with pipeline statistics per draw.
+    /// Unbatched, no slot is staged (`stage_hold` needs `batch`), but slots staged before still
+    /// wait for their carrier and the guard still holds (it tests "any slot pending", not
+    /// `batch`): the setup is flushed, the helper joined, the GPU waited for and the carriers
+    /// retired first (the ruling's change 4), so nothing is pending when unbatched work starts.
+    pub fn debug_ops(&mut self, on: bool) {
+        if on && self.batch {
+            self.flush_setup();
+            self.aside_join();
+            self.wait_gpu();
+            self.stage_none_pending("debug_ops drain");
+        }
+        self.batch = !on;
+        self.qstats = on && self.qpool != vk::QueryPool::null();
+    }
+
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
     pub(crate) fn cb_notes(&mut self) {
         for (kind, detail) in self.vk.ledger.take_bad() {
@@ -181,6 +198,7 @@ impl VulkanBackend {
             }
             (std::mem::take(&mut h.0), h.1)
         };
+        self.stage_left_behind("flush_held");
         let mut cbs = cbs;
         let tapes = std::mem::take(&mut *self.vk.pending.borrow_mut());
         let n = cbs.len() as u64;

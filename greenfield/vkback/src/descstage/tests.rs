@@ -258,3 +258,95 @@ fn report_names_every_count() {
     assert!(s.report(1).contains("): staged 10 = "));
     assert!(r.contains("+ guard 4 (image 1 / null 1 / bytes 1 / buffer view 1;"));
 }
+
+#[test]
+fn switch_parsing_is_strict() {
+    assert_eq!(parse_mode(None), Ok(0));
+    assert_eq!(parse_mode(Some("0")), Ok(0));
+    assert_eq!(parse_mode(Some("1")), Ok(1));
+    for bad in ["", "2", " 1", "1 ", "on", "true", "01"] {
+        assert!(parse_mode(Some(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// The body of `fn name` in `src` (from its signature to the next `\n    }\n`).
+fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+    let at = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+    let end = src[at..].find("\n    }\n").expect("end of fn") + at;
+    &src[at..end]
+}
+
+fn in_order(text: &str, steps: &[&str]) {
+    let mut from = 0;
+    for s in steps {
+        let i = text[from..].find(s).unwrap_or_else(|| panic!("{s:?} not after the step before it in:\n{text}"));
+        from += i + s.len();
+    }
+}
+
+/// Ruling change 11, as a source-text check: `take_setup` needs a device (it ends a real command
+/// buffer, and `stage_emit` reads the backend), so the op order is checked in its text: the
+/// opening barrier is `record_setup`'s; then the fills (layout changes and clears precede them in
+/// the setup buffer), the staged updates and their barrier (`stage_emit`), the taped buffer's own
+/// closing barrier, and the setup's closing barrier. The emit/barrier op order itself is the
+/// tape-store test below.
+#[test]
+fn take_setup_emits_after_the_fills_and_before_the_closing_barrier() {
+    let src = include_str!("../submit.rs");
+    let b = body(src, "pub(crate) fn take_setup(");
+    in_order(b, &[
+        "self.stage_setup_taken();",
+        "let cb = self.setup?;",
+        "self.record_fill_phases_marked(fcb, &fills);",
+        "self.fill_clock_end(fcb, q,",
+        "self.stage_emit(last);",
+        "if last != cb {",
+        "self.barrier_all(last);",
+        "self.setup = None;",
+        "self.barrier_all(cb);",
+        "end_command_buffer(cb)",
+    ]);
+    let e = body(include_str!("../descstage.rs"), "pub(crate) fn stage_emit(");
+    in_order(e, &["emit(&self.vk, cb,", "barrier(&self.vk, cb)"]);
+    // The opening barrier: `record_setup` emits its full barrier on the setup's first op.
+    let lib = include_str!("../lib.rs");
+    assert!(lib.contains("fn record_setup("));
+    // Every submission that takes the setup checks that nothing was left behind (change 10).
+    in_order(body(lib, "    fn submit(&mut self, _queue: Id"), &["self.take_setup();", "self.stage_left_behind(\"submit\");", "self.bump_serial();"]);
+    in_order(body(src, "pub fn flush_setup("), &["self.take_setup();", "self.stage_left_behind(\"flush_setup\");", "self.bump_serial();"]);
+    in_order(body(src, "pub fn flush_held("), &["self.stage_left_behind(\"flush_held\");", "Job::Batch("]);
+}
+
+/// Ruling change 4, as a source-text check (needs a backend): the debug switch drains before it
+/// leaves batched submission.
+#[test]
+fn debug_ops_drains_before_unbatching() {
+    let b = body(include_str!("../submit.rs"), "pub fn debug_ops(");
+    in_order(b, &["if on && self.batch {", "self.flush_setup();", "self.aside_join();", "self.wait_gpu();", "self.stage_none_pending(", "self.batch = !on;"]);
+}
+
+/// Ruling changes 2 and 3 at the hold site, as a source-text check: a setup that cannot be opened
+/// holds as before, counted, with no record pushed; the hold site sets the pending bit before it
+/// falls through to the write (`queue_desc` keeps the dirty mark); a slot outside the primary heap
+/// or at or above RAW_TWIN holds, counted.
+#[test]
+fn hold_site_falls_back_to_the_hold_when_the_setup_cannot_open() {
+    let b = body(include_str!("../descstage.rs"), "pub(crate) fn stage_hold(");
+    in_order(b, &["stageable(addr, self.primary_view_heap, index, self.live && self.direct && self.batch)", "n.held[", "self.record_setup(", "n.held[0] += 1", "return Route::Hold", "self.stage_mark(index)", "Route::Stage"]);
+    let a = body(include_str!("../arena.rs"), "pub(crate) fn hold_new(");
+    in_order(a, &["self.stage_hold(", "Route::Stage", "return false", "self.stage_hold_done()"]);
+}
+
+/// The ops `emit` and `barrier` put on the tape, in order (change 11's device-free half, through
+/// the real recording path).
+#[test]
+fn emit_and_barrier_go_on_the_tape_in_order() {
+    let log = Log::default();
+    let runs = merge(&[rec(0, 0, 1, 32), rec(0, 32, 2, 32), rec(2, 0, 3, 4)]);
+    // SAFETY: the log records the calls only.
+    unsafe {
+        emit(&log, vk::CommandBuffer::null(), [vk::Handle::from_raw(1), vk::Handle::from_raw(2), vk::Handle::from_raw(3)], &runs);
+        barrier(&log, vk::CommandBuffer::null());
+    }
+    assert_eq!(*log.0.borrow(), vec!["update 1 +0 64".to_string(), "update 3 +0 4".into(), "barrier".into()]);
+}
