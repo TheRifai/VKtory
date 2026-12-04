@@ -67,6 +67,7 @@ mod fill;
 mod refresh;
 mod fillgpu;
 mod submit;
+mod retire;
 mod twin;
 mod copysub;
 mod viewport;
@@ -531,6 +532,8 @@ pub struct VulkanBackend {
     setup_bytes: u64,
     /// Temporary buffers of submitted setup work, freed once the timeline passes the serial.
     inflight_temps: Vec<(u64, Vec<Buf>)>,
+    /// The open lists' tags (retire.rs): moved at a setup flush, checked at `retire`.
+    open: retire::OpenLists,
     /// Live: textures by console tiling (linear, swizzled, XOR host-rendered, other, XOR from title memory) at creation.
     pub tex_tiling: [u64; 5],
     pub(crate) tex_in_place: imgmake::InPlace,
@@ -879,6 +882,7 @@ impl VulkanBackend {
                 setup_fills: vec![],
                 setup_bytes: 0,
                 inflight_temps: vec![],
+                open: Default::default(),
                 tex_tiling: [0; 5],
                 tex_in_place: Default::default(),
                 pcache: vk::PipelineCache::null(),
@@ -1280,67 +1284,6 @@ impl VulkanBackend {
             self.lost = true;
         }
         self.retire();
-    }
-
-    /// Frees command buffers of finished batches.
-    fn retire(&mut self) {
-        let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        self.lat_collect(done);
-        self.fill_clock_collect(done);
-        let mut keep = vec![];
-        for (s, cbs) in std::mem::take(&mut self.inflight) {
-            if s <= done {
-                // Taped ones are the recording threads' (they reuse them, tape.rs). Setup buffers are
-                // kept for the next setup work (cbpool.rs).
-                self.vk.ledger.free(&self.d.dev, self.d.pool, &cbs, done);
-            } else {
-                keep.push((s, cbs));
-            }
-        }
-        self.inflight = keep;
-        self.cb_notes();
-        self.trim_pool();
-        let mut keep = vec![];
-        for (s, bufs) in std::mem::take(&mut self.inflight_temps) {
-            if s <= done {
-                for b in bufs {
-                    self.d.free_buf(b);
-                }
-            } else {
-                keep.push((s, bufs));
-            }
-        }
-        self.inflight_temps = keep;
-        if let Some((_, r)) = self.fill_ring.as_mut() {
-            r.retire(done);
-        }
-        self.exact.retire(done);
-        if let Some((_, r)) = self.run_ring.as_mut() {
-            r.retire(done);
-        }
-        if let Some((_, r)) = self.upload_ring.as_mut() {
-            r.retire(done);
-        }
-        if self.retired.iter().any(|r| r.0 <= done) {
-            // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
-            // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
-            for (_, views, img) in passed {
-                unsafe {
-                    for v in views {
-                        self.d.dev.destroy_image_view(v, None);
-                    }
-                    if let Some(i) = img {
-                        self.d.dev.destroy_image(i.image, None);
-                        self.d.dev.free_memory(i.mem, None);
-                        if let Some(p) = self.arena_of.remove(&i.image) {
-                            self.arena.free(p);
-                        }
-                        self.life.image_freed(i.image);
-                    }
-                }
-            }
-        }
     }
 
     /// Before an op: applies queued descriptor/stride writes in command order (staging copy + barriers),
@@ -3893,6 +3836,7 @@ impl Backend for VulkanBackend {
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
         // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
         self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
+        self.open.begin(self.serial);
         let cb = self.vk.new_cb();
         self.bound.0 = vk::CommandBuffer::null();
         self.cb = Some(cb);
@@ -3941,6 +3885,8 @@ impl Backend for VulkanBackend {
         }
     }
     fn submit(&mut self, _queue: Id, lists: &[Id]) {
+        // The lists leave here (or go with the device): their tags no longer move (retire.rs).
+        self.open.end();
         if self.ended.is_empty() || self.lost {
             return;
         }

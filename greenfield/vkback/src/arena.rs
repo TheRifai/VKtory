@@ -158,6 +158,11 @@ impl Arena {
         self.fresh.insert(image, serial);
     }
 
+    /// Image `image` was not made after all (its memory did not bind): no hold for it.
+    pub fn unmade(&mut self, image: vk::Image) {
+        self.fresh.remove(&image);
+    }
+
     /// Image `image` was made while batches up to its serial may still run (`made`).
     pub fn is_fresh(&self, image: vk::Image) -> bool {
         self.fresh.contains_key(&image)
@@ -478,7 +483,14 @@ impl crate::VulkanBackend {
         if self.live {
             self.arena.made(image, self.serial);
             let s = self.serial + 1;
-            self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)");
+            if !self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)") && !self.lost {
+                // The GPU did not pass the submission in 5 s: batches sent before the memory may still
+                // reach it through a slot written in place (devlost-3 H1). Not handed out (rule 9).
+                // SAFETY: `mem` was allocated above and nothing is bound to it or reads it yet.
+                unsafe { self.d.dev.free_memory(mem, None) };
+                self.fail("image memory of its own not handed out: the wait for a submission after its allocation failed", || format!("serial {s}, {} bytes", req.size));
+                return Err(format!("fresh memory wait for serial {s} failed"));
+            }
         }
         Ok(mem)
     }
@@ -566,7 +578,8 @@ impl crate::VulkanBackend {
                 Got::Own => return None,
                 Got::Wait(s) => {
                     if !self.wait_fresh(s, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
-                        // Safe fallback: memory of its own, which waits the same way (`own_memory`).
+                        // Memory of its own, which waits the same way and fails when that wait fails
+                        // too (`own_memory`).
                         return None;
                     }
                 }
@@ -679,5 +692,21 @@ mod tests {
         assert!(a.held_read(0x2000), "still held by the later entry");
         assert_eq!(a.release(7), vec![(0x2000, 7)]);
         assert!(!a.held_read(0x2000));
+    }
+
+    /// An image whose memory did not bind leaves no hold behind; others keep theirs.
+    #[test]
+    fn an_unmade_image_is_not_fresh() {
+        use vk::Handle;
+        let mut a = Arena::default();
+        let (i, j) = (vk::Image::from_raw(0x10), vk::Image::from_raw(0x20));
+        a.made(i, 5);
+        a.made(j, 5);
+        a.unmade(i);
+        assert!(!a.is_fresh(i));
+        assert!(a.is_fresh(j));
+        // Not made at all: nothing to drop.
+        a.unmade(vk::Image::from_raw(0x30));
+        assert!(a.is_fresh(j));
     }
 }

@@ -1,6 +1,7 @@
 //! Depth twins (twin.rs) and the slots that name them, without the title: a real backend, a depth texture
 //! with shader-written contents, and its values read back from the GPU after each step. Run with
-//! `--ignored twin_ --test-threads=1`.
+//! `--ignored twinslots --test-threads=1`. Also the setup flush in the middle of an open list
+//! (`flush_serial_`, retire.rs).
 
 use super::*;
 use crate::twin::PLANE_DEPTH;
@@ -237,4 +238,113 @@ fn twin_write_kept_when_the_op_also_reads() {
         assert_eq!(value(&seen), 0.5, "what the op reads, slots in the order {both:?}");
         std::mem::forget(b);
     }
+}
+
+/// A small image and a buffer no recorded command names, let go by the open list as a retired image
+/// and a list temporary are (`retire_image`, `inflight_temps`): tagged `serial + 1`. Their handles.
+fn let_go(be: &mut crate::VulkanBackend) -> (vk::Image, vk::Buffer) {
+    let fmt = vk::Format::R8G8B8A8_UNORM;
+    let ci = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(fmt)
+        .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: a new image and memory of its own, bound once; nothing records a use of either.
+    let (image, mem) = unsafe {
+        let image = be.d.dev.create_image(&ci, None).expect("image");
+        let mem = be.d.alloc(be.d.dev.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL, false).expect("memory");
+        be.d.dev.bind_image_memory(image, mem, 0).expect("bind");
+        (image, mem)
+    };
+    // R8G8B8A8_UNORM, 4x4.
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 };
+    be.retire_image(crate::Img { image, mem, desc, fmt, bpp: 4, layers: 1, mips: 1, depth: false, base: 0 }, vec![], "flush test image");
+    let temp = be.d.buffer(256, vk::BufferUsageFlags::TRANSFER_DST, true).expect("buffer");
+    let buf = temp.buf;
+    be.inflight_temps.push((be.serial + 1, vec![temp]));
+    (image, buf)
+}
+
+/// The tags of the image and buffer `let_go` made, while they wait to be freed.
+fn tags(be: &crate::VulkanBackend, image: vk::Image, buf: vk::Buffer) -> (Option<u64>, Option<u64>) {
+    let i = be.retired.iter().find(|r| r.2.as_ref().is_some_and(|m| m.image == image)).map(|r| r.0);
+    let b = be.inflight_temps.iter().find(|t| t.1.iter().any(|x| x.buf == buf)).map(|t| t.0);
+    (i, b)
+}
+
+/// The timeline's value: the serial the GPU has passed.
+fn done(be: &crate::VulkanBackend) -> u64 {
+    // SAFETY: the backend's own timeline semaphore.
+    unsafe { be.d.dev.get_semaphore_counter_value(be.timeline) }.expect("timeline")
+}
+
+/// The setup flush in the middle of an open list (F1, retire.rs) on the real path: the list lets go of
+/// an image and a temporary (`let_go`, tag S+1), then an op first reads a depth twin's slot, so the twin
+/// gets memory of its own; its wait (`own_memory` -> `wait_fresh`) records and flushes setup work, which
+/// takes serial S+1 (`bump_serial` -> `move_list_tags`), waits for it and retires, all before the list
+/// is submitted. `moving`: as built (the tags move to S+2). `check` runs right after the op, the list
+/// still open, with the handles and S. Returns the bench and the handles.
+fn flush_in_a_list(moving: bool, check: impl FnOnce(&mut Bench, vk::Image, vk::Buffer, u64)) -> (Bench, vk::Image, vk::Buffer) {
+    let mut b = Bench::new();
+    b.live.be.open.no_move = !moving;
+    let slot = read(11, b.unordered);
+    let mut out = None;
+    b.execute(&[], |b| {
+        b.drawn(0.25);
+        assert!(!b.live.be.twins.contains_key(&(b.depth, PLANE_DEPTH)), "no twin before the op");
+        let s = b.live.be.serial;
+        let (image, buf) = let_go(&mut b.live.be);
+        assert_eq!(tags(&b.live.be, image, buf), (Some(s + 1), Some(s + 1)));
+        b.op(&[slot], Some(0.5));
+        assert!(b.live.be.twins.contains_key(&(b.depth, PLANE_DEPTH)), "the op made the twin");
+        assert!(b.live.be.open.is_open(), "the list is still open");
+        assert!(b.live.be.open.flushes >= 1, "a setup flush inside the list");
+        assert!(done(&b.live.be) > s, "the GPU passed the old tag S+1 before the list went out");
+        check(b, image, buf, s);
+        out = Some((image, buf));
+    });
+    let (image, buf) = out.expect("the list ran");
+    (b, image, buf)
+}
+
+/// The fix: what the open list let go outlives the setup batch flushed in its middle and goes once the
+/// list's own batch is done; nothing is counted as freed early.
+#[test]
+#[ignore = "needs the GPU"]
+fn flush_serial_keeps_what_an_open_list_let_go() {
+    let (mut b, image, buf) = flush_in_a_list(true, |b, image, buf, s| {
+        let be = &b.live.be;
+        assert!(be.open.moved >= 2, "the image's and the temporary's tags moved: {}", be.open.moved);
+        assert_eq!(be.open.early, 0, "nothing the list names freed early");
+        let (i, t) = tags(be, image, buf);
+        assert!(i.is_some_and(|t| t > s + 1), "the image waits for the list's serial: {i:?}");
+        assert!(t.is_some_and(|t| t > s + 1), "the temporary waits for the list's serial: {t:?}");
+    });
+    assert_eq!(b.depth_now(), 0.5, "the op's write through the twin");
+    b.live.be.wait_gpu();
+    assert_eq!(tags(&b.live.be, image, buf), (None, None), "both freed after the list's batch");
+    assert_eq!(b.live.be.open.early, 0);
+    std::mem::forget(b);
+}
+
+/// The bug, to show the check sees it: with the move off, the image the open list let go is freed as
+/// soon as the setup batch is done, before the list is submitted, and `early` counts it. Safe only
+/// because no recorded command names that image (`let_go`). The temporary is freed too but not
+/// counted: by its tag it cannot be told from the setup batch's own temporaries.
+#[test]
+#[ignore = "needs the GPU"]
+fn flush_serial_unmoved_tags_are_counted_early() {
+    let (mut b, _, _) = flush_in_a_list(false, |b, image, buf, _| {
+        let be = &b.live.be;
+        assert_eq!(be.open.moved, 0, "the move is off");
+        assert!(be.open.early >= 1, "the image's early free is counted: {}", be.open.early);
+        assert_eq!(tags(be, image, buf), (None, None), "both freed while the list was open");
+    });
+    b.live.be.wait_gpu();
+    std::mem::forget(b);
 }

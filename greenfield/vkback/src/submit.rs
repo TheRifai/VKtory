@@ -87,8 +87,10 @@ impl VulkanBackend {
     /// so umem keeps the memory of a chunk that dies from now on until the timeline passes that
     /// value (`umem::Memory::reader_reserve`): recorded work that reaches a chunk's own memory
     /// (linear textures in place, the t255 copies) may still sit on the submission thread when the
-    /// chunk's unbinding flush runs (umem binds.rs, devlost-3).
+    /// chunk's unbinding flush runs (umem binds.rs, devlost-3). A bump while an Execute's lists are
+    /// open (a setup flush) moves vkback's own `serial + 1` tags along the same way (retire.rs).
     pub(crate) fn bump_serial(&mut self) {
+        self.move_list_tags();
         self.serial += 1;
         if let Some(m) = &self.d.keep {
             m.reader_reserve(self.serial + 1);
@@ -121,6 +123,7 @@ impl VulkanBackend {
             self.vk.ledger.submitted(&cbs, self.serial);
             self.inflight.push((self.serial, cbs));
             self.inflight_temps.push((self.serial, temps));
+            self.open.setup_sent(self.serial);
             return;
         }
         let t0 = crate::tick::Tick::now();
@@ -142,6 +145,7 @@ impl VulkanBackend {
         self.vk.ledger.submitted(&cbs, self.serial);
         self.inflight.push((self.serial, cbs));
         self.inflight_temps.push((self.serial, temps));
+        self.open.setup_sent(self.serial);
     }
 
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
