@@ -478,7 +478,14 @@ impl crate::VulkanBackend {
         if self.live {
             self.arena.made(image, self.serial);
             let s = self.serial + 1;
-            self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)");
+            if !self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)") && !self.lost {
+                // The GPU did not pass the submission in 5 s: batches sent before the memory may still
+                // reach it through a slot written in place (devlost-3 H1). Not handed out (rule 9).
+                // SAFETY: `mem` was allocated above and nothing is bound to it or reads it yet.
+                unsafe { self.d.dev.free_memory(mem, None) };
+                self.fail("image memory of its own not handed out: the wait for a submission after its allocation failed", || format!("serial {s}, {} bytes", req.size));
+                return Err(format!("fresh memory wait for serial {s} failed"));
+            }
         }
         Ok(mem)
     }
@@ -566,7 +573,8 @@ impl crate::VulkanBackend {
                 Got::Own => return None,
                 Got::Wait(s) => {
                     if !self.wait_fresh(s, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
-                        // Safe fallback: memory of its own, which waits the same way (`own_memory`).
+                        // Memory of its own, which waits the same way and fails when that wait fails
+                        // too (`own_memory`).
                         return None;
                     }
                 }
