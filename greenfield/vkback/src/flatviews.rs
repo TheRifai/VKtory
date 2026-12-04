@@ -16,8 +16,11 @@
 //! bounded-stores guard (flatimpl, 2026-11-29; learnings flatva.md and flatimpl.md). Mirror note
 //! (rule 9): victory-gpu's `memory.rs` kept host copies of title memory with a directory because
 //! D3D12 had no title-address view of its memory; the console's GPU reads the title's addresses
-//! directly, which the window does too. A page nothing is bound to reads zeros and drops writes
-//! (residencyNonResidentStrict, measured in flatva).
+//! directly, which the window does too. A page nothing is bound to reads zeros: with always-bound
+//! windows (`UMEM_SPARSE_DUMMY=1`, the default) it is bound to umem's 32 MiB zero dummy, so a write
+//! there lands in the dummy, and the zero-check below finds and reports it (and zeroes it again);
+//! with residency windows (`=0`) it reads zeros and drops writes (residencyNonResidentStrict,
+//! measured in flatva).
 
 use crate::VulkanBackend;
 use ash::vk;

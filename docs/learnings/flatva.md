@@ -14,6 +14,9 @@ maintainer (<scratch>/flatva/REPORT.md).
   per-lane heap handles) and umem's CPU-side records (`span_of`, `committed_from`, copies). *Solid.*
 - **Speed is not the argument.** The static RADV counts drop a lot (below), but the anchor A/B already showed no
   GPU-time change for a similar drop. *Inconclusive for time* (no correct flat build exists).
+- **Holes** (2026-12-04): with `UMEM_SPARSE_DUMMY=1` the windows have no residency and every hole is bound to a
+  shared 32 MiB zero dummy; a GPU write into a hole shows in every hole and vkback's zero-check reports it (Findings,
+  "Always-bound windows"). With 0, holes are unbound pages as before. *Solid* (code).
 - The flat model does **not** fix the "partly outside umem" count (it counts holes) or the image-arena fragmentation
   (black world). *Solid* (code).
 
@@ -32,8 +35,33 @@ maintainer (<scratch>/flatva/REPORT.md).
 - **RADV ORs its PRT bit 0x4000_0000_0000 into replay addresses**: 0xffffa000_0000_0000 comes back as
   0xffffe000_0000_0000, and 0xffffff00_0000_0000 comes back unchanged. With today's bias only title < 32 TiB maps
   one-to-one (0xffff_c000_0000_0000 would give 64 TiB). *Inferred from three points.*
+  *Refined 2026-12-04* (umem always-bound windows, below): only for buffers made with SPARSE_RESIDENCY. RADV
+  allocates such a window at the requested address with the bit cleared and ORs the bit into what it returns
+  (radv_amdgpu_bo.c, Mesa 26.3.1, read in the source); the low copy at 0xffff_a000_... is its hidden second mapping
+  for scalar loads. A window without residency is placed exactly where it was asked to be (umem checks `da == want`).
+- **Always-bound windows (`UMEM_SPARSE_DUMMY=1`, umem dummy.rs, 2026-12-04).** Without SPARSE_RESIDENCY RADV keeps
+  no second mapping, so each bind and unbind is one kernel VA call instead of about two. Holes are bound to one
+  32 MiB zero dummy (SPARSE_ALIASED); an unbind is a bind of the dummy at `offset % 32 MiB`. Consequences:
+  - A hole still reads zeros, but only while the dummy is zero: a GPU write into a hole is no longer dropped, it
+    lands in the dummy and every hole reads it at the same offset modulo 32 MiB. vkback's zero-check (flatviews.rs)
+    looks every 150 presents and fails loudly on a hit.
+  - A buffer without residency starts on RADV as one PRT mapping of its whole range (`virtual_bo_init_mapping`),
+    and a null bind puts PRT back (`virtual_bo_unmap`): such a page hangs the GPU on a scalar load. So the zero fill
+    goes through the bind timeline before any reader, and no null bind is ever sent in that arm.
+  - The window's device address is the bias asked for, 0xffff_a000_0000_0000, and RADV's pass that clears bit 46
+    on scalar loads is a no-op for it. An address 32 TiB or more above the bias would have that bit: victory-hle's
+    pool window stays below 2^45 (`reserve_window`). Capture replay refuses such an address
+    (VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS, seen in vkback's `gpu_only_wait_value_is_read_through_umem`, which
+    reserved at 0x2a00_0000_0000), so umem refuses an always-bound window there with its own error. *Solid* (test).
+  - The zero fill of a 128 GiB window is 4096 binds of the dummy: 94-103 ms in vkQueueBindSparse on the sending
+    thread (vkback unit tests, 9070 XT, Mesa 26.3.1; 515 ms under the validation layer), once per window.
+  - Probe (TESTLOG T28-resid-probe; `sparse_cost_probe.rs` on diag-sparse-residency): vkQueueBindSparse CPU time
+    per op 50-52 % lower at 0-131k bound ranges; window creation 378-387 ms -> 4-5 ms create plus ~196 ms fill.
+    The probe is the kernel-call cost alone; the game result is the gate's
+    (reviews/fable-residency-plan-20261204.md). *Solid* (probe), *open* (game).
 - **Adjacent windows work:** 16 x 64 GiB back to back at their addresses, and a BDA read across a seam returns the
-  right bytes. An unbound page reads 0 (residencyNonResidentStrict = 1). *Solid* (probe).
+  right bytes. An unbound page reads 0 (residencyNonResidentStrict = 1). *Solid* (probe). With the always-bound
+  windows there is no unbound page: a hole reads the zero dummy (above).
 - **Never create huge sparse buffers.** A 1 TiB buffer took ~1-2 s, 16 TiB tens of seconds, and 64-128 TiB was
   refused (`Failed to reserve a PRT VA region (-22)`). After a failure the device placed no more replay addresses.
   The maintainer's display was corrupted during those runs (two of them ran without the GPU lock, a rule break). The probe

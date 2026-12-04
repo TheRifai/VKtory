@@ -2,6 +2,16 @@
 
 ## Current state
 
+- **Always-bound windows (`UMEM_SPARSE_DUMMY=1`, the default while its gate runs; 2026-12-04).** The windows are
+  made without SPARSE_RESIDENCY (SPARSE_ALIASED instead) and bound whole to a 32 MiB zero dummy at creation, one
+  batch of 4,096 binds numbered through `enqueue` like every flush. `prepare` turns each null unbind into binds of
+  the dummy at `offset % 32 MiB`, split at 32 MiB boundaries, before `merge_adjacent` (which then stops at those
+  boundaries by itself, since the dummy offset goes back to 0); no null bind leaves in that arm (a debug assert in
+  `enqueue`). `queue_bind`, `drop_pending`, coalescing, the lazy-unbind entries and the bind log keep null as
+  "unbind". Why: RADV makes about two kernel VA calls per op on a residency buffer (its hidden scalar-load copy) and
+  one without; the probe measured 50-52 % less vkQueueBindSparse time per op (TESTLOG T28-resid-probe). Details and
+  the PRT fact: flatva.md. `UMEM_SPARSE_DUMMY=0` is the residency path as before, for the gate's A arm.
+
 - A bind submission error can leave the CPU and GPU with different mappings even if the device
   is still usable. The renderer's device-loss path relies on timeline waits returning a device
   error, so an out-of-memory bind cannot safely go through that path. The bind failure is

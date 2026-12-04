@@ -147,8 +147,9 @@ impl Prot {
 /// agree). A window is that big: `WIN_SHIFT`.
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// The device address umem asks for title address 0 (capture replay): every title mapping is bound into
-/// sparse windows at `title address + bias` (see [`Memory::device_bias`]; RADV ORs its PRT bit in, so the
-/// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
+/// sparse windows at `title address + bias` (see [`Memory::device_bias`]). Always-bound windows
+/// (`UMEM_SPARSE_DUMMY=1`, the default) get exactly this value; residency windows (`=0`) get RADV's PRT bit
+/// ORed in, 0xffff_e000_0000_0000 (flatva.md). Needs sparse binding and
 /// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
 /// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
 pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
@@ -1225,7 +1226,8 @@ impl Memory {
     /// Sparse-window mode, for a view longer than its run: the committed bytes from `cpu` on, looked at up to `len`, in
     /// mappings that follow in title address whatever chunk backs them (each is bound at its own place in the window),
     /// cut at the window's end. A hole (an uncommitted page) ends it: what an unbound sparse page reads is not defined
-    /// without residencyNonResidentStrict (spans review #14). Only views longer than one chunk's run come here.
+    /// without residencyNonResidentStrict (spans review #14); in always-bound windows it reads the zero dummy, which is
+    /// not title memory either. Only views longer than one chunk's run come here.
     ///
     /// Lock-free, hopping run by run through the lookup (each record's `run` reaches the end of its chunk's run, the
     /// next record starts where that ends or there is a hole). It walked the mapping tree 64 KiB mapping by mapping
