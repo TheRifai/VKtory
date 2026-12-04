@@ -517,6 +517,14 @@ impl Memory {
             match groups.iter_mut().find(|g| g.0 == b) { Some(g) => g.1.push(bind), None => groups.push((b, vec![bind])) }
         }
         if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
+        self.enqueue(st, groups, queued);
+    }
+
+    /// Numbers a batch after every earlier one and puts it in `outbox` (under the state lock), waiting
+    /// for the batch before it and for the reader's work submitted so far; counts it in the stats
+    /// (`queued`: the binds it was made of before merging). The one place a batch gets its number.
+    fn enqueue(&self, st: &mut State, groups: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, queued: usize) {
+        let o = self.order();
         let sent: usize = groups.iter().map(|g| g.1.len()).sum();
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);
