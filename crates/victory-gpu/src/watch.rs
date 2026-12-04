@@ -620,9 +620,7 @@ static PROTECTED: Bits = Bits::new();
 fn publish(pages: &[usize]) {
     let g = guards();
     for &page in pages {
-        // (One being made read-only by another thread may be writable yet:
-        // not known by its bits, [`protect_unlocked`].)
-        if (g.clean.contains(page) || g.held.contains(page)) && !g.flying(page, page + 1) {
+        if g.clean.contains(page) || g.held.contains(page) {
             PUBLISHED.set(page);
         }
     }
@@ -986,63 +984,9 @@ struct Guards {
     aliased: Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]).
     opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
-    /// Ranges being made read-only with the lock not held
-    /// ([`protect_unlocked`]).
-    flights: Vec<std::sync::Arc<Flight>>,
-}
-
-/// A range of blocks [`protect_unlocked`] makes read-only with the guards'
-/// lock let go. Noted guarded and clean (and in [`PROTECTED`]) under the
-/// lock before; `landed` once the change of protection is made, with or
-/// without success; `done` once what failed is undone and the other views
-/// are covered, under the lock again, and the flight has left the list.
-struct Flight {
-    from: usize,
-    to: usize,
-    landed: std::sync::atomic::AtomicBool,
-    done: std::sync::atomic::AtomicBool,
-}
-
-impl Flight {
-    fn overlaps(&self, first: usize, last: usize) -> bool {
-        self.from < last && first < self.to
-    }
-}
-
-/// Waits a little, for a flight: its change of protection is one call.
-fn wait_for(flag: &std::sync::atomic::AtomicBool) {
-    let mut spins = 0u32;
-    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
 }
 
 impl Guards {
-    /// Before a change of the protection of blocks `[first, last)`, or of
-    /// what is mapped there, under the lock: waits until no flight over
-    /// them is still changing their protection, so that it cannot make one
-    /// read-only after this (which would leave the block read-only with
-    /// nobody knowing). Its thread needs no lock for that, so waiting with
-    /// the lock held cannot deadlock. What it does after, under the lock,
-    /// leaves alone the blocks no longer guarded by then.
-    fn land(&self, first: usize, last: usize) {
-        for flight in &self.flights {
-            if flight.overlaps(first, last) {
-                wait_for(&flight.landed);
-            }
-        }
-    }
-
-    /// Whether a flight over `[first, last)` is not done.
-    fn flying(&self, first: usize, last: usize) -> bool {
-        self.flights.iter().any(|f| f.overlaps(first, last))
-    }
-
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
@@ -1076,38 +1020,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    flights: Vec::new(),
 });
-
-/// The guards' lock with no flight over `[first, last)` ([`Flight`]): one
-/// is waited for until done, with the lock let go.
-fn guards_settled(first: usize, last: usize) -> std::sync::MutexGuard<'static, Guards> {
-    loop {
-        let g = guards_timed();
-        let Some(flight) = g.flights.iter().find(|f| f.overlaps(first, last)).cloned() else {
-            return g;
-        };
-        drop(g);
-        wait_for(&flight.done);
-    }
-}
-
-/// Whether [`guard`] makes blocks read-only with the guards' lock let go
-/// ([`protect_unlocked`]; `VICTORY_GUARDS_UNLOCKED_PROTECT=1`, off by
-/// default). The title's fault handler, the refresh threads and the
-/// runtime's map and unmap calls all wait for that lock, and a refresh held
-/// it through each change of protection: 188 ms a frame of waiting for it
-/// in the median, 2.3 s at most.
-fn unlocked_protect() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_GUARDS_UNLOCKED_PROTECT").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("guarded blocks are made read-only with the guards' lock let go (VICTORY_GUARDS_UNLOCKED_PROTECT=1)");
-        }
-        on
-    })
-}
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_lock() {
@@ -1191,7 +1104,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        let g = guards_settled(first, last);
+        let g = guards_timed();
         let known = if holes_told() {
             (first / 64..last.div_ceil(64)).all(|word| {
                 let want = in_word(word * 64, first, last);
@@ -1224,7 +1137,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
-    let mut g = guards_settled(first, last);
+    let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
@@ -1245,24 +1158,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if let Some((from, to)) = run
             && to != block
         {
-            g = protect_owned(g, from, to);
+            protect(&mut g, from, to);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
             drop(g);
-            g = guards_settled(first, last);
+            g = guards_timed();
         }
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so.
             if let Some((from, to)) = run.take() {
-                g = protect_owned(g, from, to);
-                // (With the lock let go meanwhile, [`protect_unlocked`]: a
-                // fault may have opened it since. Then it is written and
-                // not clean, and guarded at the next asking.)
-                if !g.protected.contains(block) {
-                    continue;
-                }
+                protect(&mut g, from, to);
             }
             if g.clean.contains(block) {
                 continue;
@@ -1273,11 +1180,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            g = protect_owned(g, from, to);
+            protect(&mut g, from, to);
         }
     }
     if let Some((from, to)) = run {
-        g = protect_owned(g, from, to);
+        protect(&mut g, from, to);
     }
     drop(g);
     Some(written)
@@ -1394,13 +1301,6 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.aliased.insert(block);
-    // Being made read-only by another thread ([`protect_unlocked`]): noted
-    // guarded already, but maybe writable yet. Not counted as covered, so
-    // the block whose other view this is stays not clean and is told as
-    // written at the next asking.
-    if g.flying(block, block + 1) {
-        return false;
-    }
     if g.protected.contains(block) {
         return true;
     }
@@ -1456,116 +1356,6 @@ fn set_read_only(from: usize, to: usize) -> bool {
         tally(8, started.elapsed().as_nanos() as u64);
     }
     done
-}
-
-/// [`protect`], or [`protect_unlocked`] with the switch: the guards' lock
-/// `g` is given and given back (with that, let go meanwhile).
-fn protect_owned(
-    mut g: std::sync::MutexGuard<'static, Guards>,
-    from: usize,
-    to: usize,
-) -> std::sync::MutexGuard<'static, Guards> {
-    if unlocked_protect() {
-        return protect_unlocked(g, from, to);
-    }
-    protect(&mut g, from, to);
-    g
-}
-
-/// [`protect`] with the change of protection made with the guards' lock let
-/// go (`VICTORY_GUARDS_UNLOCKED_PROTECT=1`). Decided under the lock, made
-/// without it, finished under it again:
-///
-/// 1. Under the lock: the blocks are set in [`PROTECTED`] and noted guarded
-///    and clean, as [`protect`] notes them after the change, and a
-///    [`Flight`] for them joins `Guards::flights`.
-/// 2. Without it: the one call that makes them read-only; then `landed`.
-/// 3. Under it again: the flight leaves the list; if the call failed, the
-///    blocks still guarded are done one by one as [`protect_here`] does
-///    (holes noted absent, the rest left out); the other views are
-///    covered; then `done`.
-///
-/// Why that is as safe as holding the lock throughout:
-///
-/// - A write of the title's to a block while it is still writable (before
-///   the call landed) does not fault and leaves it noted clean. It is a
-///   write before the guard, as one just before the decision is: the
-///   caller of [`guard`] copies the block after this returns, so after the
-///   call landed, and the copy has it. Writes after the call fault.
-/// - A fault in a block of the flight (its page read-only already, or the
-///   call reverting what was not ours) finds it guarded and opens it
-///   ([`open`]); [`unguard`] first waits until the call has landed
-///   (`Guards::land`, with the lock held: the flight's thread needs no lock
-///   for the call), so the page cannot be made read-only after it was
-///   opened. So too for every other opening (our own writes, the kernel's,
-///   the runtime's mapped and written pages, freed memory) and for a change
-///   of mapping (`title_memory_changed`, which every unmapping and
-///   remapping goes through before it forgets the blocks).
-/// - Step 3 touches only blocks still guarded: one opened or forgotten
-///   meanwhile stays as that left it, and since it was opened after the
-///   call landed it is writable. A block noted not clean meanwhile is not
-///   made clean again (nothing is noted clean in step 3).
-/// - What could take the window's "guarded and clean" for "read-only":
-///   another asking over the same blocks waits until the flight is done
-///   ([`guards_settled`]; the ranges asked are held apart by `ASKING`
-///   besides), [`publish`] leaves a flying block out of the journal's bits,
-///   and [`protect_alias`] counts a flying block as not covered. A failed
-///   call's blocks are corrected in step 3 before any of those can look.
-///
-/// The failure path of step 3 changes protections under the lock as
-/// before; it is the rare one (a range across views or holes).
-fn protect_unlocked(
-    mut g: std::sync::MutexGuard<'static, Guards>,
-    from: usize,
-    to: usize,
-) -> std::sync::MutexGuard<'static, Guards> {
-    // 1. Decided.
-    (from..to).for_each(|block| PROTECTED.set(block));
-    g.protected.insert_all(from..to);
-    g.clean.insert_all(from..to);
-    let flight = std::sync::Arc::new(Flight {
-        from,
-        to,
-        landed: std::sync::atomic::AtomicBool::new(false),
-        done: std::sync::atomic::AtomicBool::new(false),
-    });
-    g.flights.push(flight.clone());
-    drop(g);
-    // 2. Made, with nobody waiting for the lock meanwhile.
-    let all = set_read_only(from, to);
-    flight.landed.store(true, std::sync::atomic::Ordering::SeqCst);
-    // 3. Finished.
-    let mut g = guards_timed();
-    g.flights.retain(|f| !std::sync::Arc::ptr_eq(f, &flight));
-    if !all {
-        let mut uncommitted_until = from;
-        for block in from..to {
-            if !g.protected.contains(block) {
-                continue; // opened or forgotten meanwhile: as that left it
-            }
-            if block >= uncommitted_until && set_read_only(block, block + 1) {
-                continue; // read-only now: stays guarded and clean
-            }
-            g.protected.remove(block);
-            g.clean.remove(block);
-            PUBLISHED.clear(block);
-            PROTECTED.clear(block);
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
-                #[cfg(feature = "diagnostics")]
-                tally(9, 1);
-            }
-            if block < uncommitted_until {
-                g.absent.insert(block);
-                if known_holes() && placeholder(block) {
-                    g.held.insert(block);
-                }
-            }
-        }
-    }
-    cover(&mut g, from, to);
-    flight.done.store(true, std::sync::atomic::Ordering::SeqCst);
-    g
 }
 
 /// [`protect`] for one range, without the other views of its pages.
@@ -1663,12 +1453,6 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // None is made read-only after this by a flight ([`protect_unlocked`]).
-    if !g.flights.is_empty() {
-        for &block in blocks {
-            g.land(block, block + 1);
-        }
-    }
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -2159,9 +1943,6 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     crate::sections::views_gone(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    // No flight makes a block read-only after this, under what the runtime
-    // maps there next ([`protect_unlocked`]).
-    g.land(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -3096,76 +2877,6 @@ mod tests {
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert!(!writable(one));
         writing(one, 8);
-        assert!(writable(one));
-        drop_views(section, &[one, two], BLOCK);
-    }
-
-    /// [`protect_unlocked`] leaves blocks as [`protect`] does: read-only,
-    /// guarded, clean, no flight left; a write faults, opens and is told.
-    #[test]
-    fn blocks_made_read_only_without_the_lock_are_guarded() {
-        const SIZE: usize = 2 * BLOCK;
-        let (section, one, two) = two_views(SIZE);
-        let (first, last) = (one / BLOCK, (one + SIZE) / BLOCK);
-        let g = protect_unlocked(guards(), first, last);
-        assert!((first..last).all(|b| g.protected.contains(b) && g.clean.contains(b)));
-        assert!(!g.flying(first, last));
-        drop(g);
-        assert!(!writable(one) && !writable(one + BLOCK));
-        // SAFETY: a view, opened by the handler.
-        unsafe { ((one + BLOCK + 8) as *mut u8).write(1) };
-        assert!(writable(one + BLOCK));
-        assert!(!guards().clean.contains(first + 1));
-        assert!(guards().clean.contains(first));
-        let _ = two;
-        drop_views(section, &[one, two], SIZE);
-    }
-
-    /// While a flight's change of protection has not landed, an opening of
-    /// one of its blocks waits for it, so that the block is not made
-    /// read-only after being opened; another asking over it waits until the
-    /// flight is done.
-    #[test]
-    fn openings_wait_for_a_flight_to_land() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let (section, one, two) = two_views(BLOCK);
-        let block = one / BLOCK;
-        // A flight decided over the block, its change not made yet.
-        let flight = std::sync::Arc::new(Flight {
-            from: block,
-            to: block + 1,
-            landed: std::sync::atomic::AtomicBool::new(false),
-            done: std::sync::atomic::AtomicBool::new(false),
-        });
-        {
-            let mut g = guards();
-            PROTECTED.set(block);
-            g.protected.insert(block);
-            g.clean.insert(block);
-            g.flights.push(flight.clone());
-            assert!(g.flying(block, block + 1));
-        }
-        let opened = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                writing(one, 8);
-                opened.store(true, SeqCst);
-            });
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(!opened.load(SeqCst), "the opening waits for the flight to land");
-            // The flight's change lands; the opening goes on after it.
-            assert!(set_read_only(block, block + 1));
-            flight.landed.store(true, SeqCst);
-        });
-        assert!(opened.load(SeqCst));
-        assert!(writable(one), "opened after the change landed, not before");
-        // The flight finishes: the block, opened meanwhile, stays so.
-        {
-            let mut g = guards();
-            g.flights.retain(|f| !std::sync::Arc::ptr_eq(f, &flight));
-            assert!(!g.protected.contains(block) && !g.clean.contains(block));
-            flight.done.store(true, SeqCst);
-        }
         assert!(writable(one));
         drop_views(section, &[one, two], BLOCK);
     }
