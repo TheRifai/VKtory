@@ -17,7 +17,8 @@
 #   WORLD_AT="18:burst:60;40:key:L 0.5;70:key:J 0.5;90:shot"  timed input counted from the moment the
 #                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
-#                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
+#                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1, N:texcheck checks the
+#                   textures filled from title memory against title memory (vk.log). Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
 #                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
 #                   shot event (a request made while one is open is dropped; the log warns).
@@ -103,7 +104,12 @@ world_at() {
                 printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
                 echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
                 shots=$((shots + frames)) ;;
-            *) echo "world_at: unknown event '$ev' (want key, burst or shot)" ;;
+            texcheck)
+                # vkback's trigger thread sees <shot base>.texcheck within 20 ms and compares the textures
+                # filled from title memory against title memory at that present (vkback/src/texcheck.rs).
+                : > "$D/shot.texcheck"
+                echo "world_at: +$n s texcheck at $(date +%T) (vk.log 'texcheck' lines say what it found)" ;;
+            *) echo "world_at: unknown event '$ev' (want key, burst, shot or texcheck)" ;;
         esac
     done
 }
