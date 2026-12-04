@@ -123,6 +123,7 @@ impl VulkanBackend {
 
     /// Frees command buffers, temporaries and objects of finished batches.
     pub(crate) fn retire(&mut self) {
+        // SAFETY: `timeline` is the backend's own timeline semaphore, alive as long as the device.
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         self.lat_collect(done);
         self.fill_clock_collect(done);
@@ -170,6 +171,9 @@ impl VulkanBackend {
             let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
             self.open.count_early(passed.iter().map(|r| r.0), false);
             for (_, views, img) in passed {
+                // SAFETY: the timeline passed each object's tag, so no submitted batch uses it; open
+                // lists' tags were moved past this serial by `move_list_tags`; each handle was taken out
+                // of `retired` above and is destroyed once.
                 unsafe {
                     for v in views {
                         self.d.dev.destroy_image_view(v, None);

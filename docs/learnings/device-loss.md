@@ -101,7 +101,7 @@
   own.
 - Now `bump_serial` moves those tags to the lists' serial while lists are open (retire.rs
   `move_list_tags`), and `retire` counts objects freed while open lists may name them (stats line:
-  "objects freed while open lists named them", must be 0). Tests: retire.rs.
+  "objects freed while open lists named them", must be 0). Tests: retire.rs, live/twinslots.rs (`flush_serial_`).
 
 ## Same class, not covered by the arena rule (rule 21)
 
