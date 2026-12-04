@@ -8,16 +8,17 @@ every run starts from the same point. `tools/save.sh` keeps named copies, and `p
 (`docs/tools.md`, "Save points").
 
 Every run: warm shader caches (run the scene once after any translator change and ignore that run), the same
-window mode, nothing else heavy on the machine. Compare builds with interleaved runs (A, B, A, B), never with one run
+window mode, nothing else heavy on the machine. Compare builds with interleaved runs (A, B, B, A), never with one run
 each, and report frame times, not only fps.
 
 | Scene | Where | What is measured | Why this scene |
 | --- | --- | --- | --- |
+| City | Free roam in the open city by day: the player on foot, standing still at the edge of a fenced paved lot beside a street of low buildings with traffic, high-rise towers in the distance. The camera turns three times at fixed times (a turn, the turn back, a longer turn), scripted with play.sh's `WORLD_AT="40:key:L 0.5;70:key:J 0.5;100:key:L 1.0"`. | Every frame of the first 140 world seconds. | Heavy on both the GPU and the renderer CPU; the turns stream textures in (standing still does not stream). |
 | Boat | The start of the boat mission, including its cutscenes (no skipping). | Every frame from load to the end of the cutscenes. Frames that translated or compiled new shaders are exempt and reported apart. | Heavy streaming: remaps, texture refills, image creation; the slowest frames are spikes, not steady load. |
 | Prison cell | The prison cell after its opening cutscenes, player standing. | Steady state over a fixed window after the cutscenes. | Ray-traced indirect light at full load: GPU and renderer CPU are both near the limit. |
 | House | Free roam at the house and dock, the first free-roam spot after the boat mission. | Steady state while standing, then every frame of a short walk. | Open world: streaming while moving, long-session issues (black world). |
 
 The goal for every scene is the same: every frame at or under 33.3 ms (the title's own 30 fps frame interval).
 
-Tools: `tools/play.sh` (your own play session), `tools/frec/frames.py` (per-frame ranking from the flight recorder),
+Tools: `tools/play.sh` (your own play session), `greenfield/tools/frec/frames.py` (per-frame ranking from the flight recorder),
 `docs/tools.md` (how to arm the recorder and read its output).
