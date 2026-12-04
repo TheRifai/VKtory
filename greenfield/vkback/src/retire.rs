@@ -65,8 +65,11 @@ impl OpenLists {
         self.floor.is_some_and(|f| tag >= f) && !(temp && self.setup.contains(&tag))
     }
 
-    /// Counts the frees of `tags` that are early (`is_early`).
+    /// Counts the frees of `tags` that are early (`is_early`). Nothing to do with no list open.
     pub(crate) fn count_early(&mut self, tags: impl Iterator<Item = u64>, temp: bool) {
+        if !self.is_open() {
+            return;
+        }
         let n = tags.filter(|&t| self.is_early(t, temp)).count() as u64;
         self.early += n;
     }
@@ -143,7 +146,9 @@ impl VulkanBackend {
         if let Some((_, r)) = self.fill_ring.as_mut() {
             r.retire(done);
         }
-        self.open.count_early(self.exact.passed(done), false);
+        if self.open.is_open() {
+            self.open.count_early(self.exact.passed(done), false);
+        }
         self.exact.retire(done);
         if let Some((_, r)) = self.run_ring.as_mut() {
             r.retire(done);
