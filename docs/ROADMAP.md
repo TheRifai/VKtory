@@ -28,7 +28,8 @@ when the game plays **at console parity or better**, meaning all four of these h
 | Speed, prison cell (`prison`) | mean 37.1-37.4 ms (26.7-26.9 fps), p99 122-132 ms, 56-57 % of frames over 33.3 ms. Controlled A/B/B/A main arms, 140 world s (2026-12-04, on 2ae0319). |
 | Speed, boat start with its cutscenes | about 22 fps, mean 45 ms, about 86 % of frames over 33.3 ms (2026-12-03, T6). |
 | Speed, house (`rt1`-`rt3`) | about 17-19 fps when the view takes in the city. Used mainly as the validation and picture scene. |
-| Where a heavy frame goes | City70 in play: renderer about 26 ms, title wait about 18 ms, GPU about 23 ms; the frame is bound by the CPU chain, and streaming makes the tail. The house save's view of the city is the GPU-heavy case: GPU 45.5 ms (learnings/city-view-gpu.md). |
+| Where a heavy frame goes | City70 in play: the renderer is busy about 29 ms and the GPU about 29 ms, but they overlap for only about 18 ms, so the frame is about 42 ms. About 13 ms is lost because the work runs in turn. The prison is different: three frames in four are at the title's own 33.3 ms pace, and the mean (37.5 ms) comes from spikes. With full overlap the floor is about 29 ms (city) and 26 ms (prison). The city GPU has little margin: its steady load at p90 is about 33 ms. |
+| Test hardware | Every run used this machine's GPU overclock. A stock baseline is due when the owner is back. |
 | Picture | Most scenes render correctly: prison RT light, boat and cutscenes, faces, glass, video. Hair flicker fixed by PR #2 (merged 2026-12-04). Open: headlights, LOD cross-fades, a shadow flicker in a boat cutscene, long-session black world. |
 | Validation | One known Vulkan validation error left (`06409`, the 128 GiB buffer); the three descriptor-limit errors are gone since the two-family layout merged. |
 | Stability | 45-minute sessions without a crash; a rare title crash and a rare device loss remain open. |
@@ -104,19 +105,19 @@ makes speed numbers meaningless) or come after it.
 **Phase 0: a trustworthy baseline (now).**
 - Finish `tools/bench`.
 - City (scripted turns) and prison baselines on main: recorded 2026-12-04 (see above). The boat baseline is still due.
-- Merge the GTT age sweep.
+- Rebase and re-gate the GTT age sweep.
 
 Exit: every PR can be judged with one command, and the baseline numbers are recorded.
 
 **Phase 1: the biggest frame-time wins.**
 One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
-1. The texture streaming path: hold the old image instead of a null gap when the title swaps a texture (hold-old, under test), then bound the refill to what changed. Every A/B reports refills per arm (learnings/prison30.md superseded the all-GTT result).
-2. Heap sync on the title thread, step A then step B (TASKS "The serial frame chain").
-3. Remap release stuck behind the sparse-bind flush lock.
-4. Wine's protection scan: find our caller, and fix it only if it costs 2 ms a frame or more.
-5. Index slots.
-6. GPU: an offline ACO census, then pipeline robustness on the 14 shaders; clamp prologues.
-7. The remaining frames of 100 ms or more: remapper waits at present, waits inside Execute.
+1. Picture fixes in flight: texture pops (`VKB_HOLD_DIRECT`; hold-old is closed), LOD cross-fade mask.
+2. The frame chain in the city. Step 1: measure which link the frame waits for (three delay probes, the title's fence waits, list close times, queue ids). Step 2, if step 1 allows: send a big Execute to the GPU in pieces. Step 3, if step 1 allows: write index slots early; then translate lists before their Execute or on several threads, after a design review. Presentwait stays parked.
+3. Spikes (the prison and every p99): sparse-bind step 0, then the always-bound memory window, then a bounded bind wait if still needed.
+4. The texture refill loop: counts first (jobs 39, 40), then one exact bound.
+5. GPU time: measure again first (DIAG-0), then the ranked cuts of `research/gpu-overhead` (refills, native indirect count, walker translation). Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching alone.
+6. The title's side: guard lock D-a (gate queued), D-b on paper. They move up only if the title-thread probe says so.
+7. Later or parked: GTT age sweep (rebase first), Goal J count, owner-gated system tests (sched_ext, SMT, stock clocks).
 
 Exit: the mean frame time in the city and the prison is under 33.3 ms.
 
