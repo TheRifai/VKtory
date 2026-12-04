@@ -368,6 +368,10 @@ pub struct VulkanBackend {
     /// and plane (`PLANE_DEPTH`, `PLANE_STENCIL`); the slots whose unordered view shows a twin.
     twins: HashMap<(u64, u8), DepthTwin>,
     twin_slots: HashMap<u32, (u64, u8)>,
+    /// Slots that show a depth texture through a shader view, by slot (`twin_read`).
+    depth_slots: HashMap<u32, u64>,
+    /// A list used a twin since the last list's end (`twins_to_depth`); else no twin is newer than its depth texture.
+    twins_used: bool,
     /// Buffer views that do not start on 4 bytes (`exact`): their copies and the slots showing
     /// them; the buffer the copies live in.
     exact: exact::Homes,
@@ -381,7 +385,7 @@ pub struct VulkanBackend {
     exact_back: Vec<(u64, u64, u64, u64)>,
     /// Copies written back into title memory (`exact_write_back`).
     pub exact_backs: u64,
-    /// Copies between depth textures and twins recorded at a use (`twin_bring`).
+    /// Copies between depth textures and twins, at a use (`twin_bring`) or a list's end (`twins_to_depth`).
     pub twin_copies: u64,
     /// Copies of unaligned buffer views (`exact_copy_due`).
     pub exact_copies: u64,
@@ -777,6 +781,8 @@ impl VulkanBackend {
                 let_go: (0, 0),
                 twins: HashMap::new(),
                 twin_slots: HashMap::new(),
+                depth_slots: HashMap::new(),
+                twins_used: false,
                 exact: exact::Homes::default(),
                 exact_buf: None,
                 slot_flags: crate::slotcache::SlotFlags::new(SLOT_STRIDES_COUNT),
@@ -3339,6 +3345,9 @@ impl Backend for VulkanBackend {
             };
             views.extend(akeys.iter().filter_map(|k| self.attach_cache.remove(k)));
             self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
+            if img.depth {
+                self.depth_slots.retain(|_, v| *v != id);
+            }
         }
         if self.texw.watched(id) {
             self.texw.remove(id);

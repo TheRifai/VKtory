@@ -34,6 +34,8 @@ pub(crate) struct DepthTwin {
     pub(crate) ever: bool,
     /// Shaders wrote the twin since the depth texture was last given it (`twin_bring_depth`).
     pub(crate) twin_newer: bool,
+    /// `twin_newer` as it was before the op of `used`: what that op itself reads of the depth texture.
+    pub(crate) newer_before: bool,
 }
 
 impl VulkanBackend {
@@ -44,7 +46,7 @@ impl VulkanBackend {
             return false;
         }
         let Some(index) = self.slot_index(addr) else { return false };
-        self.twin_slots.contains_key(&index) || self.slot_img.get(index as usize).is_some_and(|id| *id != 0 && self.has_twin(*id))
+        self.twin_slots.contains_key(&index) || self.depth_slots.get(&index).is_some_and(|id| self.has_twin(*id))
     }
 
     /// Whether depth texture `id` has a twin of either plane.
@@ -116,13 +118,7 @@ impl VulkanBackend {
                 });
                 // Counted per plane (victory-gpu's `TWINS`), so a run shows which planes got one.
                 self.note(if plane == PLANE_STENCIL { "colour twin made: stencil plane" } else { "colour twin made: depth plane" }, || format!("{id:#x} {w}x{h} {:?} as {fmt:?}", img.fmt));
-                self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, buf, regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
-                // Reads of the slots that show the texture act on its twin now (`slot_read_at`).
-                for &s in self.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
-                    if self.slot_img.get(s as usize) == Some(&id) {
-                        self.slot_flags.set(s, slotcache::FLAG_HOOK);
-                    }
-                }
+                self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, buf, regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false, newer_before: false });
             }
         }
         self.twins.get(&(id, plane))
@@ -141,21 +137,63 @@ impl VulkanBackend {
     /// to date first, by a copy recorded here, if the list wrote the other side since. A twin slot
     /// (unordered view of a depth texture) uses the twin, and counts as written; a shader view of a
     /// depth texture that has a twin reads the depth texture.
+    ///
+    /// Only in a list. The slots an Execute brings before its lists are the heap's changes, which no op
+    /// reads there, and there is no command buffer to copy in: a twin marked written there without the copy
+    /// was older than a depth texture drawn since, and the next list's end put it over the drawn contents
+    /// (a shadow map one frame behind or empty). The title's shaders name these views through tables, whose
+    /// reads come with the op; of the 2,930 that write images, the 444 that pick one by index are ray-tracing
+    /// resolves, light-probe indirection, puddles and mirrors (shader store of 2026-12-03).
     pub(crate) fn twin_read(&mut self, index: u32) {
+        if self.cb.is_none() {
+            if let Some(&key) = self.twin_slots.get(&index) && self.twins.get(&key).is_some_and(|t| t.depth_newer) {
+                self.twin_note("depth twin older than its drawn depth texture, its slot among the heap's changes (left alone)", key.0);
+            }
+            return;
+        }
+        let op = self.sync_stats.ops + self.draws + self.dispatches;
         if let Some(&key) = self.twin_slots.get(&index) {
             self.twin_bring(key, true);
-            let op = self.sync_stats.ops + self.draws + self.dispatches;
             if let Some(t) = self.twins.get_mut(&key) {
+                if t.used != Some(op) {
+                    t.newer_before = t.twin_newer;
+                }
                 t.used = Some(op);
                 t.ever = true;
                 t.twin_newer = true;
+                self.twins_used = true;
             }
-        } else if let Some(id) = self.slot_img.get(index as usize).copied().filter(|&id| id != 0) {
+        } else if self.twins_used && let Some(&id) = self.depth_slots.get(&index) {
             // A shader view may read either plane (stencil SRVs view the stencil aspect).
-            for p in PLANES {
-                self.twin_bring((id, p), false);
+            for key in PLANES.map(|p| (id, p)) {
+                let Some(t) = self.twins.get_mut(&key) else { continue };
+                if t.used != Some(op) {
+                    if t.twin_newer {
+                        self.twin_note("depth texture read by an op after an earlier one of its list wrote the twin (copied back first)", id);
+                    }
+                    self.twin_bring(key, false);
+                } else if std::mem::take(&mut t.newer_before) {
+                    // The op also writes the twin, through another of its slots: it reads what came
+                    // before it, and its own write is still to be copied back.
+                    self.twin_bring(key, false);
+                    if let Some(t) = self.twins.get_mut(&key) {
+                        t.twin_newer = true;
+                    }
+                }
             }
         }
+    }
+
+    /// A list's op brought new words for slot `index` itself: counted when they show a twin.
+    pub(crate) fn twin_slot_new(&mut self, index: u32) {
+        if let Some(&(id, _)) = self.twin_slots.get(&index) {
+            self.twin_note("depth twin's slot written at the op that uses it (the op counts as writing the twin)", id);
+        }
+    }
+
+    fn twin_note(&mut self, what: &'static str, id: u64) {
+        let example = self.images.get(&id).map_or(String::new(), |i| format!("{id:#x} {}x{} {:?}", i.desc.width, i.desc.height, i.fmt));
+        self.note(what, || example);
     }
 
     /// Brings one side of depth texture `id` and its twin up to date (`twin`: the twin, from the
@@ -237,6 +275,9 @@ impl VulkanBackend {
     /// last use of the twin (then the depth texture is newer and the twin is behind).
     pub(crate) fn twins_to_depth(&mut self) {
         let Some(cb) = self.cb else { return };
+        if !std::mem::take(&mut self.twins_used) {
+            return;
+        }
         let todo: Vec<((u64, u8), bool)> = self.twins.iter().filter_map(|(&key, t)| t.used.map(|u| (key, t.depth_at > u))).collect();
         if todo.is_empty() {
             return;
@@ -259,6 +300,7 @@ impl VulkanBackend {
                 self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[m], &[], &[]);
                 self.vk.cmd_copy_buffer_to_image(cb, t.buf.buf, depth, vk::ImageLayout::GENERAL, &a);
             }
+            self.twin_copies += 1;
         }
         self.barrier_all(cb);
         self.need_barrier = true;
