@@ -20,6 +20,8 @@ pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod alloc;
 mod binds;
+mod dummy;
+pub use dummy::{ZeroDummy, DUMMY_SIZE};
 mod fault;
 pub mod switches;
 mod mapping;
@@ -117,9 +119,12 @@ fn dma_buf_fd(fd: i32) -> bool {
 }
 
 /// The create flags and usage of a title window's sparse buffer (`Memory::window`, checked at setup).
-fn window_kind() -> (vk::BufferCreateFlags, vk::BufferUsageFlags) {
+/// `always_bound` (`UMEM_SPARSE_DUMMY`, dummy.rs): SPARSE_ALIASED instead of SPARSE_RESIDENCY, the
+/// window bound whole to the zero dummy.
+fn window_kind(always_bound: bool) -> (vk::BufferCreateFlags, vk::BufferUsageFlags) {
     use vk::BufferUsageFlags as U;
-    (vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
+    let holes = if always_bound { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::SPARSE_RESIDENCY };
+    (vk::BufferCreateFlags::SPARSE_BINDING | holes
         | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
      U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
         | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
@@ -427,6 +432,9 @@ pub struct Memory {
     sparse_queue: vk::Queue,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
+    /// `UMEM_SPARSE_DUMMY=1`: the zero dummy every hole of a window is bound to (dummy.rs); None: the
+    /// residency windows.
+    dummy: Option<dummy::Dummy>,
     device_bias: std::sync::atomic::AtomicU64,
     types: [Option<u32>; 3],
     heaps: [u32; 3],
@@ -484,6 +492,7 @@ pub fn reserve(at: Option<usize>, len: u64) -> Result<usize> {
 
 impl Memory {
     pub fn new(cfg: Config) -> Result<Memory> {
+        let always_bound = dummy::wanted().map_err(Error::Setup)?;
         unsafe {
             let entry = ash::Entry::load().map_err(|e| Error::Setup(format!("vulkan loader: {e}")))?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -515,7 +524,7 @@ impl Memory {
             // must offer their handle type (`Driver::handle`) for that kind of buffer. Deliberately unhandled otherwise
             // (AGENTS.md rule 36): binding exported memory into a buffer without it is invalid.
             {
-                let (flags, usage) = window_kind();
+                let (flags, usage) = window_kind(always_bound);
                 let info = vk::PhysicalDeviceExternalBufferInfo::default().flags(flags).usage(usage)
                     .handle_type(drv.handle());
                 let mut props = vk::ExternalBufferProperties::default();
@@ -537,9 +546,12 @@ impl Memory {
             let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut sup = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12);
             instance.get_physical_device_features2(pdev, &mut sup);
+            // sparseResidencyAliased: the always-bound windows bind the zero dummy at many places
+            // (SPARSE_ALIASED, VUID-VkBufferCreateInfo-flags-00918; dummy.rs). Every supported card (RADV,
+            // RDNA2 and newer) offers it.
             let sparse_ok = {
                 let f = instance.get_physical_device_features(pdev);
-                f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE
+                f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE && f.sparse_residency_aliased == vk::TRUE
             };
             let capture_replay = sup12.buffer_device_address_capture_replay == vk::TRUE;
             // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
@@ -556,7 +568,7 @@ impl Memory {
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
-                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok).sparse_residency_aliased(sparse_ok);
             let (device, present_wait) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -663,7 +675,7 @@ impl Memory {
             let fdx = ash::khr::external_memory_fd::Device::new(&instance, &device);
 
             if !(sparse_ok && capture_replay) {
-                return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
+                return Err(Error::Setup("umem needs sparse binding, sparse residency for buffers, sparse residency aliased and capture replay (the title windows)".into()));
             }
             let sparse_queue = match bind_qf {
                 Some(b) => device.get_device_queue(b, 0),
@@ -686,8 +698,15 @@ impl Memory {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
             instance.get_physical_device_properties2(pdev, &mut p2);
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
+            // Made and zeroed before the Memory is shared: the queue is nobody else's yet (rule 35).
+            let dummy = if always_bound {
+                Some(dummy::Dummy::make(&device, &mp, device.get_device_queue(qf, 0), qf, window_kind(true), drv.handle())?)
+            } else {
+                None
+            };
+            (cfg.log)(&format!("umem: title windows {} (UMEM_SPARSE_DUMMY={})", if always_bound { "always bound, holes on the 32 MiB zero dummy" } else { "with sparse residency, holes unbound" }, u8::from(always_bound)));
             Ok(Memory {
-                cfg, drv, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                cfg, drv, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, dummy, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
             })
@@ -702,6 +721,9 @@ impl Memory {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    /// The zero dummy the windows' holes are bound to (`UMEM_SPARSE_DUMMY=1`), for vkback's zero-check;
+    /// None with the residency windows.
+    pub fn zero_dummy(&self) -> Option<ZeroDummy> { self.dummy.as_ref().map(dummy::Dummy::view) }
     /// VK_KHR_present_id and VK_KHR_present_wait are enabled (vkback's display-interval trace).
     pub fn has_present_wait(&self) -> bool { self.present_wait }
     /// The device address asked for title address 0.
@@ -911,12 +933,22 @@ impl Memory {
         }
     }
 
-    /// Window (sparse buffer) covering a title address, created on first use.
+    /// Window (sparse buffer) covering a title address, created on first use. Always bound
+    /// (`UMEM_SPARSE_DUMMY=1`): its zero fill is queued at once as a batch of its own, numbered ahead of
+    /// every reader that can see the window (`enqueue`; not through `st.pending`, which `queue_bind`
+    /// is filling when it calls this).
     fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
+        // An always-bound window 32 TiB (2^45) or more above the bias would ask for an address with RADV's
+        // PRT bit set, which capture replay refuses (VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS): title
+        // memory stays below (victory-hle umem.rs `reserve_window`).
+        if self.dummy.is_some() && idx << WIN_SHIFT >= 1 << 45 {
+            return Err(Error::Setup(format!("always-bound window {idx} ({:#x}): title addresses must stay below 2^45", idx << WIN_SHIFT)));
+        }
+        let t0 = std::time::Instant::now();
         let want = self.drv.bias.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
-        let (flags, usage) = window_kind();
+        let (flags, usage) = window_kind(self.dummy.is_some());
         // The chunks bound into this window are external memory (`Driver::handle`, `make_chunk`), so a
         // sparse bind of that memory needs the window to declare the same handle type
         // (VUID-VkSparseMemoryBind-memory-02730). That the driver offers it is checked at setup.
@@ -925,12 +957,29 @@ impl Memory {
             .push_next(&mut cap).push_next(&mut ext);
         let buffer = unsafe { self.device.create_buffer(&ci, None)? };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
+        // SAFETY: made above; no bind or GPU work names it yet.
+        let fail = |e: &str| { unsafe { self.device.destroy_buffer(buffer, None) }; Err(Error::Setup(e.into())) };
+        // A residency window: RADV adds a constant (its PRT bit, 0x4000_0000_0000) to the address asked for
+        // (flatva.md). An always-bound one is where it was asked to be, exactly (radv_amdgpu_bo.c: the bit is
+        // ORed in only for residency buffers); the address 32 TiB or more above the bias would have that
+        // bit set (victory-hle umem.rs `reserve_window` stays below).
+        if self.dummy.is_some() && da != want {
+            return fail(&format!("always-bound window {idx} got device address {da:#x}, asked for {want:#x}"));
+        }
+        // The constant must be the same for all windows.
         let bias = da.wrapping_sub(idx << WIN_SHIFT);
         let old = self.device_bias.swap(bias, std::sync::atomic::Ordering::Relaxed);
-        if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
+        if old != 0 && old != bias { return fail("sparse windows got inconsistent device biases"); }
         let w = Window { buffer, da };
         st.windows.insert(idx, w);
+        let made_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let fill = self.dummy.as_ref().map(|d| dummy::pieces(0, WIN_SIZE, d.memory));
+        let binds = fill.as_ref().map_or(0, Vec::len);
+        self.log(&format!("umem: window {idx} at {da:#x}: made in {made_ms:.1} ms, {binds} binds in its zero fill"));
+        if let Some(fill) = fill {
+            bindlog::line(format_args!("window fill {idx} da={da:#x} binds={binds}"));
+            self.enqueue(st, vec![(buffer, fill)], binds, Some(idx));
+        }
         Ok(w)
     }
 
@@ -1236,6 +1285,8 @@ impl Drop for Memory {
             self.device.device_wait_idle().ok();
             self.reap_all(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
+            // After the windows that bind it, before the device.
+            if let Some(d) = &self.dummy { d.destroy(&self.device); }
             self.order.destroy(&self.device);
             drop(st);
             self.device.destroy_device(None);

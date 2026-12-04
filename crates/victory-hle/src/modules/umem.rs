@@ -480,7 +480,11 @@ fn create_pool(c: &Client) -> Option<PagePool> {
     })
 }
 
-/// Address space of ours for the pool's window, above the title's 40 bits where the host allows.
+/// Address space of ours for the pool's window, above the title's 40 bits where the host allows, and
+/// below 2^45: the window's device address is umem's bias + address (umem `BIAS_REQUEST`), and 32 TiB
+/// or more above the bias it would leave the half of the address space RADV keeps for scalar loads
+/// (RADV clears that bit, 0x4000_0000_0000, on them; umem dummy.rs). No shader reaches the pool window
+/// today (umem `host_range`), so this is a ceiling for hygiene, not a fix.
 fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
@@ -489,7 +493,7 @@ fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 41) as *mut c_void,
-        HighestEndingAddress: 0x7fef_ffff_ffff_usize as *mut c_void,
+        HighestEndingAddress: 0x1fff_ffff_ffff_usize as *mut c_void,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
