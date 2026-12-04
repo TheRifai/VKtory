@@ -102,9 +102,17 @@ impl VulkanBackend {
                 let _tag = umem::memreport::tag("vkback twin");
                 let Ok(mem) = self.own_memory(req, image) else {
                     self.d.dev.destroy_image(image, None);
+                    self.arena.unmade(image);
                     return None;
                 };
-                let _ = self.d.dev.bind_image_memory(image, mem, 0);
+                if let Err(e) = self.d.dev.bind_image_memory(image, mem, 0) {
+                    // Unbound, the twin would be used by the first copy or storage write.
+                    self.d.dev.destroy_image(image, None);
+                    self.d.dev.free_memory(mem, None);
+                    self.arena.unmade(image);
+                    self.fail("depth twin: vkBindImageMemory failed (no twin)", || format!("{id:#x}: {e}"));
+                    return None;
+                }
                 let Ok(buf) = self.d.buffer(off.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
                     self.d.dev.destroy_image(image, None);
                     self.d.dev.free_memory(mem, None);

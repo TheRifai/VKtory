@@ -158,6 +158,11 @@ impl Arena {
         self.fresh.insert(image, serial);
     }
 
+    /// Image `image` was not made after all (its memory did not bind): no hold for it.
+    pub fn unmade(&mut self, image: vk::Image) {
+        self.fresh.remove(&image);
+    }
+
     /// Image `image` was made while batches up to its serial may still run (`made`).
     pub fn is_fresh(&self, image: vk::Image) -> bool {
         self.fresh.contains_key(&image)

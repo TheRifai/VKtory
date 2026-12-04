@@ -119,7 +119,13 @@ impl VulkanBackend {
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();
-                    self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
+                    if let Err(e) = self.d.dev.bind_image_memory(image, m, off) {
+                        // The image goes, its piece back to the arena (nothing recorded uses either).
+                        self.d.dev.destroy_image(image, None);
+                        self.arena.free(piece);
+                        self.arena.unmade(image);
+                        return Err(format!("bind_image_memory {desc:?}: {e}"));
+                    }
                     self.pf("img:    of which vkBindImageMemory", tb);
                     self.arena_of.insert(image, piece);
                     if gtt.is_some() {
@@ -128,8 +134,21 @@ impl VulkanBackend {
                     vk::DeviceMemory::null()
                 }
                 None => {
-                    let mem = self.own_memory(req, image)?;
-                    self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
+                    let mem = match self.own_memory(req, image) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.d.dev.destroy_image(image, None);
+                            self.arena.unmade(image);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = self.d.dev.bind_image_memory(image, mem, 0) {
+                        // Neither the image nor its memory is used by anything recorded yet.
+                        self.d.dev.destroy_image(image, None);
+                        self.d.dev.free_memory(mem, None);
+                        self.arena.unmade(image);
+                        return Err(format!("bind_image_memory {desc:?}: {e}"));
+                    }
                     mem
                 }
             };
