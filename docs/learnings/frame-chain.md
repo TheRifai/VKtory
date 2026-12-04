@@ -15,6 +15,11 @@ about 0.2 and broke ordering).
 - In the prison cell the GPU (~35 ms) and the renderer (~33-34 ms on CPU) are each near 33.3 ms, and the
   frame is 43-45 ms: about 8-9 ms a frame is chain, where neither is busy (prison30.md; TASKS "The serial
   frame chain").
+- These prison figures are prison30's (2026-11-29, the settled cell: the last 240-300 presents) and were
+  not measured again for this page. Controlled runs on 2ae0319 (2026-12-04, PR #2's gate, main arms, world
+  0-140 s, two runs each): prison mean 37.1-37.4 ms with GPU busy 26.0-26.3; city with scripted turns mean
+  40.0-41.1 ms with GPU busy 27.8-28.5. The windows differ, so the cell's 8-9 ms gap is not re-measured on
+  main.
 - Biggest differences from the console: (1) the console's GPU runs what the title recorded; here every
   list is replayed on the renderer after the Execute, so recording happens twice and the second time is on
   the chain; (2) descriptor slots need a CPU step (heap sync, index slots) between the title's write and the
@@ -27,16 +32,15 @@ about 0.2 and broke ordering).
 
 ## The threads
 
-On this machine (8 CPUs) a settled frame keeps about 17 threads busy (cpu-perf-1 table, Fable redesign
-review item 4). "PE" is our Windows-side code (victory-gpu in `victory.exe`); "unix" is the vkback library
+The threads a settled frame passes through on this machine (8 logical CPUs; what each costs is in
+cpu-perf-1's table). "PE" is our Windows-side code (victory-gpu in `victory.exe`); "unix" is the vkback library
 in the same process (vkback-unix).
 
 | thread | side | what it does | waits on | what waits on it |
 |---|---|---|---|---|
 | title submitting thread | title + PE | calls ExecuteCommandLists, Signal, Wait, Present; in Execute runs our heap sync (`queue::execute` -> `descriptor::sync_heaps`), then the event hand-over (`vklive::hand_over`) | heap-sync pool; the event buffer's lock and the unix call returning; fences it polls (the title's own pacing) | the renderer (no work until the Execute's batch arrives) |
 | title list workers (5) | title + PE | record lists; each call becomes an event (`record::call!`, slot reads go with it as one `SLOTS` unit); events go to the unix side every 256 KiB | event buffer lock (`BUF`, `SENDING`) | the submitting thread (its Execute names their lists) |
-| `victory-records` pool (3 here) | PE | heap sync's page jobs: read changed heap pages, compare, make the loose slot list (`spread::each_view(true, ..)`) | pages to read | the submitting thread (in Execute) |
-| `victory-views` pool | PE | views picked by index while lists record | | list workers |
+| `victory-records` pool (the caller plus 1 helper on 8 logical CPUs, plus 3 on 16: `cores::scaled(6, 1)`) | PE | heap sync's page jobs: read changed heap pages, compare, make the loose slot list (`spread::each_view(true, ..)`) | pages to read | the submitting thread (in Execute) |
 | `vkback-remaps` | PE | maps deferred page remaps once the renderer releases them (victory-gpu `maporder.rs`) | release from the submission thread | renderer at a present (`maporder::wait_done`); title remap threads (holdfrees branch only) |
 | `vkback-fences` (PE) | PE | takes fences the GPU reached from the unix side, sets them and their events (`vklive::start_watcher`) | unix watcher | the title's fence polls |
 | `vkback-decode` | unix | list stage: sorts list calls into per-list recordings, pairs each Execute with its slots and closed lists (`live/liststage.rs`) | title batches | renderer |
@@ -48,8 +52,9 @@ in the same process (vkback-unix).
 | `vkback-fences` (unix) | unix | waits on the timeline semaphore, hands reached fences and timestamps to the PE watcher (`watcher`) | GPU | PE fence watcher |
 | GPU | | runs one Vulkan queue in submission order | submissions | timeline watcher |
 
-Helpers off the chain: `vkback-shown` (present-wait trace), `vkback-arena`, `vkback-containers`,
-`vkback-pcache`, `vkback-log`, `vkback-triggers`.
+Helpers off the chain, among them: `vkback-shown` (present-wait trace), `vkback-arena`,
+`vkback-containers`, `vkback-pcache`, `vkback-log`, `vkback-triggers`, and the screenshot threads
+(`vkback-shotreq`, `vkback-shot`, `vkback-shotio`).
 
 ## One frame, in order
 
@@ -60,11 +65,11 @@ hair-pr2 ABBA (build d9fd712, world 0-140 s). A dash means no learning or run gi
 | # | step | thread | cost | source |
 |---|---|---|---|---|
 | 1 | The title records the frame's lists; every call and the slots it reads become events, sent every 256 KiB | 5 title workers | ~23 ms each (40 % of a core), 17 % of it in ntdll | cpu-perf-1 prof0 |
-| 2 | **Heap sync** before each Execute: ask which heap pages changed, read and compare them, queue the changed slots as one `SLOTS` event ahead of the Execute | submitting thread + `victory-records` | city 5.8 mean, 4.4 p50, 12.6 p90, 34.5 p99; boat 7.7 mean, 6.4 p50, 12.1 p90 (frec `hsyncus`); 14-21 Executes a frame. Was 31-33 (cpu-perf-1), 11.9 (prison30), ~5.6 after #127 (TASKS) | city/boat lat.txt via frames.py |
+| 2 | **Heap sync** before each Execute: ask which heap pages changed, read and compare them, queue the changed slots as one `SLOTS` event ahead of the Execute | submitting thread + `victory-records` | city 5.8 mean, 4.4 p50, 12.6 p90, 34.5 p99; boat 7.7 mean, 6.4 p50, 12.1 p90 (frec `hsyncus`); 14-21 Executes a frame. Was 31-33 (cpu-perf-1), 11.9 (prison30), ~5.6 after #127 (TASKS) | city/boat lat.txt (`hsyncus` on the frame lines) |
 | 3 | The batch is handed to the unix side (copied there) | submitting thread | ~0.3; Execute returns once its batch is there | cpu-perf-1 "ruled out" |
 | 4 | List stage decodes the batch; a frame's first batch is 3-7 MB with the Execute at its end | `vkback-decode` | 4-6 for that batch (in pieces since c711ee35) | cpu-perf-1 chain table |
 | 5 | Renderer, per Execute: index slots, then retries | renderer | prison 12.7-13.2; city 6.9 in frames over the line (25,276 ms / 3,665) | prison30; city report labels |
-| 6 | Texture refresh (refills of watched textures) | renderer (+ GPU fills) | prison 1.5-4.6 (+1.0-1.3 GPU); city "refresh dirty" 4.28 + fills 2.21 | cpu-perf-1; Fable way-forward |
+| 6 | Texture refresh (refills of watched textures) | renderer (+ GPU fills) | prison 1.5-4.6 (+1.0-1.3 GPU); city "tex: refresh dirty" 4.28 + "gpu: texture fills" 2.21 (GPU time), a present over all 4,696 | cpu-perf-1; city vk.log profile lines |
 | 7 | `run_list`: draw recording, in-list slot reads, state | renderer | prison ~16 (recording 7.5, slot reads 3.5) | prison30 |
 | 8 | Descriptor bytes for step 5 made aside | `vkback-desc` | 10.8-11.2 (not on the renderer) | cpu-perf-1 |
 | 9 | Submission: bind flush, wait for helper and tapes, `vkQueueSubmit` | `vkback-submit` | 0.37 per submit (64 MiB chunks), 4.7-5.2 a present; descriptor wait 2.8 | cpu-perf-1 |
@@ -87,7 +92,7 @@ rule).
 
 | step | console | here | cost of the difference |
 |---|---|---|---|
-| recording | the title's list calls write GPU commands; Execute hands them to a hardware queue | calls become events; the renderer replays them after the Execute (steps 4, 5, 7, 11) | the replay is on the chain: ~28-34 ms of renderer work starts only after each Execute |
+| recording | the title's list calls write GPU commands; Execute hands them to a hardware queue | calls become events; the renderer replays them after the Execute (steps 4, 5, 7, 11) | the replay is on the chain: the renderer's work on a frame (step 11: 28-34 ms in the prison before prison30's cuts) starts only after each Execute |
 | descriptors | a slot is memory the GPU reads when a shader runs; no CPU step | a slot holds our tag record; heap sync finds changed slots (2), the renderer turns them into Vulkan descriptors (5, 8); in-list slots are read at record time (TASKS "Descriptors read at record time") | step 2 on the title's thread, step 5 on the renderer |
 | queues (*Inferred*) | graphics, compute and copy queues run side by side; waits order them on the GPU | one Vulkan queue, submission order; a queue's waits hold its work on the renderer (`held`, `cut_parts`) | no async compute overlap; held work waits for the renderer to release it |
 | present (*Inferred*) | does not flush other queues or break their waits | `release(true)`: every held part runs, every held wait is passed, every released remap is waited for (TASKS "A present runs what every queue holds") | city 9.6 s of slow-frame time; the title is kept within about one present |
