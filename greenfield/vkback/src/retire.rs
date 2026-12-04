@@ -32,6 +32,10 @@ pub(crate) struct OpenLists {
     /// Objects the open lists may name freed before the lists were submitted (images, views,
     /// unaligned-view homes, list temporaries). Must read 0.
     pub(crate) early: u64,
+    /// Tests only: a setup flush moves no tags (the bug), to show on the real path that `early`
+    /// catches it (live/twinslots.rs). Not in any other build.
+    #[cfg(test)]
+    pub(crate) no_move: bool,
 }
 
 impl OpenLists {
@@ -104,12 +108,16 @@ impl VulkanBackend {
         if !self.open.is_open() {
             return;
         }
+        self.open.flushes += 1;
+        #[cfg(test)]
+        if self.open.no_move {
+            return;
+        }
         let (from, to) = (self.serial + 1, self.serial + 2);
         let mut n = move_tag(self.retired.iter_mut().map(|r| &mut r.0), from, to);
         n += move_tag(self.inflight_temps.iter_mut().map(|t| &mut t.0), from, to);
         n += move_tag(self.exact.later_tags(), from, to);
         n += crate::tlcap::move_tags(from, to);
-        self.open.flushes += 1;
         self.open.moved += n;
     }
 
