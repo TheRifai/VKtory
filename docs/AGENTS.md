@@ -312,9 +312,10 @@ instructions.
 
 ## Performance measurements
 
-- **The standard scene** is the boat scene's start *with* its cutscenes (no skipping, ~140 world
-  seconds): the cutscenes bring many characters, streaming and scene changes. The prison cell is
-  added for changes specific to it.
+- **The standard scenes** are the city with scripted camera turns and the prison cell, the two heavy
+  scenes (`docs/SCENES.md`). The boat scene's start *with* its cutscenes (no skipping, ~140 world
+  seconds) is added for changes to streaming or memory: its slow frames are streaming spikes. A change
+  that speeds up one scene and slows another beyond run-to-run spread is not a gain.
 - **The house scene is no performance scene:** after a while its view switches on its own and the views
   cost differently, so two house runs do not compare 1:1. It is the validation-run scene; its fps is a
   smoke check only.
@@ -322,8 +323,9 @@ instructions.
   is not rated.
 - **No other load:** no builds or translations during a measurement run, and no screenshots (with
   `VKTORY_LOCK=1`, `MEASURE=1 tools/play.sh` holds the build lock for the whole run).
-- **Interleave** before/after runs (A B B A) when the gain is small; the same binary varies by 10-20 %
-  from run to run.
+- **Interleave** before/after runs (A B B A) in each scene, with the same save and the same length;
+  the same binary varies by 10-20 % from run to run, so repeat the A B B A when the difference is
+  under 5 %.
 - Report fps, mean, p50/p90/p99 and max frame time, and the share of frames over 33.3 ms, from the
   latency trace (`VKB_LAT=<file>`, read with `greenfield/tools/frec/frames.py`).
 
@@ -336,6 +338,38 @@ instructions.
   rules, and splits a file that is over the limit.
 - **Standalone cleanups** only when the violation blocks current work, or the cleanup is cheap and
   self-contained.
+
+## How pull requests are merged
+
+- **CI checks the code, not the game.** For every new commit on an open pull request, the maintainers'
+  CI merges it into the current `main` and runs the steps of `.github/workflows/ci.yml`: the build,
+  clippy with `-D warnings` in every workspace, and the unit tests (including the policy tests, such as
+  the file-size limit of rule 4). The result shows on the commit as the status `local-ci / mergeable`
+  (the forge has no hosted runner, so the workflow's own entry stays at "Waiting to run"). A red
+  status, or a pull request that no longer merges cleanly, is fixed by the author before review.
+- **A green CI is not enough to merge.** CI never starts the game, so it cannot see a wrong picture, a
+  new validation error or a change in frame time. Every pull request is reviewed against the rules in
+  this file; when the change can affect what the game does, the review names the game runs it needs,
+  the maintainers run any that are still needed on the reference system (`docs/TASKS.md`), one at a
+  time, and the pull request is merged, sent back or closed with a comment that lists the runs.
+- **Which game runs a change needs** (rule 27 picks the proof; these are the usual ones, and a change
+  can fall under more than one row):
+
+  | Change | Game runs before merge |
+  |---|---|
+  | Docs, learnings, tools that do not touch the game | none |
+  | Code that talks to Vulkan or emits SPIR-V | a validation run with no new errors (rule 30) |
+  | Anything that can change the picture | before/after screenshots of the scenes it touches; for broad changes, screenshot bursts in the city and the boat cutscenes; for a flicker that shows only in some runs, at least 4 runs of each build |
+  | A speed claim | the interleaved runs of "Performance measurements", a validation run, and before/after screenshots of the house scene showing the lighting unchanged |
+  | Diagnostics only (counters, logs) | one short run showing the new lines, when the reviewer asks for it |
+
+- **Make it easy to merge:** say in the pull request which rows apply; if you ran the game, give the
+  commit, the machine (CPU, GPU and driver), the scene, the command (`tools/play.sh` or
+  `tools/measure.sh`, with `WORLD_AT` for timed input) and the numbers (fps, mean, p50/p90/p99, max,
+  share over 33.3 ms) for each run, A and B side by side; name every distinct validation error found,
+  and say in words what the screenshots show without posting them (`README.md`, "Keep the game out").
+  A pull request that already brings these runs is checked against them and may need no new run; one
+  that brings none waits for a free slot on the maintainers' GPU.
 
 ## Reviews
 
