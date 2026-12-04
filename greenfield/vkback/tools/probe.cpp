@@ -2,6 +2,7 @@
 // using the "bindless descriptor heap" interface described in README.md. Prints one JSON line.
 // usage: dxil-probe in.dxil out.spv --user-dwords N --root c:SLOT,s:SLOT,u:SLOT,... [--vkmm] [--ssbo-roots]
 //        [--device MIN,MAX,D16,D64]: the device's subgroup sizes and DenormPreserve for 16 and 64 bits (default: RADV's)
+//        dxil-probe --resource-bindings
 #include "dxil_spirv_c.h"
 #include <cstdint>
 #include <unistd.h>
@@ -139,6 +140,10 @@ static std::string esc(const std::string &s) {
 #define OPT(T, ...) do { T h = { __VA_ARGS__ }; if (dxil_spv_converter_add_option(conv, &h.base) != DXIL_SPV_SUCCESS) { opt_fail += #T " "; } } while (0)
 
 int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "--resource-bindings")) {
+		printf("%u %u %u %u %u %u %u %u\n", SET_RES, B_SAMPLED, B_STORAGE_IMG, B_UTB, B_STB, B_SSBO_RO, B_SSBO_RW, B_UBO);
+		return 0;
+	}
 	if (argc < 3) return 2;
 	Ctx ctx; unsigned user_dwords = 0, dev[4] = {32, 64, 1, 1}; bool vkmm = false, legacy_coh = false;
 	for (int i = 3; i < argc; i++) {

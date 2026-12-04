@@ -271,6 +271,23 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 
 ## Translator and fork review
 
+### Installed DXIL probe binding check
+
+The shader-store warm-up and live renderer check the probe's resource bindings before selecting a
+translation database. The live check also applies with `STORE_WARM=0`. Use the reported executable
+path to see which probe the process selected. Rebuild it with `tools/build-dxil-probe.sh`. If
+`VKB_DXIL_PROBE` selects a different path, point it at the rebuilt executable.
+
+Run `"$VKB_DXIL_PROBE" --resource-bindings` for an explicit probe path, or run the default probe at
+`$VKTORY_DATA/vkback/dxil-probe` with that flag. This takes one process invocation, with no shader
+input or GPU work. It prints the resource set followed by the sampled-image, storage-image,
+uniform-texel-buffer, storage-texel-buffer, read-only SSBO, read-write SSBO and uniform-buffer
+bindings. The current report is `0 0 0 1 1 1 1 1`. The comparison lives in
+`shader::check_probe_bindings` and also applies to `vk-xlcost`.
+
+The probe binary's hash selects a new translation database after rebuilding. Old databases can
+stay on disk. The check covers the probe's resource binding map. See the [run setup learning](learnings/running-the-game.md).
+
 ### Whole-store DXIL diff between two translator builds (uprev/xl/ab.sh) — standard pre-run check for translator changes
 - **When:** before the first game run of ANY translator change (port or own fix): diff against main's build, read the
   GLSL diff of a sample of changed shaders (wanted ones first) and check that each change is the intended one. It

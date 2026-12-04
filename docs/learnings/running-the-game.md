@@ -1,6 +1,6 @@
 # Running the game and probes
 
-## Current state (2026-12-02)
+## Current state (2026-12-04)
 
 - Every run: `tools/lock.sh gpu` with `GPU_RUN_MSG`, `wineserver -k` inside the lock, MangoHud on
   (off for captures). Every build: `tools/lock.sh build` (one at a time, low priority). Measurement
@@ -13,8 +13,19 @@
 - With `VKTORY_SAVE` and `VKTORY_LOCK=1`, the GPU lock covers save backup, activation, the title run,
   and restoration. Otherwise a second run can replace the shared prefix save before waiting for the
   GPU lock (reproduced with two concurrent fixture runs, 2026-12-02).
+- The shader-store warm-up and live renderer check the installed probe's resource bindings before
+  deriving a cache key. Rebuild an incompatible probe with `tools/build-dxil-probe.sh`.
 
 ## Rules that came from incidents
+
+- **Probe hashes identify caches. Binding checks establish compatibility.** After the descriptor
+  change in `c8c6956`, a launcher with a pre-change probe warmed all 3,602 shaders. A read-only
+  audit of SPIR-V decorations found 3,450 modules using set 0 bindings outside the current layout's
+  bindings 0 and 1. Three launches reported an SQC data read fault at title present 4
+  (RX 9070 XT, Mesa 26.2.5). Rebuilding the probe selected a new cache key. Its 3,602 modules had
+  zero set 0 bindings outside the layout, and the next boat and house launches reached the world.
+  The faulting instruction remains unidentified. The similar boot failure in
+  [Disroot issue #8](https://git.disroot.org/TheRifai/VKtory/issues/8) has an unverified cause.
 
 - **A lock error stops the command.** Only lock contention should wait. An invalid or unwritable
   lock path must fail before launching the build or the measured run, since running through it would

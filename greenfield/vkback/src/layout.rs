@@ -14,6 +14,10 @@ pub struct Layout {
     pub pipe: vk::PipelineLayout,
 }
 
+pub(crate) const RESOURCE_SET: u32 = 0;
+pub(crate) const IMAGE_BINDING: u32 = 0;
+pub(crate) const BUFFER_BINDING: u32 = 1;
+
 /// Slots per resource-descriptor binding (set 0, bindings 0-1) for `heap_slots`: the layout, the
 /// null fill and the slot-range check (desccheck.rs) all read it.
 ///
@@ -115,7 +119,7 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         vk::MutableDescriptorTypeListEXT::default().descriptor_types(&buffers),
     ];
     let mut mci = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
-    let bindings = [mutable_binding(0, counts[0]), mutable_binding(1, counts[1])];
+    let bindings = [mutable_binding(IMAGE_BINDING, counts[0]), mutable_binding(BUFFER_BINDING, counts[1])];
     // SAFETY: plain object creation on a live device; the create infos outlive the calls.
     unsafe {
         let set0 = vk::DescriptorSetLayoutCreateInfo::default()
