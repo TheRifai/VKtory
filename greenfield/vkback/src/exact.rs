@@ -170,6 +170,16 @@ impl Homes {
         }
     }
 
+    /// The serials the homes let go wait for (`retire::move_list_tags` moves them with the open lists).
+    pub(crate) fn later_tags(&mut self) -> impl Iterator<Item = &mut u64> {
+        self.later.iter_mut().map(|l| &mut l.0)
+    }
+
+    /// The serials of the homes `retire(done)` frees.
+    pub(crate) fn passed(&self, done: u64) -> impl Iterator<Item = u64> + '_ {
+        self.later.iter().map(|l| l.0).filter(move |&s| s <= done)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

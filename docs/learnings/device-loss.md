@@ -89,6 +89,20 @@
   umem sparse_mode `a_dead_chunk_waits_for_recorded_reader_work`. Not the cause of these losses (no chunk
   deaths), the residual of umem-binds.md made safe.
 
+## Also: vkback's own `serial + 1` tags and a setup flush inside an Execute (2026-12-04)
+
+- vkback tags what recorded work may use with `serial + 1` (retired images and views, list temporaries,
+  unaligned-view homes) and frees it once the timeline passes the tag. An Execute submits its lists only at
+  its end, but a setup flush in the middle of it (memory of its own, a fresh arena block, a full fill or
+  upload ring, a full setup job) took that serial for the setup batch alone, so the lists went out one
+  serial later and the tagged objects were freed after the setup batch, before the lists ran. umem was safe
+  (`reader_reserve` at every bump); vkback's tags were not moved. Found by reading (bug hunt F1), no run
+  showed it yet; the likely symptom is wrong textures from reused arena ranges, a fault with memory of its
+  own.
+- Now `bump_serial` moves those tags to the lists' serial while lists are open (retire.rs
+  `move_list_tags`), and `retire` counts objects freed while open lists may name them (stats line:
+  "objects freed while open lists named them", must be 0). Tests: retire.rs.
+
 ## Same class, not covered by the arena rule (rule 21)
 
 Fresh memory reachable through slots: images with memory of their own (larger than a quarter block, or

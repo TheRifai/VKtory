@@ -168,6 +168,12 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     ST.with(|s| f(&mut s.borrow_mut()))
 }
 
+/// The readbacks recorded into open lists go with the lists' serial (`retire::move_list_tags`): one
+/// read once the GPU passed a setup batch sent in the middle of their Execute would read too early.
+pub(crate) fn move_tags(from: u64, to: u64) -> u64 {
+    with(|s| crate::retire::move_tag(s.pending.iter_mut().map(|p| &mut p.serial), from, to))
+}
+
 /// The readback buffer of a mark, freed when the writer thread let go of its last copy.
 struct Big {
     buf: crate::dev::Buf,
