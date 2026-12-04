@@ -14,6 +14,13 @@
 #   MEASURE=1       with VKTORY_LOCK=1: also hold the build lock for the whole run (measurement runs)
 #   EXTRA_ENV="A=1 B=2"  more switches (each VKB_*/UMEM_*/VICTORY_* switch is documented where it is read;
 #                   the list is greenfield/tools/policy/toggles.txt)
+#   WORLD_AT="18:burst:60;40:key:L 0.5;70:key:J 0.5;90:shot"  timed input counted from the moment the
+#                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
+#                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
+#                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
+#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
+#                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
+#                   shot event (a request made while one is open is dropped; the log warns).
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -60,9 +67,44 @@ autopress() {
         echo Enter >> "$K"
         if [ "$(sed 's/\x1b\[[0-9;]*m//g' "$L" 2>/dev/null | grep -aoE ' [0-9]+ draws/frame' | tail -3 | awk '$1>=1000' | wc -l)" -ge 3 ]; then
             echo "autopress: in the world at $(date +%T)"
+            world_at
             return 0
         fi
         sleep 2
+    done
+}
+
+# WORLD_AT's events (see the top of this file), sent while the run lasts; called once the world shows.
+world_at() {
+    [ -n "${WORLD_AT:-}" ] || return 0
+    local t0 ev n kind arg left shots=0 frames
+    local -a events
+    t0=$(date +%s)
+    IFS=';' read -ra events <<< "$WORLD_AT"
+    for ev in "${events[@]}"; do
+        ev=${ev#"${ev%%[![:space:]]*}"}
+        ev=${ev%"${ev##*[![:space:]]}"}
+        [ -n "$ev" ] || continue
+        n=${ev%%:*} kind=${ev#*:} arg=
+        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
+        [[ $n =~ ^[0-9]+$ ]] || { echo "world_at: bad time in '$ev' (want N:kind[:arg])"; continue; }
+        left=$((t0 + n - $(date +%s)))
+        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
+        [ "$left" -gt 0 ] && sleep "$left"
+        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
+        case $kind in
+            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
+            burst|shot)
+                frames=${arg:-1}
+                [ "$kind" = shot ] && frames=1
+                [[ $frames =~ ^[1-9][0-9]*$ ]] || { echo "world_at: bad frame count in '$ev'"; continue; }
+                [ -e "$D/shot.req" ] && echo "world_at: WARNING a shot request is still open; '$ev' will be dropped"
+                # Written whole, then renamed: vkback reads a .req it finds empty as one frame.
+                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
+                shots=$((shots + frames)) ;;
+            *) echo "world_at: unknown event '$ev' (want key, burst or shot)" ;;
+        esac
     done
 }
 
@@ -95,11 +137,11 @@ run_with_save() (
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress
+    export -f run autopress world_at
     export -f run_with_save
     # The lock runs the exported functions in a fresh shell. Keep the resolved
     # launcher path and options even when they came from the sourced config.
-    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS
+    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS WORLD_AT
     "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run_with_save || rc=$?
 else
     run_with_save || rc=$?
