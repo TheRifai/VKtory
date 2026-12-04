@@ -129,6 +129,8 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   run); the file is removed once the last one is written, so wait for it to go, then read the files. `touch
   <run>/shot.src` -> `<run>/shot-K.src.bin` + `.src.txt` of the next title frame (reader: <scratch>/pscale/offline.py).
   Lines: `grep -a '^vkback shot' <run>/vk.log` (`renderer U us; convert C ms vkback-shot, write W ms vkback-shotio`).
+  At fixed times from world entry, without a second process: play.sh's `WORLD_AT` (`N:burst:<frames>`, `N:shot`,
+  `N:key:<line>`; see the top of tools/play.sh).
 - **How:** the same path as F9 marks. A ring of 2 host-cached readback buffers made with the swapchain; the copy of the
   shown swapchain image rides in the frame's own present submission, then a TRANSFER->HOST barrier; the next present that
   finds the blit's fence done hands it to `vkback-shot` (RGB in memory, buffer freed), `vkback-shotio` writes PPM/PNG.

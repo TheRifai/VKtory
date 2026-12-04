@@ -14,12 +14,13 @@
 #   MEASURE=1       with VKTORY_LOCK=1: also hold the build lock for the whole run (measurement runs)
 #   EXTRA_ENV="A=1 B=2"  more switches (each VKB_*/UMEM_*/VICTORY_* switch is documented where it is read;
 #                   the list is greenfield/tools/policy/toggles.txt)
-#   WORLD_AT="40:key:L 0.5;70:key:J 0.5;18:burst:60;90:shot"  timed input counted from the moment the
+#   WORLD_AT="18:burst:60;40:key:L 0.5;70:key:J 0.5;90:shot"  timed input counted from the moment the
 #                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
-#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given;
-#                   leave a burst time to finish (about frames/25 s) before the next shot event.
+#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
+#                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
+#                   shot event (a request made while one is open is dropped; the log warns).
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -82,11 +83,13 @@ world_at() {
     IFS=';' read -ra events <<< "$WORLD_AT"
     for ev in "${events[@]}"; do
         ev=${ev#"${ev%%[![:space:]]*}"}
+        ev=${ev%"${ev##*[![:space:]]}"}
         [ -n "$ev" ] || continue
         n=${ev%%:*} kind=${ev#*:} arg=
         [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
         [[ $n =~ ^[0-9]+$ ]] || { echo "world_at: bad time in '$ev' (want N:kind[:arg])"; continue; }
         left=$((t0 + n - $(date +%s)))
+        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
         [ "$left" -gt 0 ] && sleep "$left"
         grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
         case $kind in
@@ -95,6 +98,7 @@ world_at() {
                 frames=${arg:-1}
                 [ "$kind" = shot ] && frames=1
                 [[ $frames =~ ^[1-9][0-9]*$ ]] || { echo "world_at: bad frame count in '$ev'"; continue; }
+                [ -e "$D/shot.req" ] && echo "world_at: WARNING a shot request is still open; '$ev' will be dropped"
                 # Written whole, then renamed: vkback reads a .req it finds empty as one frame.
                 printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
                 echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
