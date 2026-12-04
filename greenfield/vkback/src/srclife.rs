@@ -17,7 +17,8 @@
 
 use crate::{img_bytes, VulkanBackend};
 use ash::vk;
-use std::collections::HashMap;
+use frame::texture::TexKey;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 /// How long a copy's first page must have been unmapped before the copy goes: victory-gpu's
@@ -27,8 +28,30 @@ pub(crate) const GONE_MS: u64 = 6000;
 /// Pages kept in `Life::gap_seen` at most (diagnostic; emptied past it, counted).
 pub(crate) const GAP_PAGES_MAX: usize = 1 << 20;
 
-/// Copies looked at per present (the table is walked in parts, as victory-gpu's sweep does: `PART`).
-const PART: usize = 4096;
+/// Copies looked at per present (the table is walked in parts, as victory-gpu's sweep does: `PART`). 4096 took 1.0 ms
+/// of every frame; with 40,000 copies each is now looked at every 40 presents, against the 6 s of [`GONE_MS`].
+const PART: usize = 1024;
+
+/// One part of the walk over the copies: `part` of them at most, from id `from` on. `gone` keeps since when a copy's
+/// source has been unmapped. The copies it was for [`GONE_MS`], and where the walk goes on.
+fn walk(keys: &BTreeMap<u64, (TexKey, u64)>, from: u64, part: usize, gone: &mut HashMap<u64, Instant>, now: Instant, mapped: impl Fn(u64) -> bool) -> (Vec<u64>, u64) {
+    let (mut go, mut seen, mut last) = (vec![], 0, 0);
+    for (&id, (key, _)) in keys.range(from..).take(part) {
+        (seen, last) = (seen + 1, id);
+        let &TexKey::Placed { address, .. } = key else { continue };
+        if address == 0 {
+            continue;
+        }
+        if mapped(address) {
+            if !gone.is_empty() {
+                gone.remove(&id);
+            }
+        } else if now.duration_since(*gone.entry(id).or_insert(now)) >= Duration::from_millis(GONE_MS) {
+            go.push(id);
+        }
+    }
+    (go, if seen == part { last + 1 } else { 0 })
+}
 
 // Both were A/B switches, removed in the merge (rule 28): `VKB_TEXTURE_SPILL` (off: refused past the VRAM line;
 // the user's rule that the console never refuses a texture, 2026-11-29, decides it: refusal left slots black)
@@ -121,17 +144,10 @@ impl VulkanBackend {
         self.d.mem.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
     }
 
-    /// The title address of the first byte of copy `id`'s source, if it is a placed texture filled from title memory.
-    fn source_of(&self, id: u64) -> Option<u64> {
-        match self.tex_keys.get(&id)?.0 {
-            frame::texture::TexKey::Placed { address, .. } if address != 0 => Some(address),
-            _ => None,
-        }
-    }
-
-    /// Whether the first page of title memory at `address` is mapped (umem holds it).
+    /// Whether the first page of title memory at `address` is mapped (umem holds it). Not by `locate`, which binds a
+    /// view no shader has reached yet (umem `Bind::OnUse`).
     fn source_mapped(&self, address: u64) -> bool {
-        self.tm.as_ref().is_none_or(|t| t.locate(address).is_some())
+        self.tm.as_ref().is_none_or(|t| t.backing(address).is_some())
     }
 
     /// At each present: a part of the copies filled from title memory is looked at; a copy whose first page has
@@ -141,23 +157,13 @@ impl VulkanBackend {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        let now = Instant::now();
-        let ids: Vec<u64> = self.tex_keys.range(self.life.walk_from..).take(PART).map(|(&id, _)| id).collect();
-        self.life.walk_from = if ids.len() == PART { ids[PART - 1] + 1 } else { 0 };
-        let mut go = vec![];
-        for id in ids {
-            let Some(address) = self.source_of(id) else { continue };
-            if self.source_mapped(address) {
-                self.life.gone.remove(&id);
-                continue;
-            }
-            let since = *self.life.gone.entry(id).or_insert(now);
-            if now.duration_since(since) >= Duration::from_millis(GONE_MS) && self.evictable(id) {
-                go.push(id);
-            }
-        }
+        let tm = self.tm.as_ref();
+        let (go, next) = walk(&self.tex_keys, self.life.walk_from, PART, &mut self.life.gone, Instant::now(), |a| tm.is_none_or(|t| t.backing(a).is_some()));
+        self.life.walk_from = next;
         for id in go {
-            self.free_gone(id);
+            if self.evictable(id) {
+                self.free_gone(id);
+            }
         }
         self.life.gone.retain(|id, _| self.images.contains_key(id));
         self.pf("tex: source sweep (copies whose memory went)", t0);
@@ -263,5 +269,49 @@ impl VulkanBackend {
             l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
         ) + &parity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placed(ids: &[u64]) -> BTreeMap<u64, (TexKey, u64)> {
+        ids.iter().map(|&id| (id, (TexKey::Placed { address: id << 16, desc: [0; 14] }, 0))).collect()
+    }
+
+    #[test]
+    fn the_walk_goes_on_where_it_stopped_and_begins_again_behind_the_last_copy() {
+        let keys = placed(&[3, 5, 8, 9]);
+        let seen = std::cell::RefCell::new(vec![]);
+        let (mut from, mut gone) = (0, HashMap::new());
+        for _ in 0..4 {
+            let (go, next) = walk(&keys, from, 2, &mut gone, Instant::now(), |a| {
+                seen.borrow_mut().push(a >> 16);
+                true
+            });
+            assert!(go.is_empty());
+            from = next;
+        }
+        // (The third part finds nothing left, the fourth is the first again.)
+        assert_eq!(seen.into_inner(), [3, 5, 8, 9, 3, 5]);
+    }
+
+    #[test]
+    fn a_copy_goes_once_its_source_was_gone_long_enough_at_a_stretch() {
+        let mut keys = placed(&[1, 2]);
+        keys.insert(7, (TexKey::Object(7), 0));
+        keys.insert(8, (TexKey::Placed { address: 0, desc: [0; 14] }, 0));
+        let (t, mut gone) = (Instant::now(), HashMap::new());
+        let long = Duration::from_millis(GONE_MS);
+        let at = |gone: &mut HashMap<u64, Instant>, now: Instant, there: &[u64]| walk(&keys, 0, 100, gone, now, |a| there.contains(&(a >> 16))).0;
+        // Copy 1's source goes; copy 2's goes and is back when it is looked at again.
+        assert!(at(&mut gone, t, &[]).is_empty());
+        assert!(at(&mut gone, t + long / 2, &[2]).is_empty());
+        assert!(at(&mut gone, t + long / 2, &[]).is_empty());
+        assert_eq!(at(&mut gone, t + long, &[]), [1]);
+        assert_eq!(at(&mut gone, t + long / 2 + long, &[]), [1, 2]);
+        // What has no source in title memory is never asked about.
+        assert_eq!(gone.len(), 2);
     }
 }
