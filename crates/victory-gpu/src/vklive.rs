@@ -245,7 +245,7 @@ pub(crate) fn frame_presented() {
     let w = |i: usize| crate::fence::WAITS[i].load(Relaxed);
     tracing::info!(
         "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {}",
-        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed)
+        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::counted(crate::record::LEFT_OUT)
     );
     *line = Line { since: std::time::Instant::now(), frames: 0, last: now };
 }
@@ -337,6 +337,15 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
     }
     if queue_call || b.len() >= FLUSH_AT {
         hand_over(b, queue_call);
+    }
+}
+
+/// Appends whole events that are numbered already: a list's calls, in their order (`crate::record`).
+pub(crate) fn append(events: &[u8]) {
+    let mut b = lock_counted(&BUF, 0);
+    b.extend_from_slice(events);
+    if b.len() >= FLUSH_AT {
+        hand_over(b, false);
     }
 }
 
@@ -459,6 +468,8 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         return;
     }
     let Some(c) = client() else {
+        #[cfg(test)]
+        tap::take(b);
         b.clear();
         return;
     };
@@ -484,4 +495,54 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         SENT.fetch_add(b.len() as u64, Relaxed);
     }
     b.clear();
+}
+
+/// The events that go out with no unix side there, for tests that ask for them.
+#[cfg(test)]
+pub(crate) mod tap {
+    use std::sync::Mutex;
+
+    static TAPPED: Mutex<(usize, Vec<u8>)> = Mutex::new((0, Vec::new()));
+
+    /// Events are kept while one of these lives.
+    pub(crate) struct Tap(());
+
+    impl Tap {
+        pub(crate) fn new() -> Tap {
+            TAPPED.lock().unwrap().0 += 1;
+            Tap(())
+        }
+
+        /// The events so far, of all tests' threads: kind, number, payload.
+        pub(crate) fn events(&self) -> Vec<(u8, u64, Vec<u8>)> {
+            super::flush();
+            // (Batches queued before the flush may still be on their way on another thread.)
+            let _sent = super::SENDING.lock().unwrap();
+            let bytes = &TAPPED.lock().unwrap().1;
+            let (mut at, mut out) = (0, Vec::new());
+            while at < bytes.len() {
+                let len = u32::from_le_bytes(bytes[at + 9..at + 13].try_into().unwrap()) as usize;
+                out.push((bytes[at], u64::from_le_bytes(bytes[at + 1..at + 9].try_into().unwrap()), bytes[at + 13..at + 13 + len].to_vec()));
+                at += 13 + len;
+            }
+            out
+        }
+    }
+
+    impl Drop for Tap {
+        fn drop(&mut self) {
+            let mut t = TAPPED.lock().unwrap();
+            t.0 -= 1;
+            if t.0 == 0 {
+                t.1.clear();
+            }
+        }
+    }
+
+    pub(super) fn take(b: &[u8]) {
+        let mut t = TAPPED.lock().unwrap();
+        if t.0 > 0 {
+            t.1.extend_from_slice(b);
+        }
+    }
 }

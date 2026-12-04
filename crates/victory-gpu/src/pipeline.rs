@@ -112,7 +112,8 @@ pub(crate) struct Translated {
     // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
     #[allow(dead_code)]
     pub(crate) threads: Option<[u32; 3]>,
-    pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// The descriptor slots its code reads through the title's tables.
+    pub(crate) reads: crate::draw::TableReads,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     // D3D12-path state the vkback route does not read; goes with TASKS.md "Slim victory-gpu".
@@ -234,9 +235,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     Ok(Translated {
+        reads: crate::draw::TableReads::of(&used, &host),
         host,
         threads,
-        used,
         stores,
         picks: Default::default(),
     })
@@ -450,6 +451,35 @@ fn hand_out(
         }
     }
     r
+}
+
+/// A compute pipeline whose program reads `used`, views picked by root constants and user data, made already (tests).
+#[cfg(all(test, windows))]
+pub(crate) fn reading(used: Vec<victory_shader::UsedResource>, root_indexed_views: Vec<victory_shader::resource::RootIndexedView>, user_data: Vec<victory_shader::emit::UserData>) -> This {
+    let host = victory_shader::emit::HostShader {
+        stage: victory_shader::HwStage::Cs,
+        dxil: Vec::new(),
+        user_data,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views,
+        kept_per_lane: None,
+    };
+    let translated = Translated { reads: crate::draw::TableReads::of(&used, &host), host, threads: None, stores: false, picks: Default::default() };
+    let shader = Arc::new(Shader { stage: "compute", hash: String::new(), container: Vec::new(), translated: OnceLock::from(Some(translated)) });
+    let made = host::HostPipeline::new(std::slice::from_ref(&shader), None);
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders: vec![shader],
+        bound: std::sync::atomic::AtomicBool::new(false),
+        host: Arc::new(make::Pending::made(made)),
+        builder: false,
+    });
+    Box::into_raw(pipeline).cast_const().cast()
 }
 
 /// Device method.

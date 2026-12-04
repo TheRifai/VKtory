@@ -9,8 +9,11 @@
 //! A list call and the descriptor slots it reads are one unit: the slots' words (one `SLOTS`
 //! event, 20 bytes a slot) come right before the call, with no other thread's event between. A
 //! list call that names render targets or depth (Targets, ClearRtv, ClearDsv) also carries their
-//! 40-byte records (MEMORY events) as it read them, between the slots and the call. Slots read
-//! outside a list call (made by index: at creations and when the heaps catch up before a
+//! 40-byte records (MEMORY events) as it read them, between the slots and the call. A list's units
+//! gather with the list ([`PIECE`]) and go out in order, the last when it is closed: each on its
+//! own took the event buffer's lock 60,000 times a frame on five threads. So a list call's number
+//! is not its own but that of the last event before it, which places it in the lives of the
+//! objects it names. Slots read outside a list call (made by index: at creations and when the heaps catch up before a
 //! submission) go right before the next Execute, the latest words of each slot.
 //! (Captures to a file, `VICTORY_RECORD`, and their replay tools are gone.)
 
@@ -85,14 +88,19 @@ pub(crate) fn taking() -> bool {
     true
 }
 
-/// Takes a unit of list calls (the outermost with those it made through other wrapped entries,
-/// in order), the slots read meanwhile going with the first.
-fn keep(calls: Vec<(Entry, u64, Vec<u8>)>, slots: Vec<u8>, targets: &[u8]) {
-    // All of the unit's slot reads in one event (`vicrec::event::SLOTS`).
-    let mut events: Vec<(u8, &[u8])> = if slots.is_empty() { vec![] } else { vec![(SLOTS, slots.as_slice())] };
-    events.extend(targets.chunks_exact(48).map(|t| (MEMORY, t)));
-    events.extend(calls.iter().map(|(_, _, p)| (CALL, p.as_slice())));
-    write_all(&events);
+/// A list's calls go to the others when this much has gathered: often enough that vkback's list stage works beside the
+/// recording, and one lock for some hundred calls.
+const PIECE: usize = 16 << 10;
+
+/// One whole event of a list's, numbered as the last one written (the module's notes).
+fn list_event(out: &mut Vec<u8>, kind: u8, payload: impl FnOnce(&mut Vec<u8>)) {
+    let at = out.len();
+    out.push(kind);
+    out.extend_from_slice(&SEQUENCE.load(Relaxed).saturating_sub(1).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    payload(out);
+    let len = (out.len() - at - 13) as u32;
+    out[at + 9..at + 13].copy_from_slice(&len.to_le_bytes());
 }
 
 fn write(kind: u8, payload: &[u8]) {
@@ -117,23 +125,134 @@ pub(crate) fn record_queue_call_then(entry: Entry, this: *const (), args: &[&dyn
     crate::vklive::write_then(&[(CALL, &payload)], &SEQUENCE, Some(then));
 }
 
-/// The list calls open on this thread: the slots they read go with them.
-#[derive(Default)]
-struct Open {
+/// The list calls open on this thread, the slots they read, and what this thread knows of their list.
+pub(crate) struct Open {
     depth: u32,
-    calls: Vec<(Entry, u64, Vec<u8>)>,
+    /// The list of the outermost call.
+    list: u64,
+    /// The outermost call with those it made through other wrapped entries, in order: whole events.
+    calls: Vec<u8>,
+    /// Whether one of them closes the list.
+    closes: bool,
+    /// The slots read meanwhile, 20 bytes each ([`append_slot`]).
     slots: Vec<u8>,
-    /// Live: target records the calls read ([`target`]), 48-byte MEMORY payloads.
+    /// The target records the calls read ([`target`]), 48-byte MEMORY payloads.
     targets: Vec<u8>,
+    /// The slot-read dedupe: the list this thread records, and the words of the dedupable slots it has sent for it since
+    /// (cleared when the thread records another list, at a reset and a close). Within one list vkback replays the calls in
+    /// this order, so a repeat changes nothing there.
+    sent_for: u64,
+    sent: crate::hash::Map<u64, [u32; 3]>,
+    /// Left-out reads go out marked ([`dedupe_mode`] 2).
+    check: bool,
+    /// An emptied buffer for the next list's calls.
+    spare: Vec<u8>,
+    /// Not in [`COUNTS`] yet.
+    counts: [u64; COUNTED],
+}
+
+impl Default for Open {
+    fn default() -> Self {
+        Open {
+            depth: 0,
+            list: 0,
+            calls: Vec::new(),
+            closes: false,
+            slots: Vec::new(),
+            targets: Vec::new(),
+            sent_for: 0,
+            sent: Default::default(),
+            check: dedupe_mode() == 2,
+            spare: Vec::new(),
+            counts: [0; COUNTED],
+        }
+    }
+}
+
+impl Open {
+    /// A descriptor slot the open call reads. Whether a repeat of it may be left out.
+    pub(crate) fn slot(&mut self, handle: u64, words: [u32; 3]) -> bool {
+        use std::collections::hash_map::Entry::{Occupied, Vacant};
+        debug_assert!(self.depth > 0);
+        if self.sent_for != self.list {
+            self.sent_for = self.list;
+            self.sent.clear();
+        }
+        let dedupable = match self.sent.entry(handle) {
+            Occupied(sent) if *sent.get() == words => {
+                self.left_out(1, std::iter::once((handle, words)));
+                return true;
+            }
+            Occupied(mut sent) => {
+                let yes = crate::descriptor::slot_dedupable(words);
+                if yes {
+                    sent.insert(words);
+                } else {
+                    sent.remove();
+                }
+                yes
+            }
+            Vacant(free) => {
+                let yes = crate::descriptor::slot_dedupable(words);
+                if yes {
+                    free.insert(words);
+                }
+                yes
+            }
+        };
+        append_slot(&mut self.slots, handle, words);
+        dedupable
+    }
+
+    /// Reads left out, `n` of them: counted, and in `VICTORY_VKBACK_DEDUPE=check` sent marked for vkback to verify.
+    pub(crate) fn left_out(&mut self, n: u64, reads: impl Iterator<Item = (u64, [u32; 3])>) {
+        self.counts[LEFT_OUT] += n;
+        if self.check {
+            reads.for_each(|(handle, words)| append_slot(&mut self.slots, handle | DEDUPED, words));
+        }
+    }
+
+    /// The finished unit behind its list's others in `out`.
+    fn unit(&mut self, out: &mut Vec<u8>) {
+        if !self.slots.is_empty() {
+            list_event(out, SLOTS, |b| b.extend_from_slice(&self.slots));
+            self.slots.clear();
+        }
+        for target in self.targets.chunks_exact(48) {
+            list_event(out, MEMORY, |b| b.extend_from_slice(target));
+        }
+        self.targets.clear();
+        out.extend_from_slice(&self.calls);
+        self.calls.clear();
+    }
 }
 
 thread_local! {
     static OPEN: std::cell::RefCell<Open> = std::cell::RefCell::new(Open::default());
-    /// Live slot-read dedupe: the list this thread records and the words of the dedupable slots
-    /// it has sent for it since (cleared when the thread records another list, a reset or a
-    /// close). Within one list vkback replays the calls in this order, so a repeat changes
-    /// nothing there.
-    static SENT: std::cell::RefCell<(u64, std::collections::HashMap<u64, [u32; 3]>)> = std::cell::RefCell::new((0, std::collections::HashMap::new()));
+}
+
+/// The list call open on this thread ([`call!`]), for all the slots it reads at once.
+pub(crate) fn open(f: impl FnOnce(&mut Open)) {
+    OPEN.with(|o| f(&mut o.borrow_mut()));
+}
+
+/// What recording threads count, each for itself until its next calls go out: at every draw they would wait for one
+/// another's cache lines. Draws (mesh and indirect ones too) and dispatches recorded, those of each that read their slots, and
+/// slot reads left out (all logged).
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+const COUNTED: usize = 5;
+pub(crate) const DRAWS: usize = 0;
+pub(crate) const DISPATCHES: usize = 1;
+pub(crate) const DRAWN: usize = 2;
+pub(crate) const DISPATCHED: usize = 3;
+pub(crate) const LEFT_OUT: usize = 4;
+
+pub(crate) fn count(what: usize) {
+    open(|o| o.counts[what] += 1);
+}
+
+pub(crate) fn counted(what: usize) -> u64 {
+    COUNTS[what].load(Relaxed)
 }
 
 /// `VICTORY_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
@@ -154,87 +273,81 @@ fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
     }
 }
 
-/// A slot read the standalone binding leaves out itself (a repeated table, `draw::State::bind`):
-/// counted with the dedupe's, and in `VICTORY_VKBACK_DEDUPE=check` sent marked for vkback to
-/// verify, as the dedupe's own.
-pub(crate) fn slot_left_out(handle: u64, words: [u32; 3]) {
-    DEDUPED_READS.fetch_add(1, Relaxed);
-    if dedupe_mode() != 2 {
-        return;
-    }
-    OPEN.with(|o| {
-        let mut o = o.borrow_mut();
-        if o.depth > 0 {
-            append_slot(&mut o.slots, handle | DEDUPED, words);
-        }
-    });
-}
-
-/// Slot reads left out by the dedupe (counted, rule 5; logged with vklive's frame line).
-pub(crate) static DEDUPED_READS: AtomicU64 = AtomicU64::new(0);
-
-
 /// The check mark on a left-out slot read's address (`dedupe_mode` 2).
 pub const DEDUPED: u64 = 1 << 63;
 
 /// A list call running (made by [`call!`]): when the outermost on the
-/// thread returns, it and the slots read meanwhile are written (or kept)
-/// as one unit.
+/// thread returns, it and the slots read meanwhile go to its list's others
+/// as one unit, and those out with it if they are enough or it closes the list.
 pub(crate) struct Unit(());
 
 impl Drop for Unit {
     fn drop(&mut self) {
-        let done = OPEN.with(|o| {
-            let mut o = o.borrow_mut();
+        let piece = OPEN.with(|o| {
+            let o = &mut *o.borrow_mut();
             o.depth -= 1;
-            (o.depth == 0).then(|| (std::mem::take(&mut o.calls), std::mem::take(&mut o.slots), std::mem::take(&mut o.targets)))
+            if o.depth > 0 {
+                return None;
+            }
+            let closes = std::mem::take(&mut o.closes);
+            crate::list::with_calls(o.list as crate::object::This, |calls| {
+                if calls.capacity() == 0 {
+                    *calls = std::mem::take(&mut o.spare);
+                }
+                o.unit(calls);
+                (closes || calls.len() >= PIECE).then(|| std::mem::take(calls))
+            })
         });
-        if let Some((calls, slots, targets)) = done {
-            keep(calls, slots, &targets);
-        }
+        let Some(mut piece) = piece else { return };
+        crate::vklive::append(&piece);
+        piece.clear();
+        open(|o| {
+            o.spare = piece;
+            for (all, n) in COUNTS.iter().zip(&mut o.counts) {
+                if *n > 0 {
+                    all.fetch_add(std::mem::take(n), Relaxed);
+                }
+            }
+        });
     }
 }
 
 /// Records a call of `entry` on `this` with `args` (built by [`call!`]).
-/// A list call opens a [`Unit`], written when it drops; queue and device
+/// A list call opens a [`Unit`], finished when it drops; queue and device
 /// calls are written at once.
 pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> Option<Unit> {
-    let list = (entry as u16) < Entry::Execute as u16;
-    let mut payload = Vec::with_capacity(64);
-    (entry as u16).put(&mut payload);
-    (this as u64).put(&mut payload);
-    for a in args {
-        a.put(&mut payload);
-    }
-    if !list {
-        if entry == Entry::Execute {
-            // The slots made by index since the last submission, right before it (one unit).
-            let loose = take_loose();
-            if loose.is_empty() {
-                write(CALL, &payload);
-            } else {
-                write_all(&[(SLOTS, loose.as_slice()), (CALL, &payload)]);
+    let put = |out: &mut Vec<u8>| {
+        (entry as u16).put(out);
+        (this as u64).put(out);
+        args.iter().for_each(|a| a.put(out));
+    };
+    if (entry as u16) < Entry::Execute as u16 {
+        open(|o| {
+            if o.depth == 0 {
+                o.list = this as u64;
             }
+            o.depth += 1;
+            if matches!(entry, Entry::ListReset | Entry::ListClose) && o.sent_for == this as u64 {
+                o.sent_for = 0;
+                o.sent.clear();
+            }
+            o.closes |= entry == Entry::ListClose;
+            list_event(&mut o.calls, CALL, put);
+        });
+        return Some(Unit(()));
+    }
+    let mut payload = Vec::with_capacity(64);
+    put(&mut payload);
+    if entry == Entry::Execute {
+        // The slots made by index since the last submission, right before it (one unit).
+        let loose = take_loose();
+        if !loose.is_empty() {
+            write_all(&[(SLOTS, loose.as_slice()), (CALL, &payload)]);
             return None;
         }
-        write(CALL, &payload);
-        return None;
     }
-    if matches!(entry, Entry::ListReset | Entry::ListClose) {
-        SENT.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.0 == this as u64 {
-                m.0 = 0;
-                m.1.clear();
-            }
-        });
-    }
-    OPEN.with(|o| {
-        let mut o = o.borrow_mut();
-        o.depth += 1;
-        o.calls.push((entry, this as u64, payload));
-    });
-    Some(Unit(()))
+    write(CALL, &payload);
+    None
 }
 
 /// Live (`VICTORY_VKBACK`): a change of victory-gpu's view table, sent while the caller holds
@@ -418,37 +531,11 @@ pub(crate) fn take_noted() -> Vec<u64> {
 pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     let held = OPEN.with(|o| {
         let mut o = o.borrow_mut();
-        if o.depth == 0 {
-            return false;
+        let held = o.depth > 0;
+        if held {
+            o.slot(handle, words);
         }
-        {
-            let list = o.calls.first().map_or(0, |c| c.1);
-            let repeat = SENT.with(|m| {
-                let mut m = m.borrow_mut();
-                if m.0 != list {
-                    m.0 = list;
-                    m.1.clear();
-                }
-                if m.1.get(&handle) == Some(&words) {
-                    return true;
-                }
-                if crate::descriptor::slot_dedupable(words) {
-                    m.1.insert(handle, words);
-                } else {
-                    m.1.remove(&handle);
-                }
-                false
-            });
-            if repeat {
-                DEDUPED_READS.fetch_add(1, Relaxed);
-                if dedupe_mode() == 2 {
-                    append_slot(&mut o.slots, handle | DEDUPED, words);
-                }
-                return true;
-            }
-        }
-        append_slot(&mut o.slots, handle, words);
-        true
+        held
     });
     if held {
         return;

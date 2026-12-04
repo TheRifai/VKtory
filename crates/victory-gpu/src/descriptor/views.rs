@@ -35,27 +35,22 @@ pub(super) struct Views {
     pub(super) free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     pub(super) shapes: Vec<Shape>,
-    pub(super) shape_index: std::collections::BTreeMap<Shape, u32>,
+    pub(super) shape_index: crate::hash::Map<Shape, u32>,
 }
 
-/// Read far more often than written: every slot a draw reads through a
-/// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
+/// Read far more often than written: every view the title makes is looked
+/// up here, on several threads at once in the world (a slot a draw reads
+/// only once: `repeats`). Readers share it; only a view not seen before (a
+/// new table entry or shape) and a released resource take it alone.
 pub(super) static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: crate::hash::Map::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
-
-/// The tag word of a view record (`VIEW_TAG`), for the standalone binding.
-pub(crate) fn view_tag() -> u32 {
-    VIEW_TAG
-}
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -88,10 +83,6 @@ pub(super) fn inline() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
 }
 
-/// Views named whole in their records since the start: constant buffer
-/// views, views of placed memory (for the memory line).
-pub(super) static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// The two record words of the 62 bits `payload` of kind `kind`.
 pub(super) fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
     [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]
@@ -122,6 +113,7 @@ pub(super) fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 /// The constant buffer view [`constant_words`] named.
+#[cfg(test)]
 pub(super) fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
@@ -219,12 +211,10 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 pub(super) fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
                     return words;
                 }
             }
@@ -235,7 +225,6 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
                     let known = views_read().shape_index.get(&shape).copied();
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
                 }

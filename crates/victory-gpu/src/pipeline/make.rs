@@ -46,6 +46,14 @@ impl Pending {
         }
     }
 
+    /// One that is made already (tests).
+    #[cfg(test)]
+    pub(crate) fn made(pipeline: Option<HostPipeline>) -> Pending {
+        let pending = Pending::new(Vec::new(), None);
+        let _ = pending.made.set(pipeline);
+        pending
+    }
+
 
     fn make(&self) {
         self.made.get_or_init(|| {

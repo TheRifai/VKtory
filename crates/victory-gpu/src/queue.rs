@@ -297,19 +297,17 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::vklive::frame_note(frame);
     if frame.is_power_of_two() {
-        let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
-        let (drawn, dispatched) = {
-            static DRAWN: AtomicU64 = AtomicU64::new(0);
-            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
+        let [draws, dispatches, drawn, dispatched] = {
+            use crate::record::{DISPATCHED, DISPATCHES, DRAWN, DRAWS, counted};
+            static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+            [DRAWS, DISPATCHES, DRAWN, DISPATCHED].map(|what| {
+                let now = counted(what);
+                now - LAST[what].swap(now, Ordering::Relaxed)
+            })
         };
         #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
+        let [draws, dispatches, drawn, dispatched] = [0u64; 4];
         tracing::info!(
             frame,
             draws,

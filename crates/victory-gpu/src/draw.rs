@@ -4,8 +4,8 @@
 //! vkback with the call (`record::slot`), as the title's words at that point; vkback runs the
 //! work itself. (The D3D12 path that bound all of this on a host list went on 2026-11-29.)
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use victory_shader::emit::{HostShader, USER_VIEW_ADDRESS};
+use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::object::This;
@@ -46,51 +46,36 @@ const RECTANGLES: u32 = 17;
 /// such tables; no table of the title comes near it).
 const TABLE_MOST: u32 = 1 << 18;
 
-/// Draws (and mesh dispatches, indirect draws) that read their slots, so far.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
-/// Dispatches (and indirect dispatches) that read their slots, so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-/// Draws and dispatches that read no slots (no pipeline yet, another kind of pipeline, the
-/// structure builder resting) since [`take_dropped`].
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+/// Which descriptor slots a program reads through the title's tables, worked out once from its resources.
+#[derive(Debug, Default)]
+pub(crate) struct TableReads {
+    /// Single entries: the table's root parameter and the bytes from its start.
+    entries: Vec<(u8, u32)>,
+    /// Tables with constant buffers among them, read from their start: the root parameter, the last entry the code names, and
+    /// what picks others by root constants.
+    whole: Vec<(u8, u32, Vec<RootIndexedView>)>,
+    /// Entries host words take the address of (`USER_VIEW_ADDRESS`), as `entries`.
+    addressed: Vec<(u8, u32)>,
 }
 
-pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
-}
-
-
-
-/// A hash for addresses of ours: the bits that tell them apart, spread (the table it serves is
-/// asked at every draw).
-#[derive(Default)]
-struct AddressHash(u64);
-
-impl std::hash::Hasher for AddressHash {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+impl TableReads {
+    pub(crate) fn of(used: &[UsedResource], host: &HostShader) -> TableReads {
+        let tables = || used.iter().filter(|u| u.root == RootType::Table);
+        let mut reads = TableReads::default();
+        for slot in tables().filter(|u| u.kind == ResourceType::Cbv).map(|u| u.slot) {
+            if reads.whole.iter().all(|w| w.0 != slot) {
+                let last = tables().filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8).max().unwrap_or(0);
+                reads.whole.push((slot, last, host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect()));
+            }
         }
-    }
-    fn write_usize(&mut self, n: usize) {
-        let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 32);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.write_usize(n as usize);
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_usize(n as usize);
+        reads.entries.extend(tables().filter(|u| reads.whole.iter().all(|w| w.0 != u.slot)).map(|u| (u.slot, u.table_offset_dwords * 4)));
+        let addressed = |u: &RootType| matches!(u, RootType::Other(kind) if (USER_VIEW_ADDRESS..USER_VIEW_ADDRESS + 2).contains(kind));
+        reads.addressed.extend(host.user_data.iter().filter(|u| addressed(&u.root)).map(|u| (u.slot, u.dword * 4)));
+        reads
     }
 }
 
-/// A table a list read, for the dedupe of repeated table reads ([`State::reads`]).
+/// A table a list read, for the dedupe of repeated table reads ([`State::bind`]).
 struct FreshTable {
     /// No entry acts on a depth twin: a repeat may be left out.
     twin_free: bool,
@@ -102,17 +87,17 @@ struct FreshTable {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
-    /// View heap, sampler heap.
-    heaps: [usize; 2],
+    /// Where the view heap and the sampler heap bound are (start and end).
+    heaps: [(u64, u64); 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
     /// The title's primitive topology.
     topology: u32,
     /// Tables read in this recording: (table, slot count, contents).
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<AddressHash>>,
+    fresh_tables: crate::hash::Map<(u64, u32, u64), FreshTable>,
     /// Another number each time something changes in the recording that a repeated table read
     /// depends on (a barrier, a copy, a pipeline sync: [`State::changed`]); the dedupe in
-    /// [`State::reads`] leaves out a table only when it was read at the same epoch.
+    /// [`State::bind`] leaves out a table only when it was read at the same epoch.
     epoch: u64,
 }
 
@@ -132,11 +117,11 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
+        self.heaps = [(0, 0); 2];
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let heap = crate::descriptor::heap(h);
+                self.heaps[usize::from(heap.samplers())] = heap.range();
             }
         }
     }
@@ -173,165 +158,69 @@ impl State {
         }
     }
 
-    fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
-            &self.compute
-        } else {
-            &self.graphics
-        }
-    }
-
-    /// The bound heap holding `handle`.
-    fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
-    }
-
-    /// The user-data value of a root argument, as translated shaders read
-    /// it: a table's byte offset in its heap, a constant's value.
-    fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
-        match (self.roots_ref(compute).get(usize::from(slot)), root) {
-            (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
-                None => {
-                    once!(
-                        handle = format_args!("{handle:#x}"),
-                        "descriptor table outside the bound heaps"
-                    );
-                    0
-                }
-            },
-            (Some(Root::Constants(c)), RootType::Constants) => {
-                c.get(dword as usize).copied().unwrap_or(0)
-            }
-            // A value the translation computes itself: no root argument.
-            (_, RootType::Other(_)) => 0,
-            _ => {
-                once!(
-                    slot,
-                    ?root,
-                    "a shader reads a root argument the title did not set"
-                );
-                0
-            }
-        }
-    }
-
     /// Something a repeated table read depends on changed (a barrier, a copy, a sync).
     pub(crate) fn changed(&mut self) {
         self.epoch += 1;
     }
 
-    /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
-    /// the title's words now; repeated tables are left out (`record::slot_left_out`).
+    /// The slots the shaders of `p` read through tables go to vkback with the call (`record::Open::slot`), as the title's
+    /// words now: each entry a program names; the whole range of a table with constant buffers, with the entries picked by
+    /// root constants; the entries host words take the address of. Only slots of the title's heaps. A table with constant
+    /// buffers this list read before with the same contents, since its last change, is left out.
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
-        let (reads, left_out) = self.reads(p, compute);
-        for handle in reads {
-            // SAFETY: a descriptor slot in a title heap (`reads` checks).
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot(handle, words);
-        }
-        for handle in left_out {
-            // SAFETY: as above.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot_left_out(handle, words);
-        }
-    }
-
-    /// Standalone: the slot handles a draw's shaders read through tables, as `tables` reads them:
-    /// each used entry of a title table; the whole range of a constant-buffer table (made afresh
-    /// on the host), with the entries picked by index; the entries host words take the address
-    /// of (`USER_VIEW_ADDRESS`).
-    /// `seen`: the list's epoch; a constant-buffer table this list read before with the same
-    /// contents since its last change is left out (as `tables` makes it once, `fresh_tables`).
-    fn reads(&mut self, p: &HostPipeline, compute: bool) -> (Vec<u64>, Vec<u64>) {
-        let seen = Some(self.epoch);
-        let mut out = Vec::new();
-        // The entries of repeated tables left out (`seen`): counted, and checked in the dedupe's
-        // check mode (`record::slot_left_out`).
-        let mut left_out = Vec::new();
-        let roots = self.roots_ref(compute).clone();
+        let State { heaps, graphics, compute: computing, fresh_tables, epoch, .. } = self;
+        let roots: &[Root] = if compute { computing } else { graphics };
         let table_of = |slot: u8| match roots.get(usize::from(slot)) {
             Some(&Root::Table(table)) => Some(table),
             _ => None,
         };
-        for stage in &p.stages {
-            let t = stage.translated();
-            let tables = |u: &&UsedResource| u.root == RootType::Table;
-            let mut fresh: Few<u8, 16> = Few::default();
-            for u in t.used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
-                if !fresh.contains(&u.slot) {
-                    fresh.push(u.slot);
-                }
+        let constant = |slot: u8, dword: u32| match roots.get(usize::from(slot)) {
+            Some(Root::Constants(c)) => c.get(dword as usize).copied().unwrap_or(0),
+            _ => {
+                once!(slot, "a shader picks a view by a root constant the title did not set");
+                0
             }
-            for u in t.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
-                if let Some(table) = table_of(u.slot) {
-                    out.push(table + u64::from(u.table_offset_dwords) * 4);
-                }
-            }
-            for &slot in fresh.iter() {
-                let Some(table) = table_of(slot) else { continue };
-                let mut selected: Vec<u32> = t
-                    .host
-                    .root_indexed_views
-                    .iter()
-                    .filter(|index| index.table_slot == slot)
-                    .map(|index| {
-                        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                        index.byte_offset.wrapping_add(constant << index.shift) / 32
-                    })
-                    .collect();
-                selected.sort_unstable();
-                let n = t
-                    .used
-                    .iter()
-                    .filter(|u| tables(u) && u.slot == slot)
-                    .map(|u| u.table_offset_dwords / 8)
-                    .chain(selected.last().copied())
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                if n > TABLE_MOST {
-                    continue;
-                }
-                if let Some(epoch) = seen {
-                    let mut h = RecordHash::default();
-                    for k in 0..n {
-                        // SAFETY: a descriptor slot in title memory.
-                        h.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+        };
+        let bound = |at: &u64| heaps.iter().any(|h| (h.0..h.1).contains(at));
+        // SAFETY: a descriptor slot in a title heap (`bound`).
+        let words = |at: u64| unsafe { (at as *const [u32; 3]).read_unaligned() };
+        crate::record::open(|open| {
+            for stage in &p.stages {
+                let reads = &stage.translated().reads;
+                let single = |open: &mut crate::record::Open, &(slot, offset): &(u8, u32)| {
+                    if let Some(at) = table_of(slot).map(|t| t + u64::from(offset)).filter(bound) {
+                        open.slot(at, words(at));
                     }
-                    let key = (table, n, h.0);
-                    // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as
-                    // the slot-read dedupe does, `record::slot`.)
-                    if self.fresh_tables.get(&key).is_some_and(|f| f.epoch == epoch && f.twin_free) {
-                        left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                };
+                reads.entries.iter().for_each(|e| single(open, e));
+                for (slot, last, picked) in &reads.whole {
+                    let Some(table) = table_of(*slot) else { continue };
+                    let picked = picked.iter().map(|v| v.byte_offset.wrapping_add(constant(v.constant_slot, v.constant_dword) << v.shift) / 32);
+                    let n = picked.fold(*last, u32::max) + 1;
+                    if n > TABLE_MOST {
                         continue;
                     }
-                    let twin_free = (0..n).all(|k| {
-                        // SAFETY: as above.
-                        let w = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
-                        w[0] != crate::descriptor::view_tag() || crate::descriptor::slot_dedupable(w)
-                    });
-                    self.fresh_tables.insert(key, FreshTable { twin_free, epoch });
+                    let slots = || (0..n).map(|k| table + u64::from(k) * 32).filter(bound).map(|at| (at, words(at)));
+                    let (mut h, mut read) = (RecordHash::default(), 0);
+                    for (_, w) in slots() {
+                        h.add(w);
+                        read += 1;
+                    }
+                    let key = (table, n, h.0);
+                    if fresh_tables.get(&key).is_some_and(|f| f.epoch == *epoch && f.twin_free) {
+                        open.left_out(read, slots());
+                        continue;
+                    }
+                    // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as a slot's may.)
+                    let mut twin_free = true;
+                    for (at, w) in slots() {
+                        twin_free &= open.slot(at, w) || w[0] != crate::descriptor::VIEW_TAG;
+                    }
+                    fresh_tables.insert(key, FreshTable { twin_free, epoch: *epoch });
                 }
-                out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                reads.addressed.iter().for_each(|e| single(open, e));
             }
-            for u in &t.host.user_data {
-                if let RootType::Other(kind) = u.root
-                    && (kind == victory_shader::emit::USER_VIEW_ADDRESS || kind == victory_shader::emit::USER_VIEW_ADDRESS + 1)
-                    && let Some(table) = table_of(u.slot)
-                {
-                    out.push(table + u64::from(u.dword) * 4);
-                }
-            }
-        }
-        // Only slots of the title's heaps.
-        out.retain(|&h| self.heap_of(h).is_some());
-        left_out.retain(|&h| self.heap_of(h).is_some());
-        (out, left_out)
+        });
     }
 
     /// A draw (`mesh` false) or mesh dispatch: its slot reads, if the bound pipeline is one of
@@ -360,9 +249,7 @@ impl State {
 
     pub(crate) fn draw(&mut self) {
         if self.prepare_for(false) {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::record::count(crate::record::DRAWN);
         }
     }
 
@@ -374,21 +261,17 @@ impl State {
             once!("indexed rectangles without the rectangle stage: no slot reads");
         }
         if !lost && self.prepare_for(false) {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::record::count(crate::record::DRAWN);
         }
     }
 
     pub(crate) fn dispatch(&mut self) {
         // The ray-tracing structure builder's dispatches read no slots here (`pipeline::of_builder`).
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(pipeline = format_args!("{:#x}", self.pipeline), "a dispatch without a pipeline: no slot reads");
-            DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if !p.compute {
@@ -396,14 +279,12 @@ impl State {
             return;
         }
         self.bind(p, true);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::record::count(crate::record::DISPATCHED);
     }
 
     pub(crate) fn dispatch_mesh(&mut self) {
         if self.prepare_for(true) {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::record::count(crate::record::DRAWN);
         }
     }
 
@@ -436,56 +317,14 @@ impl State {
         }
         self.bind(p, kind == DISPATCH);
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::record::count(crate::record::DISPATCHED);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::record::count(crate::record::DRAWN);
         }
         true
     }
 }
 
-
-/// A few things, up to `N` of them without memory of the heap: the root slots of the
-/// constant-buffer tables a stage reads.
-struct Few<T, const N: usize> {
-    few: [T; N],
-    len: usize,
-    /// All of them, if they are more.
-    many: Vec<T>,
-}
-
-impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
-    fn default() -> Self {
-        Few { few: [T::default(); N], len: 0, many: Vec::new() }
-    }
-}
-
-impl<T: Copy, const N: usize> Few<T, N> {
-    fn push(&mut self, what: T) {
-        if self.many.is_empty() && self.len < N {
-            self.few[self.len] = what;
-            self.len += 1;
-        } else {
-            if self.many.is_empty() {
-                self.many.extend_from_slice(&self.few);
-            }
-            self.many.push(what);
-        }
-    }
-}
-
-impl<T, const N: usize> std::ops::Deref for Few<T, N> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        if self.many.is_empty() { &self.few[..self.len] } else { &self.many }
-    }
-}
-
-impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
-    }
-}
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
@@ -506,18 +345,7 @@ impl RecordHash {
 
 #[cfg(test)]
 mod record_hash_tests {
-    use super::{Few, RecordHash};
-
-    #[test]
-    fn a_few_things_are_kept_in_order_however_many() {
-        for n in 0..10u32 {
-            let mut few: Few<u32, 4> = Few::default();
-            (0..n).for_each(|i| few.push(n - i));
-            assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
-            few.sort_unstable();
-            assert_eq!(few.to_vec(), (1..=n).collect::<Vec<_>>());
-        }
-    }
+    use super::RecordHash;
 
     #[test]
     fn records_that_differ_hash_apart() {

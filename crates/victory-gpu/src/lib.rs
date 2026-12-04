@@ -23,6 +23,7 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+mod hash;
 #[cfg(windows)]
 mod sections;
 pub mod list;
@@ -31,6 +32,8 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 pub mod record;
+#[cfg(all(test, windows))]
+mod record_tests;
 #[cfg(windows)]
 pub(crate) mod vklive;
 /// DirectStorage requests and bytes since the last title present (victory-hle dstorage
