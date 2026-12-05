@@ -86,9 +86,9 @@ const ZERO_BYTES: u64 = 16 << 20;
 /// (`detile_rows.comp`).
 #[derive(Default)]
 pub(crate) struct RunCaches {
-    pub(crate) flat: std::collections::HashMap<RunShape, Option<RunSet>>,
+    pub(crate) flat: crate::fx::FxMap<RunShape, Option<RunSet>>,
     /// Row tables: (device address, runs).
-    pub(crate) rows: std::collections::HashMap<RunShape, Option<(u64, u32)>>,
+    pub(crate) rows: crate::fx::FxMap<RunShape, Option<(u64, u32)>>,
     pub(crate) rows_pipe: vk::Pipeline,
     /// The host-visible memory the tables live in, kept for the session as the tables are
     /// (`table_bytes`): blocks the tables are cut from, and tables with a buffer of their own.

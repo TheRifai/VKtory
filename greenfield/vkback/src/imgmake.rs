@@ -20,7 +20,7 @@ pub(crate) struct InPlace {
     pub(crate) made: u64,
     pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
     /// Handle -> title address, row pitch, byte length, width, height for images bound in place.
-    pub(crate) layouts: std::collections::HashMap<vk::Image, (u64, u64, u64, u32, u32)>,
+    pub(crate) layouts: crate::fx::FxMap<vk::Image, (u64, u64, u64, u32, u32)>,
     /// A texcheck readback waiting for its timeline serial (no renderer-thread wait).
     pub(crate) texcheck: crate::texcheck::InPlacePending,
     /// SRVs of console-linear textures with mips: views naming one level vs several.
