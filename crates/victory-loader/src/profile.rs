@@ -108,6 +108,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     } else {
         eprintln!("VIctory: the profile is in {file}");
     }
+    if let Some(stops) = crate::unwind::stops() {
+        eprintln!("VIctory: {stops}");
+    }
 }
 
 /// Opens the threads that are new, and chooses the ones to sample.

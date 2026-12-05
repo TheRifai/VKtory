@@ -8,9 +8,7 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
-};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -19,7 +17,8 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::locate;
+use crate::unwind::{Aligned16, MAX_FRAMES, Stop, note, stops, unwind_into};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -61,10 +60,6 @@ struct BasicInfo {
     priority: i32,
     base_priority: i32,
 }
-
-/// `GetThreadContext` wants a 16-byte aligned context.
-#[repr(C, align(16))]
-struct Aligned(CONTEXT);
 
 /// The ids of this process's threads but the caller's.
 pub(crate) fn other_threads() -> Vec<u32> {
@@ -115,7 +110,7 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, regs, (priority, base, affinity)) = frames_with_regs(thread);
+        let (frames, regs, stop, (priority, base, affinity)) = frames_with_regs(thread);
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
@@ -133,19 +128,26 @@ pub fn dump_stacks() {
                 eprintln!("        rbx rbp rsi rdi r12-15: {}", shown.join(" "));
             }
         }
+        if let Some(stop) = stop {
+            eprintln!("    (the walk stopped: {stop})");
+        }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
+    }
+    if let Some(stops) = stops() {
+        eprintln!("VIctory: {stops}");
     }
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
-    let (frames, _, info) = frames_with_regs(thread);
+    let (frames, _, _, info) = frames_with_regs(thread);
     (frames, info)
 }
 
-/// [`frames_of`], with each frame's nonvolatile registers as the unwind restores them.
-fn frames_with_regs(thread: HANDLE) -> (Vec<u64>, Vec<[u64; 8]>, (i32, i32, usize)) {
+/// [`frames_of`], with each frame's nonvolatile registers as the unwind restores them, and why
+/// the walk stopped short of the thread's start, if it did (already [`note`]d).
+fn frames_with_regs(thread: HANDLE) -> (Vec<u64>, Vec<[u64; 8]>, Option<Stop>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut regs = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
@@ -160,7 +162,7 @@ fn frames_with_regs(thread: HANDLE) -> (Vec<u64>, Vec<[u64; 8]>, (i32, i32, usiz
     // the query and the read below.
     // SAFETY: a thread of this process that is not this one.
     if unsafe { SuspendThread(thread) } == u32::MAX {
-        return (frames, regs, (0, 0, 0));
+        return (frames, regs, None, (0, 0, 0));
     }
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
@@ -175,24 +177,30 @@ fn frames_with_regs(thread: HANDLE) -> (Vec<u64>, Vec<[u64; 8]>, (i32, i32, usiz
     if status != 0 || info.teb.is_null() {
         // SAFETY: suspended above.
         unsafe { ResumeThread(thread) };
-        return (frames, regs, (0, 0, 0));
+        return (frames, regs, None, (0, 0, 0));
     }
     // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
     // holds the stack base at +8 and the stack limit at +0x10.
     let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
-    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    let mut context = Aligned16(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
     // SAFETY: reads and resumes the thread suspended above; nothing until
-    // the resume allocates or takes a lock the thread could hold besides
-    // the unwinder's own.
-    unsafe {
-        if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames, Some(&mut regs));
-        }
+    // the resume allocates, prints or takes a lock the thread could hold
+    // besides the function table lookup's own.
+    let stop = unsafe {
+        let stop = if GetThreadContext(thread, &mut context.0) != 0 {
+            unwind_into(&context.0, low, high, &mut frames, Some(&mut regs))
+        } else {
+            None
+        };
         ResumeThread(thread);
+        stop
+    };
+    if let Some(stop) = &stop {
+        note(stop);
     }
-    (frames, regs, (info.priority, info.base_priority, info.affinity))
+    (frames, regs, stop, (info.priority, info.base_priority, info.affinity))
 }
 
 /// The qword at `at`, if this process can read it.
@@ -241,6 +249,18 @@ pub(crate) fn name_of(thread: HANDLE) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unwind::{Read, Why};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable, RtlDeleteFunctionTable,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateThread, INFINITE, TerminateThread, WaitForSingleObject,
+    };
 
     #[test]
     fn another_threads_stack_unwinds_to_its_start() {
@@ -270,6 +290,145 @@ mod tests {
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
+    }
+
+    /// Code of our own, with unwind data registered like a JIT's: two
+    /// callers (`push rbp; sub rsp, 0x20; xor ebp, ebp; call; nop; add rsp,
+    /// 0x20; pop rbp; ret`) at 0x00 and 0x20, each calling a function that
+    /// spins with `jmp $`, one in its prologue (0x40: `push rbp; jmp $; mov
+    /// rbp, rsp`), one in its body after clearing its frame register (0x80:
+    /// `push rbp; mov rbp, rsp; xor ebp, ebp; jmp $`).
+    struct Spinners {
+        base: *mut c_void,
+        table: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    }
+
+    impl Spinners {
+        const IN_PROLOGUE: usize = 0x00;
+        const IN_BODY: usize = 0x20;
+
+        fn new() -> Self {
+            let mut code = [0u8; 0x200];
+            let caller = |target: usize, at: usize, code: &mut [u8; 0x200]| {
+                let rel = (target as i32 - (at as i32 + 0x0c)).to_le_bytes();
+                let bytes = [
+                    0x55, 0x48, 0x83, 0xec, 0x20, 0x31, 0xed, 0xe8, rel[0], rel[1], rel[2],
+                    rel[3], 0x90, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3,
+                ];
+                code[at..at + bytes.len()].copy_from_slice(&bytes);
+            };
+            caller(0x40, Self::IN_PROLOGUE, &mut code);
+            caller(0x80, Self::IN_BODY, &mut code);
+            code[0x40..0x48].copy_from_slice(&[0x55, 0xeb, 0xfe, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+            code[0x80..0x8a]
+                .copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x31, 0xed, 0xeb, 0xfe, 0x5d, 0xc3]);
+            // Unwind info (version 1): the callers' ALLOC_SMALL 0x20 at 5 and
+            // PUSH_NONVOL rbp at 1; the spinners' frame register rbp with
+            // SET_FPREG at 6 (prologue) or 4 (body) and PUSH_NONVOL rbp at 1.
+            code[0x100..0x108].copy_from_slice(&[1, 5, 2, 0, 5, 0x32, 1, 0x50]);
+            code[0x110..0x118].copy_from_slice(&[1, 6, 2, 5, 6, 0x03, 1, 0x50]);
+            code[0x120..0x128].copy_from_slice(&[1, 4, 2, 5, 4, 0x03, 1, 0x50]);
+            let entries: [[u32; 3]; 4] =
+                [[0x00, 0x13, 0x100], [0x20, 0x33, 0x100], [0x40, 0x48, 0x110], [0x80, 0x8a, 0x120]];
+            for (i, entry) in entries.iter().enumerate() {
+                for (j, word) in entry.iter().enumerate() {
+                    let at = 0x140 + 12 * i + 4 * j;
+                    code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            // SAFETY: a fresh allocation of ours, written whole, then made
+            // executable; the table inside it lives as long as it.
+            unsafe {
+                let base = VirtualAlloc(null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                assert!(!base.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), base.cast::<u8>(), code.len());
+                let mut old = 0;
+                assert!(VirtualProtect(base, 0x1000, PAGE_EXECUTE_READ, &mut old) != 0);
+                let table = base.cast::<u8>().add(0x140).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+                assert!(RtlAddFunctionTable(table, 4, base as u64));
+                Self { base, table }
+            }
+        }
+
+        /// A thread started at `start`, once it spins at `spin`.
+        fn spin(&self, start: usize, spin: usize) -> HANDLE {
+            let at = self.base as usize;
+            // SAFETY: `start` is one of the callers above, which take any
+            // argument and never return.
+            let thread = unsafe {
+                let start: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(at + start);
+                CreateThread(null(), 0, Some(start), null(), 0, null_mut())
+            };
+            assert!(!thread.is_null());
+            for _ in 0..2000 {
+                // SAFETY: zeroed is a valid CONTEXT.
+                let mut context = Aligned16(unsafe { std::mem::zeroed() });
+                context.0.ContextFlags = CONTEXT_FULL_AMD64;
+                // SAFETY: a thread of ours, suspended while its context is read.
+                let rip = unsafe {
+                    SuspendThread(thread);
+                    let known = GetThreadContext(thread, &mut context.0) != 0;
+                    ResumeThread(thread);
+                    if known { context.0.Rip as usize } else { 0 }
+                };
+                if rip == at + spin {
+                    return thread;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("the thread never reached {spin:#x}");
+        }
+
+        fn end(&self, thread: HANDLE) {
+            // SAFETY: a thread of ours that spins in our code and holds nothing.
+            unsafe {
+                TerminateThread(thread, 0);
+                WaitForSingleObject(thread, INFINITE);
+                CloseHandle(thread);
+            }
+        }
+    }
+
+    impl Drop for Spinners {
+        fn drop(&mut self) {
+            // SAFETY: registered and allocated in `new`; no thread runs the code.
+            unsafe {
+                RtlDeleteFunctionTable(self.table);
+                VirtualFree(self.base, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// A thread suspended in a prologue, its frame register cleared by the
+    /// caller: the walk ignores the frame register there, and goes on
+    /// through the caller to the thread's start.
+    #[test]
+    fn a_thread_suspended_in_a_prologue_unwinds() {
+        let code = Spinners::new();
+        let thread = code.spin(Spinners::IN_PROLOGUE, 0x41);
+        let (frames, _, stop, _) = frames_with_regs(thread);
+        code.end(thread);
+        let at = code.base as u64;
+        assert_eq!(stop, None, "{frames:x?}");
+        assert_eq!(frames[..2], [at + 0x41, at + 0x0c], "{frames:x?}");
+        assert!(frames.len() >= 3, "{frames:x?}");
+    }
+
+    /// A thread suspended in a body whose frame register is 0: the system's
+    /// unwinder would read address 0 there; the walk stops instead.
+    #[test]
+    fn a_frame_register_outside_the_stack_stops_a_walk() {
+        let code = Spinners::new();
+        let thread = code.spin(Spinners::IN_BODY, 0x86);
+        let (frames, _, stop, _) = frames_with_regs(thread);
+        code.end(thread);
+        let at = code.base as u64;
+        assert_eq!(frames, [at + 0x86]);
+        let stop = stop.expect("a stop");
+        assert_eq!(stop.rip, at + 0x86);
+        assert_eq!(stop.why, Why::Outside { what: Read::PushedRegister, at: 0 });
+        assert!(stops().is_some());
     }
 
     /// Times no `Duration` holds are left out instead of panicking the dump

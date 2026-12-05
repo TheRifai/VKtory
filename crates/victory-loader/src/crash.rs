@@ -10,15 +10,13 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
-use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -26,9 +24,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
+use crate::unwind::{MAX_FRAMES, Stop, unwind_into};
+
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-/// Frames listed per report.
-pub(crate) const MAX_FRAMES: usize = 40;
 
 /// Memory saved to files when a crash is reported: (address, length, file).
 #[cfg(feature = "diagnostics")]
@@ -613,8 +611,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
+    let (frames, stop) = unwind(context);
+    for (i, pc) in frames.into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(stop) = stop {
+        line(format!("  (the walk stopped: {stop})"));
     }
     if to_file {
         let said = title_output();
@@ -635,75 +637,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
-/// instruction up, by the unwind data of each image (the Windows loader
-/// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`.
-fn unwind(context: CONTEXT) -> Vec<u64> {
+/// instruction up ([`unwind_into`]), and why the walk stopped short, if it did.
+fn unwind(context: &CONTEXT) -> (Vec<u64>, Option<Stop>) {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames, None);
-    frames
-}
-
-/// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
-#[repr(C, align(16))]
-pub(crate) struct Aligned16(pub(crate) CONTEXT);
-
-/// [`unwind`] for any thread of the process, its stack being `low..high`;
-/// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-/// With `regs`, each frame's nonvolatile registers as the unwind restores them (rbx, rbp, rsi,
-/// rdi, r12-r15) are pushed beside its return address (`VICTORY_STACKS_REGS`).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, mut regs: Option<&mut Vec<[u64; 8]>>) {
-    // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
-    // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
-    // the stack can land 8 bytes off and fault (seen in a debug build).
-    let mut aligned = Aligned16(context);
-    let context = &mut aligned.0;
-    let nonvolatile = |c: &CONTEXT| [c.Rbx, c.Rbp, c.Rsi, c.Rdi, c.R12, c.R13, c.R14, c.R15];
-    frames.push(context.Rip);
-    if let Some(r) = regs.as_deref_mut() {
-        r.push(nonvolatile(context));
-    }
-    while frames.len() < MAX_FRAMES {
-        // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
-            break;
-        }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
-        if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
-        } else {
-            let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
-            unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
-                    null_mut(),
-                )
-            };
-        }
-        if context.Rip == 0 {
-            break;
-        }
-        frames.push(context.Rip);
-        if let Some(r) = regs.as_deref_mut() {
-            r.push(nonvolatile(context));
-        }
-    }
+    let stop = unwind_into(context, low, high, &mut frames, None);
+    (frames, stop)
 }
 
 /// `module+rva`, or the bare address.
@@ -777,8 +718,10 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unwind::Aligned16;
+    use std::ptr::null_mut;
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
+        EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace, RtlLookupFunctionEntry,
     };
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
@@ -857,7 +800,8 @@ mod tests {
             RtlCaptureContext(&mut context.0);
             let mut walked = [null_mut(); 8];
             let n = RtlCaptureStackBackTrace(0, 8, walked.as_mut_ptr(), null_mut());
-            let frames = unwind(context.0);
+            let (frames, stop) = unwind(&context.0);
+            assert_eq!(stop, None, "{frames:x?}");
             let walked = walked[..usize::from(n)]
                 .iter()
                 .map(|&f| f as usize)

@@ -233,6 +233,13 @@ untested.
   3. A/B placement: rerun the same phase with `UMEM_PLACE=gtt` and the pool kind `gtt`. If the
      speed changes, it is placement (CPU reads of VRAM/WC).
   4. GPU busy (`gpu_busy_percent`) and vkback's profile line.
+- **The system's unwinder faults on a suspended thread's frame (2026-12-05).** `RtlVirtualUnwind` reads saved
+  registers wherever the frame register points and checks nothing; for a thread suspended in a function body that
+  reuses that register (or a frame reached through a guessed return address), Wine's unwinder read address 0 and
+  ended the process (victory-loader test `a_frame_register_outside_the_stack_stops_a_walk`, run against
+  `RtlVirtualUnwind` directly: exit status 5). Another fork's profiler hit the same (reads of 0x0 and 0x8). The
+  stack walk of `VICTORY_STACKS`, `VICTORY_PROFILE` and crash reports now interprets the unwind data itself
+  (`unwind.rs`) and stops at a read outside the stack, with a counted note.
 
 
 ## Skipping the prison-cell cutscene (maintainer tip, 2026-11-27)

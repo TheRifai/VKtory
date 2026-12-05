@@ -179,6 +179,12 @@ thread's stack as module+rva at those seconds: the way to find what the title wa
 thread with `SuspendThread`, which Wine delivers as SIGUSR1; a run with it once ended in a nested exception inside
 Wine's `usr1_handler` that the same run without it did not show (issue #62). So in a crash hunt, a fault right after
 a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the title's.
+The walk (victory-loader `unwind.rs`, also used by crash reports) reads the unwind data itself and checks every
+stack read against the thread's stack: a frame whose frame register points outside it (a thread suspended in a
+function's body with that register reused, or a frame reached through a guessed return address) ends the walk with
+`(the walk stopped: ...)` under that thread instead of faulting in the sampling thread, as `RtlVirtualUnwind` does
+under Wine. The first stop of each kind is printed in full; the dump's (and `VICTORY_PROFILE`'s) last line counts
+them all.
 
 ### Rule-32 errors and strict mode (VKB_STRICT)
 - **Answers:** which title data or calls broke what our code expects in a run (unknown resources, uncommitted memory,
