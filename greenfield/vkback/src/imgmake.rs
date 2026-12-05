@@ -159,7 +159,9 @@ impl VulkanBackend {
             })?;
             if !live && crate::fmt::is_bc(fmt) { self.clear_compressed(image, desc, mips, layers)?; }
             let _ = aspect;
-            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base };
+            let linear_mips = mips > 1
+                && key.is_some_and(|k| self.tex.as_mut().and_then(|p| p(&k)).is_some_and(|(i, _)| i.tiling == frame::texture::Tiling::Linear));
+            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base, linear_mips };
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
@@ -295,7 +297,7 @@ impl VulkanBackend {
             self.count_tiling(&info);
             self.tex_in_place.layouts.insert(image, (address, pitch, pitch * u64::from(h), w, h));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
-            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
+            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0, linear_mips: false }))
         }
     }
 
