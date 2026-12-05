@@ -425,12 +425,16 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         // one faulted on it. Every replacement is written under `PATCHING`, so once the lock is
         // ours the bytes are whole (the `clwb` NOPs are written one by one): look again then.
         // What stands there is ours and runs on this CPU, so the thread goes back to it.
-        // Idea and test cases from ReVIctory 35c87fc (SovietBearz0r): about 2 runs in 50 ended
-        // with 0xc000001d while a world loaded.
+        // Idea and test cases from ReVIctory 35c87fc (SovietBearz0r); ReVIctory's report: about 2
+        // starts in 50 ended with 0xc000001d while a world loaded.
         drop(PATCHING.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: the same `n` readable bytes, read again after the patch lock.
         let now = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-        return if replaced_already(now) { CONTINUE_EXECUTION } else { 0 };
+        // Once for a place and thread: a replacement never faults, so a second such fault at
+        // the same place is another matter and is reported.
+        thread_local!(static WENT_BACK: Cell<usize> = const { Cell::new(0) });
+        let first = WENT_BACK.with(|w| w.replace(rip)) != rip;
+        return if first && replaced_already(now) { CONTINUE_EXECUTION } else { 0 };
     };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
