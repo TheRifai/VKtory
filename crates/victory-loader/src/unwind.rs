@@ -19,17 +19,29 @@
 //! exception handling agree on every frame:
 //! - `frame` is the frame register less 16 x the frame offset whenever the
 //!   unwind info names a frame register, otherwise `rsp` as the step began;
-//!   `UWOP_SET_FPREG` sets `rsp` to it and the `SAVE_*` codes read from it;
+//!   `UWOP_SET_FPREG` sets `rsp` to it and the `SAVE_*` codes read from it.
+//!   One frame base serves the whole chain: a chained info's codes are the
+//!   fragment's own codes continued, so the base is not reset to the `rsp`
+//!   the fragment's codes leave (Wine sets it once before its loop, and
+//!   Windows passes it unchanged down the chain);
 //! - inside the prolog (`pc` below `begin + prolog`), only the codes whose
 //!   offset is at most `pc - begin` apply;
-//! - outside it, the primary entry (not a chained one) with at least one code
-//!   is first checked for an epilogue, which is then interpreted instead;
+//! - outside it, the primary entry (not a chained one) is first checked for
+//!   an epilogue, which is then interpreted instead, when it has at least one
+//!   code or chains to another info (Wine checks again at each chain level,
+//!   which reaches a code-less fragment's epilogue through its parent);
 //! - `UWOP_PUSH_MACHFRAME` applies only as the last code of an info that
 //!   chains nothing (Wine skips it otherwise, with a FIXME);
 //! - chained info restarts with the chained entry; without a machine frame,
 //!   the return address is popped last.
 //!
-//! Deviations, each one only read less than Wine reads: XMM saves are not read
+//! One deviation follows Windows instead of Wine: inside the prolog of an
+//! info that chains nothing, the frame register is used only once that
+//! info's `UWOP_SET_FPREG` is in effect at `pc`; before it, the frame base
+//! is `rsp` (Wine uses the register, whose value there is still the
+//! caller's).
+//!
+//! Other deviations, each one only read less than Wine reads: XMM saves are not read
 //! (the walk reports integer registers only), and code bytes are read only
 //! inside the function's own `[begin, end)` (Wine reads the epilogue's bytes
 //! unchecked); a jump in a would-be epilogue that cannot be decoded within
@@ -414,6 +426,30 @@ fn slots(code: u8, info: u8) -> usize {
     }
 }
 
+/// Whether the info's frame register holds its frame at `prolog_offset`
+/// (`u64::MAX` outside the prolog). Inside the prolog of an info that chains
+/// nothing, only once its `UWOP_SET_FPREG` has run: before, the register still
+/// holds the caller's value, and Windows takes the frame base from `rsp`
+/// (module comment). An info without that code, or one that chains, keeps
+/// Wine's rule: the register whenever the info names one.
+fn fpreg_in_effect(info: u64, count: usize, flags: u8, prolog_offset: u64) -> bool {
+    if prolog_offset == u64::MAX || flags & CHAININFO != 0 {
+        return true;
+    }
+    let mut i = 0;
+    while i < count {
+        let (offset, op) = (
+            info_u8(info + 4 + 2 * i as u64),
+            info_u8(info + 5 + 2 * i as u64),
+        );
+        if op & 0x0f == 3 {
+            return prolog_offset >= u64::from(offset);
+        }
+        i += slots(op & 0x0f, op >> 4);
+    }
+    true
+}
+
 /// Unwinds one frame: `regs` become the caller's, at its return address.
 /// `function` is the entry covering `regs.rip` in `image`, `None` for code
 /// without unwind data, whose return address is taken to be at `rsp`.
@@ -436,6 +472,9 @@ fn step(
         return Ok(());
     };
     let pc = regs.rip;
+    // The frame base for the whole chain (module comment): `rsp` at the paused
+    // instruction unless an info's frame register is in effect. Not reset per
+    // chained info; `frame_base_is_fixed_across_a_chain` locks this.
     let mut frame = regs.gpr[RSP];
     let mut f = primary;
     let mut machine_frame = false;
@@ -445,6 +484,14 @@ fn step(
         depth += 1;
         if depth > MAX_CHAIN {
             return Err(stop(Why::ChainTooDeep));
+        }
+        // An entry without unwind info (`main_start` stops at it too): there is
+        // nothing at `image + 0` to interpret.
+        if f.unwind == 0 {
+            return Err(stop(Why::UnknownUnwindInfo {
+                version: 0,
+                code: 0,
+            }));
         }
         let info = image + u64::from(f.unwind);
         let head = info_u8(info);
@@ -456,14 +503,11 @@ fn step(
         if version != 1 && version != 2 {
             return Err(stop(Why::UnknownUnwindInfo { version, code: 0 }));
         }
-        if frame_reg != 0 {
-            frame = regs.gpr[frame_reg].wrapping_sub(frame_offset * 16);
-        }
         let begin = image + u64::from(f.begin);
         let prolog_offset = if (begin..begin + prolog).contains(&pc) {
             pc - begin
         } else {
-            if !chained && count != 0 {
+            if !chained && (count != 0 || flags & CHAININFO != 0) {
                 let code = Code {
                     start: begin,
                     end: image + u64::from(f.end),
@@ -475,6 +519,9 @@ fn step(
             u64::MAX
         };
         let slot = |i: usize| info + 4 + 2 * i as u64;
+        if frame_reg != 0 && fpreg_in_effect(info, count, flags, prolog_offset) {
+            frame = regs.gpr[frame_reg].wrapping_sub(frame_offset * 16);
+        }
         let mut i = 0;
         while i < count {
             let (offset, op) = (u64::from(info_u8(slot(i))), info_u8(slot(i) + 1));
@@ -945,6 +992,146 @@ mod tests {
         let mut r = regs(image.base() + u64::from(BEGIN) + 2, words.at(0), 0);
         let stop = step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup);
         assert_eq!(stop.unwrap_err().why, Why::ChainTooDeep);
+    }
+
+    /// The frame base is fixed across a chain: the parent's `SAVE_NONVOL` reads
+    /// at the paused `rsp` plus its offset, not at the `rsp` the fragment's
+    /// `ALLOC_SMALL` leaves (that would read the 0x4444 slot).
+    #[test]
+    fn frame_base_is_fixed_across_a_chain() {
+        let words = Words(vec![0, 0x2222, 0xaaaa, 0x4444, 0]);
+        let mut image = Image(vec![0; 0x200]);
+        image.put(BEGIN, &[0x90; 4]);
+        // The fragment: ALLOC_SMALL 0x10, the padding slot to an even count,
+        // then the chain to the main function (0x40..0x44, info 0x120).
+        image.info(INFO, (1, CHAININFO), 0, 0, &[op(0, 2, 1)]);
+        image.put(INFO + 8, &[0x40, 0, 0, 0, 0x44, 0, 0, 0, 0x20, 0x01, 0, 0]);
+        // The main function: SAVE_NONVOL rbx at frame + 1 x 8, no frame register.
+        image.info(0x120, (1, 0), 0, 0, &[op(0, 4, RBX as u8), [1, 0]]);
+        let f = Function {
+            begin: BEGIN,
+            end: BEGIN + 4,
+            unwind: INFO,
+        };
+        let mut r = regs(image.base() + u64::from(BEGIN) + 2, words.at(0), 0);
+        step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup).unwrap();
+        assert_eq!(
+            (r.rip, r.gpr[RSP], r.gpr[RBX]),
+            (0xaaaa, words.at(3), 0x2222)
+        );
+    }
+
+    /// A fragment with no codes of its own, chained to its main function,
+    /// paused in its epilogue `add $0x10, %rsp; pop %rbx; ret`: the epilogue is
+    /// interpreted. Applying the parent's codes instead (ALLOC_SMALL 0x10,
+    /// PUSH_NONVOL rbx) is right only at the `add`; after it, they would
+    /// count the allocation twice.
+    #[test]
+    fn a_code_less_chained_fragment_paused_in_its_epilogue() {
+        let mut image = Image(vec![0; 0x200]);
+        image.put(BEGIN, &[0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3]);
+        image.info(INFO, (1, CHAININFO), 0, 0, &[]);
+        image.put(INFO + 4, &[0x40, 0, 0, 0, 0x50, 0, 0, 0, 0x20, 0x01, 0, 0]);
+        image.info(0x120, (1, 0), 6, 0, &[op(6, 2, 1), op(2, 0, RBX as u8)]);
+        let f = Function {
+            begin: BEGIN,
+            end: BEGIN + 6,
+            unwind: INFO,
+        };
+        // At the add: rsp at the allocation. At the pop and the ret: past it.
+        let at_add = Words(vec![0, 0, 0x3333, 0xbbbb, 0, 0x5555, 0xcccc]);
+        let after = Words(vec![0x3333, 0xbbbb, 0, 0x5555, 0xcccc]);
+        for (pc, words, rbx) in [(0, &at_add, 0), (4, &after, 0), (5, &after, 0x7777)] {
+            let rsp = if pc == 5 { words.at(1) } else { words.at(0) };
+            let mut r = regs(image.base() + u64::from(BEGIN) + pc, rsp, 0);
+            r.gpr[RBX] = rbx;
+            step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup).unwrap();
+            let want_rsp = if pc == 0 { words.at(4) } else { words.at(2) };
+            let want_rbx = if pc == 5 { 0x7777 } else { 0x3333 };
+            assert_eq!(
+                (r.rip, r.gpr[RSP], r.gpr[RBX]),
+                (0xbbbb, want_rsp, want_rbx),
+                "paused at +{pc}"
+            );
+        }
+    }
+
+    /// A prologue that saves rbx with a `mov` before it sets the frame
+    /// register: `push rbp` (1), `sub $0x20, %rsp` (5), `mov %rbx, 0x10(%rsp)`
+    /// (10), `lea (%rsp), %rbp` (14). Paused between the `mov` and the `lea`,
+    /// rbp still holds the caller's value, so the save is read at `rsp` + 0x10;
+    /// in the body, at rbp + 0x10.
+    #[test]
+    fn a_save_before_set_fpreg_reads_from_rsp() {
+        let mut image = Image(vec![0; 0x200]);
+        image.put(BEGIN, &[0x90; 0x14]);
+        image.info(
+            INFO,
+            (1, 0),
+            14,
+            5,
+            &[
+                op(14, 3, 0),
+                op(10, 4, RBX as u8),
+                [2, 0],
+                op(5, 2, 3),
+                op(1, 0, RBP as u8),
+            ],
+        );
+        let f = Function {
+            begin: BEGIN,
+            end: BEGIN + 0x14,
+            unwind: INFO,
+        };
+        let words = Words(vec![0, 0, 0x2222, 0x3333, 0x1111, 0xaaaa, 0]);
+        let want = (0xaaaa, words.at(6), 0x1111, 0x2222);
+        // In the prologue: the caller's rbp is outside the stack, or inside it
+        // at the wrong place (it would read the 0x3333 slot).
+        for caller_rbp in [0, words.at(1)] {
+            let mut r = regs(
+                image.base() + u64::from(BEGIN) + 10,
+                words.at(0),
+                caller_rbp,
+            );
+            step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup).unwrap();
+            assert_eq!((r.rip, r.gpr[RSP], r.gpr[RBP], r.gpr[RBX]), want);
+        }
+        // In the body the frame register is set and used.
+        let mut r = regs(
+            image.base() + u64::from(BEGIN) + 14,
+            words.at(0),
+            words.at(0),
+        );
+        step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup).unwrap();
+        assert_eq!((r.rip, r.gpr[RSP], r.gpr[RBP], r.gpr[RBX]), want);
+    }
+
+    /// An entry, or a chained one, without unwind info stops the walk instead
+    /// of reading the image's first bytes as unwind info.
+    #[test]
+    fn an_entry_without_unwind_info_stops_the_walk() {
+        let words = Words(vec![0x1111, 0xaaaa]);
+        let mut image = Image(vec![0; 0x200]);
+        // The image's first bytes read as unwind info would pass (version 1,
+        // no codes): the walk must not get that far.
+        image.info(0, (1, 0), 0, 0, &[]);
+        image.put(BEGIN, &[0x90; 4]);
+        image.info(INFO, (1, CHAININFO), 0, 0, &[]);
+        image.put(INFO + 4, &[0x40, 0, 0, 0, 0x44, 0, 0, 0, 0, 0, 0, 0]);
+        let want = Why::UnknownUnwindInfo {
+            version: 0,
+            code: 0,
+        };
+        for unwind in [0, INFO] {
+            let f = Function {
+                begin: BEGIN,
+                end: BEGIN + 4,
+                unwind,
+            };
+            let mut r = regs(image.base() + u64::from(BEGIN) + 1, words.at(0), 0);
+            let stop = step(&mut r, image.base(), Some(f), &words.stack(), &no_lookup);
+            assert_eq!(stop.unwrap_err().why, want, "unwind {unwind:#x}");
+        }
     }
 
     /// Versions and codes the ABI does not define stop the walk.
