@@ -16,8 +16,9 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    // VKtory: tool scripts, vkback's GLSL helper shaders, dxil-probe's source, the run config example.
-    "py", "comp", "frag", "vert", "cpp", "conf",
+    // VKtory: tool scripts, vkback's GLSL helper shaders and the GLSL files they include, dxil-probe's
+    // source, the run config example.
+    "py", "comp", "frag", "vert", "glsl", "cpp", "conf",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
