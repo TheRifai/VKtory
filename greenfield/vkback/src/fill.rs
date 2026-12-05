@@ -680,7 +680,7 @@ impl VulkanBackend {
         self.cb_gen += 1;
         self.mark(cb, "op: texture refresh");
         self.record_fill_phases(cb, work);
-        self.mark(cb, "end");
+        self.mark(cb, crate::gpuprof::END);
         self.cb_gen += 1;
     }
 

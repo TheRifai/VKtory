@@ -66,6 +66,8 @@ pub struct Fns {
     pub m5: Option<ash::khr::maintenance5::Device>,
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
+    /// VK_EXT_debug_utils while `VKB_RGP_LABELS` is on (`Dev::labels`, rgplabels.rs).
+    pub labels: Option<ash::ext::debug_utils::Device>,
 }
 
 /// A begin_rendering's info with its attachments owned.
@@ -128,6 +130,9 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    /// A debug-utils label region opens (rgplabels.rs; the name lives for the run).
+    LabelBegin(&'static std::ffi::CStr),
+    LabelEnd,
 }
 
 /// A command buffer's recorded commands.
@@ -559,6 +564,17 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            // Taped only while the labels are on (`Tape::cmd_begin_label`).
+            Op::LabelBegin(n) => {
+                if let Some(l) = &f.labels {
+                    l.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(n));
+                }
+            }
+            Op::LabelEnd => {
+                if let Some(l) = &f.labels {
+                    l.cmd_end_debug_utils_label(cb);
+                }
+            }
         }
     }
 }
@@ -733,6 +749,18 @@ impl Tape {
     }
     pub unsafe fn cmd_set_primitive_topology(&self, cb: vk::CommandBuffer, t: vk::PrimitiveTopology) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_topology(cb, t), Op::PrimitiveTopology(t))
+    }
+    /// Opens a debug-utils label region (rgplabels.rs); nothing while the labels are off.
+    pub unsafe fn cmd_begin_label(&self, cb: vk::CommandBuffer, name: &'static std::ffi::CStr) {
+        if let Some(l) = &self.f.labels {
+            direct_or_tape!(self, cb, l.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(name)), Op::LabelBegin(name))
+        }
+    }
+    /// Closes the innermost open label region of `cb` (rgplabels.rs); nothing while the labels are off.
+    pub unsafe fn cmd_end_label(&self, cb: vk::CommandBuffer) {
+        if let Some(l) = &self.f.labels {
+            direct_or_tape!(self, cb, l.cmd_end_debug_utils_label(cb), Op::LabelEnd)
+        }
     }
     pub unsafe fn cmd_set_primitive_restart_enable(&self, cb: vk::CommandBuffer, e: bool) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_restart_enable(cb, e), Op::PrimitiveRestartEnable(e))

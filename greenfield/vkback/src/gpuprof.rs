@@ -13,6 +13,13 @@ use std::collections::BTreeMap;
 use crate::{VulkanBackend, MK_CAP};
 use ash::vk;
 
+/// The mark at the start of a list's command buffer (and of each later one of the same list).
+pub(crate) const LIST_START: &str = "other (list start, non-op commands)";
+/// The mark at the start of a precise-mode epoch prologue (sync.rs `close_epoch`).
+pub(crate) const EPOCH_PROLOGUE: &str = "sync: epoch prologue (barriers, descriptor copies, clamps)";
+/// The last mark of a command buffer: no span starts at it.
+pub(crate) const END: &str = "end";
+
 /// The profiled frame's list and pass numbering. A pass is a render pass instance, or a run of
 /// compute or copy ops of one kind between them. `lists[n - 1]` is list n's title id, `passes[n]`
 /// pass n's description (targets with format and size, or the op kind).
@@ -47,21 +54,57 @@ impl ProfTags {
 }
 
 impl VulkanBackend {
-    /// A render pass began: the op mark just made (the draw's) gets a new pass number, described
-    /// by its targets (format and size).
-    pub(crate) fn prof_render_pass(&mut self, ext: vk::Extent2D) {
+    /// Op-class timeline mark: the GPU time until the next mark in the same command buffer counts for `label`.
+    /// The RGP labels (rgplabels.rs) follow the same marks.
+    pub(crate) fn mark(&mut self, cb: vk::CommandBuffer, label: &'static str) {
+        self.rgp_mark(cb, label);
+        let n = self.marks.len() as u32;
+        if n < MK_CAP && self.marks_on {
+            let t = self.prof_tags.tag(label);
+            self.mark_tags.push((self.rec.cur_pipeline, t.0, t.1));
+            unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.mk_pool, n) };
+            self.marks.push((n, label, self.cb_gen));
+        }
+    }
+
+    /// A list's first command buffer begins: a new list number, then its first mark.
+    pub(crate) fn list_marks(&mut self, cb: vk::CommandBuffer, list: u64) {
+        if self.marks_on && self.marks.len() < MK_CAP as usize {
+            self.prof_tags.list_start(list);
+        }
+        self.rgp_list(list);
+        self.mark(cb, LIST_START);
+    }
+
+    /// A render pass begins in `cb` (just before its vkCmdBeginRendering): the op mark just made (the
+    /// draw's) gets a new pass number, described by its targets (format and size).
+    pub(crate) fn prof_render_pass(&mut self, cb: vk::CommandBuffer, ext: vk::Extent2D) {
+        self.rgp_render(cb, ext);
         if !self.marks_on || self.marks.len() >= MK_CAP as usize {
             return;
         }
+        let desc = self.render_desc(ext);
         let p = &mut self.prof_tags;
         p.pass += 1;
-        let d = |t: &frame::backend::TargetRef| self.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
-        let cols: Vec<String> = self.rec.targets.iter().map(d).collect();
-        let dep = self.rec.depth_target.as_ref().map(d);
-        p.passes.insert(p.pass, format!("render {}x{} color {cols:?} depth {dep:?}", ext.width, ext.height));
+        p.passes.insert(p.pass, desc);
         if let Some(t) = self.mark_tags.last_mut() {
             t.2 = p.pass;
         }
+    }
+
+    /// A render pass by its targets: `render <w>x<h> color [<formats>] depth <format>` (gpuprof's pass
+    /// lines and the RGP labels).
+    pub(crate) fn render_desc(&self, ext: vk::Extent2D) -> String {
+        let d = |t: &frame::backend::TargetRef| self.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
+        let cols: Vec<String> = self.rec.targets.iter().map(d).collect();
+        let dep = self.rec.depth_target.as_ref().map(d);
+        format!("render {}x{} color {cols:?} depth {dep:?}", ext.width, ext.height)
+    }
+
+    /// A title pipeline's shaders, short: `<stage> <first 8 hex digits of the hash>` joined by `+`
+    /// (gpuprof's pass lines and the RGP labels).
+    pub(crate) fn pipe_short(&self, p: u64) -> String {
+        self.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect::<Vec<_>>().join("+")).unwrap_or_else(|| "?".into())
     }
 
     /// Dispatch GPU time by duration bucket and the costliest pipelines (after `finish`).
@@ -200,15 +243,12 @@ impl VulkanBackend {
         }
         // Per pass (render pass instance, or a run of one op kind): list, ops, its top pipelines with
         // their shader hashes (first 8 hex digits), in GPU time order.
-        let short = |be: &Self, p: u64| -> String {
-            be.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", be.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect::<Vec<_>>().join("+")).unwrap_or_else(|| "?".into())
-        };
         let mut v: Vec<_> = by_pass.into_iter().collect();
         v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
         for (pass, (list, us, ops, pipes)) in v.into_iter().take(40) {
             let mut pp: Vec<_> = pipes.into_iter().collect();
             pp.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let top: Vec<String> = pp.iter().take(3).map(|(p, u)| format!("{p:#x} {:.2} ms [{}]", u / 1e3, short(self, *p))).collect();
+            let top: Vec<String> = pp.iter().take(3).map(|(p, u)| format!("{p:#x} {:.2} ms [{}]", u / 1e3, self.pipe_short(*p))).collect();
             let title = self.prof_tags.lists.get(list.wrapping_sub(1) as usize).copied().unwrap_or(0);
             let what = self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str());
             out.push(format!("gpuprof pass {pass} list {list} ({title:#x}): {:.2} ms in {ops} ops, {} pipelines; {what}; top {}", us / 1e3, pp.len(), top.join(", ")));

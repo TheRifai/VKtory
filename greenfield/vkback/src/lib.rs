@@ -83,6 +83,7 @@ mod listrec;
 mod sync;
 pub mod maporder;
 pub(crate) mod gpuprof;
+pub mod rgplabels;
 pub mod notes;
 pub mod landing;
 mod pipewait;
@@ -637,6 +638,8 @@ pub struct VulkanBackend {
     /// gpuprof.rs: the profiled frame's indirect ops (pipeline, scratch slot offset, kind code), so
     /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
+    /// `VKB_RGP_LABELS` (DIAG): the debug-utils labels of lists, passes and pipelines (rgplabels.rs).
+    rgp: rgplabels::Labels,
     /// The per-format clear value conversion (clear.rs `color_value`); always on since the
     /// float-bits A/B was answered.
     pub clear_convert: bool,
@@ -718,10 +721,11 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), labels: d.labels.clone() }, d.pool, d.family);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
+                rgp: rgplabels::Labels::new(d.labels.is_some()),
                 d,
                 cfg,
                 host,
@@ -1181,6 +1185,7 @@ impl VulkanBackend {
         // Before the first piece: earlier batches (which may still sample the old contents) are
         // done with the images. Pieces write different images (a clear only goes to an image no
         // fill covers), so no barrier between them; the fills' phases have theirs (`take_setup`).
+        self.rgp_run(cb, crate::rgplabels::SETUP);
         if self.setup_ops == 0 {
             self.barrier_all(cb);
         }
@@ -1238,17 +1243,6 @@ impl VulkanBackend {
         if self.ts_n < TS_CAP {
             unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.ts_pool, self.ts_n) };
             self.ts_n += 1;
-        }
-    }
-
-    /// Op-class timeline mark: the GPU time until the next mark in the same command buffer counts for `label`.
-    fn mark(&mut self, cb: vk::CommandBuffer, label: &'static str) {
-        let n = self.marks.len() as u32;
-        if n < MK_CAP && self.marks_on {
-            let t = self.prof_tags.tag(label);
-            self.mark_tags.push((self.rec.cur_pipeline, t.0, t.1));
-            unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.mk_pool, n) };
-            self.marks.push((n, label, self.cb_gen));
         }
     }
 
@@ -1312,6 +1306,7 @@ impl VulkanBackend {
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
         if self.pass_open.take().is_some() {
             unsafe { self.vk.cmd_end_rendering(cb) };
+            self.rgp_pass_end(cb);
         }
     }
 
@@ -2755,8 +2750,8 @@ impl VulkanBackend {
                     if has_stencil { ri = ri.stencil_attachment(d); }
                 }
                 if self.qstats { self.vk.cmd_reset_query_pool(cb, self.qpool, 0, 1); }
+                self.prof_render_pass(cb, ext);
                 self.vk.cmd_begin_rendering(cb, &ri);
-                self.prof_render_pass(ext);
                 if keep { self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext)); }
             }
             if self.qstats {
@@ -2946,7 +2941,7 @@ impl VulkanBackend {
         let label = what();
         let t0 = crate::tick::Tick::now();
         let tq = t0;
-        self.mark(cb, "end");
+        self.mark(cb, crate::gpuprof::END);
         self.ts(cb);
         unsafe {
             self.d.dev.end_command_buffer(cb).unwrap();
@@ -2973,7 +2968,7 @@ impl VulkanBackend {
                     self.bound.0 = vk::CommandBuffer::null();
                     self.ts(cb);
                     self.cb_gen += 1;
-                    self.mark(cb, "other (list start, non-op commands)");
+                    self.mark(cb, crate::gpuprof::LIST_START);
                     self.pf("wait: per-op submit+idle (VKB_SYNC_OPS)", tq);
                 }
                 Err(e) => {
@@ -3839,10 +3834,7 @@ impl Backend for VulkanBackend {
         self.cb = Some(cb);
         self.ts(cb);
         self.cb_gen += 1;
-        if self.marks_on && self.marks.len() < MK_CAP as usize {
-            self.prof_tags.list_start(list);
-        }
-        self.mark(cb, "other (list start, non-op commands)");
+        self.list_marks(cb, list);
         if self.direct {
             // A list start is a barrier point (its first epoch's prologue in staged mode). Its
             // barrier is a full one, not narrowed to what the previous list recorded since its last
@@ -3874,7 +3866,7 @@ impl Backend for VulkanBackend {
                 self.close_epoch(cb);
             } else {
                 self.end_pass(cb);
-                self.mark(cb, "end");
+                self.mark(cb, crate::gpuprof::END);
                 self.ts(cb);
                 self.vk.end(cb);
                 self.ended.push(cb);

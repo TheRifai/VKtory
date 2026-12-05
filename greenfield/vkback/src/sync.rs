@@ -190,7 +190,7 @@ impl VulkanBackend {
         self.cb = Some(cb);
         self.ts(cb);
         self.cb_gen += 1;
-        self.mark(cb, "other (list start, non-op commands)");
+        self.mark(cb, crate::gpuprof::LIST_START);
         cb
     }
 
@@ -202,7 +202,7 @@ impl VulkanBackend {
         let clamps = std::mem::take(&mut self.epoch_clamps);
         let body_ops = std::mem::take(&mut self.body_ops);
         unsafe {
-            self.mark(body, "end");
+            self.mark(body, crate::gpuprof::END);
             self.ts(body);
             self.vk.end(body);
             // An empty epoch with nothing to copy or clamp needs no prologue: the next one's barrier
@@ -214,7 +214,7 @@ impl VulkanBackend {
                 let pro = self.vk.new_cb();
                 self.ts(pro);
                 self.cb_gen += 1;
-                self.mark(pro, "sync: epoch prologue (barriers, descriptor copies, clamps)");
+                self.mark(pro, crate::gpuprof::EPOCH_PROLOGUE);
                 // Prologue k runs after body k-1: order it (and earlier unsynchronised work) first.
                 let ran = !self.since.0.is_empty();
                 if ran {
@@ -244,7 +244,7 @@ impl VulkanBackend {
                     }
                     self.barrier_since(pro);
                 }
-                self.mark(pro, "end");
+                self.mark(pro, crate::gpuprof::END);
                 self.ts(pro);
                 self.vk.end(pro);
                 self.ended.push(pro);
@@ -283,11 +283,12 @@ impl VulkanBackend {
                 return (cb, true);
             }
             self.end_pass(cb);
-            self.mark(cb, "end");
+            self.mark(cb, crate::gpuprof::END);
             self.ts(cb);
             self.vk.end(cb);
             self.ended.push(cb);
             let pro = self.vk.new_cb();
+            self.rgp_start(pro, crate::rgplabels::CLAMPS);
             self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
             // Its place in submission order is taken now; it is ended before the list is.
             self.ended.push(pro);
@@ -296,7 +297,7 @@ impl VulkanBackend {
             self.cb = Some(body);
             self.ts(body);
             self.cb_gen += 1;
-            self.mark(body, "other (list start, non-op commands)");
+            self.mark(body, crate::gpuprof::LIST_START);
             self.clamp_pro = Some(pro);
             self.wrote_after_pro = false;
             self.sync_stats.clamp_prologues += 1;
@@ -317,16 +318,18 @@ impl VulkanBackend {
         v[16..20].copy_from_slice(&kind.to_le_bytes());
         unsafe {
             self.end_pass(cb);
-            self.mark(cb, "end");
+            self.mark(cb, crate::gpuprof::END);
             self.ts(cb);
             self.vk.end(cb);
             self.ended.push(cb);
             let check = self.vk.new_cb();
+            self.rgp_start(check, crate::rgplabels::CLAMP_VERIFY);
             // Everything before it (the epoch's writes) done and visible to its reads.
             self.barrier_all(check);
             self.vk.cmd_bind_pipeline(check, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
             self.vk.cmd_push_constants(check, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &v);
             self.vk.cmd_dispatch(check, 1, 1, 1);
+            self.rgp_end(check);
             self.vk.end(check);
             self.ended.push(check);
             let body = self.vk.new_cb();
@@ -334,7 +337,7 @@ impl VulkanBackend {
             self.cb = Some(body);
             self.ts(body);
             self.cb_gen += 1;
-            self.mark(body, "other (list start, non-op commands)");
+            self.mark(body, crate::gpuprof::LIST_START);
         }
         self.sync_stats.clamp_verifies += 1;
     }
@@ -344,6 +347,7 @@ impl VulkanBackend {
     pub(crate) fn close_clamps(&mut self) {
         let Some(pro) = self.clamp_pro.take() else { return };
         self.clamp_barrier(pro);
+        self.rgp_end(pro);
         self.vk.end(pro);
     }
 

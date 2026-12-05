@@ -35,6 +35,9 @@ pub struct Dev {
     /// VK_EXT_mutable_descriptor_type is enabled (`layout::make`'s one-array-per-family bindings need
     /// it; `Dev::from_umem`'s device is umem's `full_features`, which enables every offered extension).
     pub mutable: bool,
+    /// VK_EXT_debug_utils' command functions while `VKB_RGP_LABELS` is on and the instance has the
+    /// extension (rgplabels.rs); None otherwise, and then no label is recorded.
+    pub labels: Option<ash::ext::debug_utils::Device>,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
     /// One sampler per distinct description, kept to the device's end (`layout::sampler`).
@@ -183,7 +186,7 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, mutable: has_mut && mutf.mutable_descriptor_type == vk::TRUE, keep: None, samplers: Default::default() })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, present_wait: false, mesh_queries: mesh.mesh_shader_queries == vk::TRUE, mutable: has_mut && mutf.mutable_descriptor_type == vk::TRUE, labels: None, keep: None, samplers: Default::default() })
         }
     }
 
@@ -210,6 +213,7 @@ impl Dev {
             let conservative = m.has_conservative();
             let custom_border = m.has_custom_border_color();
             let present_wait = m.has_present_wait();
+            let labels = crate::rgplabels::device(&m, &instance, &dev)?;
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
             let d16s8 = instance.get_physical_device_format_properties(phys, vk::Format::D16_UNORM_S8_UINT).optimal_tiling_features;
             // VKB_NO_D16S8=1: the stand-in also where the device has the format, so the reference card can
@@ -230,7 +234,7 @@ impl Dev {
                 crate::fmt::D16S8_AS_D32.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), mutable: m.has_mutable(), keep: Some(m), samplers: Default::default() })
+            Ok(Dev { entry, instance, phys, dev, queue, family, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, present_wait, mesh_queries: m.has_mesh_queries(), mutable: m.has_mutable(), labels, keep: Some(m), samplers: Default::default() })
         }
     }
 

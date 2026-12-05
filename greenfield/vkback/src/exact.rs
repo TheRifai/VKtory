@@ -285,6 +285,7 @@ impl VulkanBackend {
         }
         let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
         self.end_pass(cb);
+        self.rgp_run(cb, crate::rgplabels::EXACT);
         self.barrier_all(cb);
         for (key, off) in due {
             let Some(loc) = self.tm.as_ref().and_then(|t| t.locate_span(key.addr, key.len)) else {

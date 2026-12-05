@@ -78,6 +78,7 @@ impl VulkanBackend {
         }
         self.setup = None;
         self.barrier_all(cb);
+        self.rgp_end(cb);
         unsafe { self.d.dev.end_command_buffer(cb) }.ok()?;
         Some((out, std::mem::take(&mut self.setup_temps)))
     }

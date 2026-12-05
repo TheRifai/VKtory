@@ -128,6 +128,11 @@ extern "C" fn init(args: *mut c_void) -> i32 {
     }
     // vkback renders on this device: every feature, and the surface extensions.
     let mut cfg = Config { full_features: true, ..Default::default() };
+    // VKB_RGP_LABELS (DIAG, vkback rgplabels.rs): the instance gets VK_EXT_debug_utils for the labels.
+    cfg.debug_labels = match vkback::rgplabels::switch() {
+        Ok(on) => on,
+        Err(e) => { c.ret = fail(Error::Setup(e)); return 0; }
+    };
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));

@@ -169,6 +169,9 @@ pub struct Config {
     /// `TITLE_VRAM_MAX`). For callers that still read the memory with the CPU (VRAM reads: 0.01 GB/s).
     /// Pools keep the kind they are created with (their creator chooses).
     pub force_kind: Option<Kind>,
+    /// Enable VK_EXT_debug_utils on the instance where the loader offers it, for command buffer labels
+    /// (vkback's `VKB_RGP_LABELS`, rgplabels.rs; [`Memory::has_debug_utils`] says whether it was).
+    pub debug_labels: bool,
     pub log: LogFn,
 }
 impl Default for Config {
@@ -182,6 +185,7 @@ impl Default for Config {
             device_index: None,
             full_features: false,
             force_kind: None,
+            debug_labels: false,
             log: Arc::new(|s| eprintln!("umem: {s}")),
         }
     }
@@ -424,6 +428,8 @@ pub struct Memory {
     capture_replay: bool,
     /// VK_KHR_present_id and VK_KHR_present_wait enabled with their features (full_features, offered).
     present_wait: bool,
+    /// VK_EXT_debug_utils enabled on the instance (the bind log's address report or `Config::debug_labels`).
+    debug_utils: bool,
     sparse_queue: vk::Queue,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
@@ -499,7 +505,8 @@ impl Memory {
             // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
             let surface = !iexts.is_empty();
             let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
-            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let debug_utils = (va_report || cfg.debug_labels) && ihas(ash::ext::debug_utils::NAME);
+            if debug_utils { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
@@ -687,7 +694,7 @@ impl Memory {
             instance.get_physical_device_properties2(pdev, &mut p2);
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, drv, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                cfg, drv, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, debug_utils, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
             })
@@ -704,6 +711,8 @@ impl Memory {
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
     /// VK_KHR_present_id and VK_KHR_present_wait are enabled (vkback's display-interval trace).
     pub fn has_present_wait(&self) -> bool { self.present_wait }
+    /// VK_EXT_debug_utils is enabled on the instance (its command buffer labels may be used).
+    pub fn has_debug_utils(&self) -> bool { self.debug_utils }
     /// The device address asked for title address 0.
     pub fn bias_request(&self) -> u64 { self.drv.bias }
     /// The chunks' external memory handle type (an image bound over a chunk declares it too).

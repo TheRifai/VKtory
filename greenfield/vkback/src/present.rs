@@ -784,6 +784,9 @@ impl Presenter {
             let cb = self.cb;
             d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            if let Some(l) = &d.labels {
+                l.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(crate::rgplabels::PRESENT));
+            }
             let range = color_range();
             self.compose(d, cb, idx as usize, dst, &what)?;
             if let Some(l) = self.lookback.as_mut() {
@@ -828,6 +831,9 @@ impl Presenter {
                 .image(dst)
                 .subresource_range(range);
             d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[to_present]);
+            if let Some(l) = &d.labels {
+                l.cmd_end_debug_utils_label(cb);
+            }
             d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
             // On the submission thread, after the frame's work (`Queued::run`).
             lock_out(&self.out.0).queued += 1;

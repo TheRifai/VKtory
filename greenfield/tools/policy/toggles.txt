@@ -71,6 +71,7 @@ VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
+VKB_RGP_LABELS         debug  1 = VK_EXT_debug_utils label regions per list, pass and title pipeline and for vkback's own work, for RGP captures (MESA_VK_TRACE=rgp); 0/unset = off, other values stop the start (rgplabels.rs, DIAG-0)
 VKB_TLCAP              debug  any value: look-back ring of the last 60 shown frames, dumped by F9 (present/lookback.rs); 1 = also the last 60 presents' target-less images, and an F9 mark records the next 3 frames' target-less draws, the reads of their UAV images, null slots, and copies of those images (log = no copies; tlcap.rs, flickercap)
 VKB_DIFFBUF            debug  buffer diff
 VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value of that pixel shader at the probe point's 32x32 texels -> <shot>.valdump.bin (valdump.rs, jar)
