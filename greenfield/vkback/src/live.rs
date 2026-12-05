@@ -1044,8 +1044,8 @@ impl Live {
                 }
                 Call::ListClose => be.end_list(list),
                 // Companions of the plain record next to them, which carries what a replay runs (frame
-                // decode.rs `Call::DispatchX`); their extra words are not decoded yet.
-                Call::ListResetX(_) | Call::CopyResourceX(_) | Call::CopyTextureRegionX(_) => {}
+                // decode.rs `Call::DispatchX`); the list stage checks their flags (`check_x_flags`).
+                Call::ListResetX { .. } | Call::CopyResourceX { .. } | Call::CopyTextureRegionX { .. } => {}
                 Call::DispatchX(raw) => {
                     let w = |i: usize| raw.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                     if raw.len() >= 16 {

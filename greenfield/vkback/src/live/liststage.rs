@@ -198,8 +198,11 @@ impl Decoder {
                 self.closed.insert(this, Arc::new(v));
             }
             // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
-            // which victory-gpu runs itself, with its flags.)
-            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
+            // which victory-gpu runs itself, with its flags.) Only their console flags are new.
+            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {
+                check_x_flags(entry, this, args);
+                self.give_back(rec);
+            }
             _ => match self.open.get_mut(&this) {
                 Some(v) => v.push(rec),
                 None => self.give_back(rec),
@@ -283,6 +286,23 @@ impl Decoder {
         }
         if self.item_pool.len() < ITEM_POOL {
             self.item_pool.push(items);
+        }
+    }
+}
+
+/// The console flags word of ListResetX, CopyResourceX and CopyTextureRegionX (victory-gpu list.rs
+/// `reset_x`, `copy_resource_x`, `copy_texture_region_x`): what they mean is not decoded, so a
+/// value other than 0, or a record that is not the plain call's arguments plus the flags, is a
+/// rule-32 error, never dropped unseen (TASKS "Silent defaults for title values").
+fn check_x_flags(entry: u16, this: u64, args: &[u8]) {
+    match decode::decode_call(entry, this, args) {
+        Ok(decode::CallRec { call: Call::ListResetX { flags } | Call::CopyResourceX { flags } | Call::CopyTextureRegionX { flags }, leftover: 0, .. }) => {
+            if flags != 0 {
+                umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: {:?} flags {flags:#x} list {this:#x}", Entry::from_u16(entry)));
+            }
+        }
+        r => {
+            umem::loud::fail("console X call record not its plain arguments plus flags", || format!("vkback live: entry {entry} list {this:#x}: {r:?} ({} bytes)", args.len()));
         }
     }
 }
