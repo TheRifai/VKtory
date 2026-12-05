@@ -33,18 +33,20 @@ pub enum Call<'a> {
     DrawIndexed { index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, start_instance: u32 },
     Dispatch { x: u32, y: u32, z: u32 },
     /// The extended (console) variants are recorded next to the plain
-    /// method's own record, which carries everything a replay runs; their
-    /// extra words are kept raw (DispatchX: 4 words, ListResetX: 20 bytes,
-    /// CopyResourceX: 20, CopyTextureRegionX: 124).
+    /// method's own record, which carries everything a replay runs. DispatchX's
+    /// four words are kept raw (victory-gpu runs it itself, with its flags); the
+    /// others are the plain call's arguments (not kept: the plain record has
+    /// them) and the console `flags` word (victory-gpu list.rs `reset_x`,
+    /// `copy_resource_x`, `copy_texture_region_x`).
     DispatchX(&'a [u8]),
     DispatchMesh { x: u32, y: u32, z: u32 },
     /// Console mesh dispatch with address arguments (meaning not decoded).
     DispatchMeshX { groups: u32, a: u64, b: u64, c: u64 },
     CopyBufferRegion { dst: Obj, dst_offset: u64, src: Obj, src_offset: u64, len: u64 },
     CopyTextureRegion { dst: Option<TexLoc>, x: u32, y: u32, z: u32, src: Option<TexLoc>, src_box: Option<Box3> },
-    CopyTextureRegionX(&'a [u8]),
+    CopyTextureRegionX { flags: u32 },
     CopyResource { dst: Obj, src: Obj },
-    CopyResourceX(&'a [u8]),
+    CopyResourceX { flags: u32 },
     Resolve { dst: Obj, dst_sub: u32, src: Obj, src_sub: u32, format: u32 },
     Topology(u32),
     Viewports(Vec<Viewport>),
@@ -84,7 +86,7 @@ pub enum Call<'a> {
     BarrierGroups { count: u32 },
     BarrierGroupsFull { groups: Vec<BarrierGroup> },
     AllocateUpload { size: u64, alignment: u64, address: u64 },
-    ListResetX(&'a [u8]),
+    ListResetX { flags: u32 },
     Execute { lists: Vec<Obj> },
     Signal { fence: Obj, value: u64 },
     Wait { fence: Obj, value: u64 },
@@ -201,9 +203,18 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
     let call = match e {
         ListClose => Call::ListClose,
         ListReset => Call::ListReset { allocator: a.u64(), pipeline: a.u64() },
-        ListResetX => Call::ListResetX(a.raw()),
-        CopyResourceX => Call::CopyResourceX(a.raw()),
-        CopyTextureRegionX => Call::CopyTextureRegionX(a.raw()),
+        ListResetX => {
+            let _plain = (a.u64(), a.u64());
+            Call::ListResetX { flags: a.u32() }
+        }
+        CopyResourceX => {
+            let _plain = (a.u64(), a.u64());
+            Call::CopyResourceX { flags: a.u32() }
+        }
+        CopyTextureRegionX => {
+            let _plain = (a.bytes(), a.u32(), a.u32(), a.u32(), a.bytes(), a.bytes());
+            Call::CopyTextureRegionX { flags: a.u32() }
+        }
         DispatchX => Call::DispatchX(a.raw()),
         Draw => Call::Draw { vertex_count: a.u32(), instance_count: a.u32(), start_vertex: a.u32(), start_instance: a.u32() },
         DrawIndexed => Call::DrawIndexed {
@@ -522,6 +533,24 @@ pub fn decode_create<'a>(
 #[cfg(test)]
 mod pipeline_builder_tests {
     use super::*;
+
+    /// victory-gpu list.rs: each X record is the plain call's arguments, then the flags word.
+    #[test]
+    fn x_calls_give_their_flags() {
+        let le32 = |v: u32| v.to_le_bytes().to_vec();
+        let pair: Vec<u8> = [0x11u64.to_le_bytes(), 0x22u64.to_le_bytes()].concat();
+        let rec = [pair.clone(), le32(5)].concat();
+        let r = decode_call(Entry::ListResetX as u16, 0, &rec).unwrap();
+        assert_eq!((r.call, r.leftover), (Call::ListResetX { flags: 5 }, 0));
+        let rec = [pair, le32(0)].concat();
+        let r = decode_call(Entry::CopyResourceX as u16, 0, &rec).unwrap();
+        assert_eq!((r.call, r.leftover), (Call::CopyResourceX { flags: 0 }, 0));
+        // Pointer arguments: a length, then the bytes (`Bytes::of`).
+        let loc = [le32(4), vec![0; 4]].concat();
+        let rec = [loc.clone(), le32(1), le32(2), le32(3), loc, le32(24), vec![0; 24], le32(7)].concat();
+        let r = decode_call(Entry::CopyTextureRegionX as u16, 0, &rec).unwrap();
+        assert_eq!((r.call, r.leftover), (Call::CopyTextureRegionX { flags: 7 }, 0));
+    }
 
     /// victory-gpu `pipeline.rs` `hand_out` writes pipeline (u64), flags (u32: bit 0 a builder stage).
     #[test]

@@ -12,6 +12,12 @@
 ## Findings
 - Suspect withdrawn: `CopyResourceX`/`CopyTextureRegionX`/`ListResetX` in live.rs are not dropped title copies;
   victory-gpu records them next to the plain call, which carries everything (frame decode.rs `Call::DispatchX` doc).
+  What they add is one console `flags` word after the plain call's arguments (victory-gpu list.rs `reset_x`,
+  `copy_resource_x`, `copy_texture_region_x`). 2026-12-04, 832f996 plus the decode of that word, house save, 120 s,
+  RX 9070 XT: at least 262,144 ListResetX, 8,192 CopyResourceX and 8,192 CopyTextureRegionX calls, every one with
+  flags 0 and the layout exact (CopyTextureRegionX records 124 bytes, nothing left over). The list stage now reports a
+  nonzero value or another layout as a rule-32 error (`liststage.rs` `check_x_flags`); the boat and prison scenes
+  and the Series S version are not measured yet.
 - `frame::rd::u32_at`/`u64_at` returned 0 past the end of a title struct with no trace; every offset decoder inherited it.
   Now a rule-32 error ("title struct field read past its end").
 - vkback's console sampler decode mirrors victory-gpu sampler.rs (address modes 1..=5 as D3D12's enum, anisotropy
