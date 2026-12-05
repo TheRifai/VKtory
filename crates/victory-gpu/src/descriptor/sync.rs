@@ -39,6 +39,16 @@ impl<'a> Sink<'a> {
     }
 }
 
+// A record that straddles the ends of a range of pages read is left to the range that holds its
+// first byte (`sync_heaps`), so one across a watch page end would be missed when only its second
+// page was written. A page holds whole view and sampler records (our own constants, checked
+// here); the heap's start on a record is the title's data (checked in `create_heap`).
+const _: () = {
+    let page = crate::watch::PAGE as u64;
+    let (views, samplers) = (INCREMENTS[VIEWS_KIND as usize] as u64, INCREMENTS[SAMPLERS as usize] as u64);
+    assert!(page.is_multiple_of(views) && page.is_multiple_of(samplers), "a watch page must hold whole heap records");
+};
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
