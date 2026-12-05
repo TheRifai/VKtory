@@ -78,12 +78,20 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // The views of each page this one makes shown in more than
+    // `crate::watch::MANY_VIEWS` views: guarded together until now, and
+    // [`views_of_section`] names them no more. Taken under the lock, so that
+    // of two views mapped at once, the one that makes 65 finds them.
+    let mut crossed: Vec<(usize, usize)> = Vec::new();
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
+            if shown.len() == crate::watch::MANY_VIEWS + 1 {
+                crossed.extend(shown.iter().map(|&page| (page, K64)));
+            }
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
@@ -91,7 +99,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    let mut ranges = views_of_section(section, offset, len);
+    ranges.append(&mut crossed);
+    crate::watch::views_mapped(&ranges);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -126,8 +136,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
-/// addresses too, in address order, each with those; not the ones it shows
-/// in very many views (`crate::watch::MANY_VIEWS`).
+/// addresses too, in address order, each with those. A page shown in more
+/// than `crate::watch::MANY_VIEWS` views comes with none: too many to guard
+/// together, so its guarded blocks cannot be clean (`watch::cover`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
     let v = views();
     let mut out = Vec::new();
@@ -141,7 +152,9 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
                 continue;
             };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+            if shown.len() > crate::watch::MANY_VIEWS {
+                out.push((page, Vec::new()));
+            } else if shown.len() >= 2 {
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
             }
         }
@@ -150,7 +163,9 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
-/// shows it, `page`'s own address included; empty if `page` is not a view.
+/// shows it, `page`'s own address included; empty if `page` is not a view,
+/// or is shown in more than `crate::watch::MANY_VIEWS` views (those are not
+/// guarded together: `crate::watch::open` has none to open with it).
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
@@ -160,7 +175,8 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    let shown = v.pages.get(&(section, offset + within as u64));
+    shown.filter(|shown| shown.len() <= crate::watch::MANY_VIEWS).cloned().unwrap_or_default()
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
