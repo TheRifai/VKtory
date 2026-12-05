@@ -88,8 +88,44 @@ fn lock() -> std::sync::MutexGuard<'static, Shared> {
     shared().0.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Pages in `ahead` (the fast path of `check`: 0 almost always once mappings are in order).
+/// Pages in `ahead` and `inflight` (the fast path of `check`: nothing is under way).
 static AHEAD_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Which pages those are, read without the lock: the bit of a page's number (modulo the bits) is set for each of them.
+/// The title streams all the time in a heavy scene, so a remap is under way most of the time, and the renderer asks about
+/// hundreds of thousands of index slots a frame while the descriptor helper asks about its buffer views, nearly all far
+/// from the remap's pages. Under the lock a slot took 4-7 ns, and a question of its own 11-13 ns, or 50-60 with both
+/// threads asking; here next to nothing (a small benchmark).
+static FILTER: [AtomicU64; FILTER_WORDS] = [const { AtomicU64::new(0) }; FILTER_WORDS];
+const FILTER_WORDS: usize = 256;
+
+/// After each change of `ahead` or `inflight`.
+fn publish(s: &Shared) {
+    let mut bits = [0u64; FILTER_WORDS];
+    for p in s.ahead.keys().chain(s.inflight.keys()) {
+        bits[(p / 64) as usize % FILTER_WORDS] |= 1 << (p % 64);
+    }
+    for (f, b) in FILTER.iter().zip(bits) {
+        f.store(b, Relaxed);
+    }
+    AHEAD_PAGES.store(s.ahead.len() + s.inflight.len(), Relaxed);
+}
+
+/// Whether one of the pages `first..end` may be under way; false is certain.
+#[inline]
+fn maybe_under_way(first: u64, end: u64) -> bool {
+    let end = end.min(first + 64 * FILTER_WORDS as u64);
+    let mut p = first;
+    while p < end {
+        let n = (64 - p % 64).min(end - p);
+        let asked = (u64::MAX >> (64 - n)) << (p % 64);
+        if FILTER[(p / 64) as usize % FILTER_WORDS].load(Relaxed) & asked != 0 {
+            return true;
+        }
+        p += n;
+    }
+    false
+}
 
 /// Counters since the run began: [remaps applied ahead, their pages, reads into ahead pages, pages
 /// those reads touched, deferred remaps released, renderer waits for the remapper (us, total),
@@ -150,7 +186,7 @@ pub fn applied(seq: u64) {
     COUNTS[C_AHEAD].fetch_add(1, Relaxed);
     COUNTS[C_AHEAD_PAGES].fetch_add(pages.len() as u64, Relaxed);
     add(&mut s.ahead, &pages);
-    AHEAD_PAGES.store(s.ahead.len() + s.inflight.len(), Relaxed);
+    publish(&s);
     s.by_seq.insert(seq, pages);
 }
 
@@ -176,7 +212,7 @@ pub fn reached(seq: u64) {
     if let Some(pages) = s.by_seq.remove(&seq) {
         sub(&mut s.ahead, &pages);
     }
-    AHEAD_PAGES.store(s.ahead.len() + s.inflight.len(), Relaxed);
+    publish(&s);
 }
 
 /// Releases deferred remap `seq` to the remapper (not waiting). Called once every earlier submission
@@ -197,7 +233,7 @@ pub fn release(seq: u64) {
             let pages = pages_of(r);
             add(&mut s.inflight, &pages);
             s.released_at.insert(seq);
-            AHEAD_PAGES.store(s.ahead.len() + s.inflight.len(), Relaxed);
+            publish(&s);
         }
         cv.notify_all();
     }
@@ -299,8 +335,11 @@ pub fn check(address: u64, len: u64, site: usize) {
     if AHEAD_PAGES.load(Relaxed) == 0 || address == 0 {
         return;
     }
-    let s = lock();
     let (first, end) = (address / PAGE, (address + len.max(1)).div_ceil(PAGE));
+    if !maybe_under_way(first, end) {
+        return;
+    }
+    let s = lock();
     let n = s.ahead.range(first..end).count() as u64;
     if n > 0 {
         COUNTS[C_READS].fetch_add(1, Relaxed);
@@ -314,24 +353,23 @@ pub fn check(address: u64, len: u64, site: usize) {
     }
 }
 
-/// [`check`] for many reads under one lock (the index slots of an Execute: one lock per slot would
-/// run hundreds of thousands of times a frame while a remap is under way).
+/// [`check`] for the index slots of an Execute: neighbours share their page, which is asked about once.
 pub fn check_all(addresses: impl Iterator<Item = u64>, len: u64, site: usize) {
     if AHEAD_PAGES.load(Relaxed) == 0 {
         return;
     }
-    let s = lock();
-    let (mut reads, mut pages, mut inflight) = (0u64, 0u64, 0u64);
-    for address in addresses.filter(|&a| a != 0) {
-        let (first, end) = (address / PAGE, (address + len.max(1)).div_ceil(PAGE));
-        let n = s.ahead.range(first..end).count() as u64;
-        reads += u64::from(n > 0);
-        pages += n;
-        inflight += u64::from(s.inflight.range(first..end).next().is_some());
+    let mut clean = 0..0;
+    for address in addresses {
+        if clean.contains(&address) {
+            continue;
+        }
+        let page = address / PAGE;
+        if maybe_under_way(page, (address + len.max(1)).div_ceil(PAGE)) {
+            check(address, len, site);
+        } else {
+            clean = page * PAGE..(page + 1) * PAGE - len.max(1) + 1;
+        }
     }
-    COUNTS[C_READS].fetch_add(reads, Relaxed);
-    COUNTS[C_READ_PAGES].fetch_add(pages, Relaxed);
-    INFLIGHT_READS[site].fetch_add(inflight, Relaxed);
 }
 
 /// The stats line's part.
@@ -409,5 +447,25 @@ mod tests {
         remapper.join().unwrap();
         assert_eq!(COUNTS[C_AHEAD].load(Relaxed), 1, "applied after release: not ahead");
         assert!(!is_deferred(12));
+        // Under way: reads that touch one of its pages count, wherever they begin, and no others.
+        let page = 0x7_0000_0000 / PAGE;
+        assert!(register(13, vec![(page * PAGE, 2 * PAGE)], true));
+        release(13);
+        let counted = |f: &dyn Fn()| {
+            let before = INFLIGHT_READS[SLOT].load(Relaxed);
+            f();
+            INFLIGHT_READS[SLOT].load(Relaxed) - before
+        };
+        let far = 64 * FILTER_WORDS as u64;
+        for (first, pages, n) in [(page, 1, 1), (page + 1, 1, 1), (page - 1, 1, 0), (page + 2, 1, 0), (page - 300, 301, 1), (page - 300, 300, 0), (page + far, 1, 0), (page - 2 * far, 3 * far, 1)] {
+            assert_eq!(counted(&|| check(first * PAGE, pages * PAGE, SLOT)), n, "{pages} pages from {first:#x}");
+        }
+        // Index slots: the last of the page before, all of both pages, the first of the next, and one across the edge.
+        let slots = (page * PAGE - 32..(page + 2) * PAGE + 32).step_by(32);
+        assert_eq!(counted(&|| check_all(slots.clone(), 12, SLOT)), 2 * PAGE / 32);
+        assert_eq!(counted(&|| check_all([0, page * PAGE - 64, page * PAGE - 4, page * PAGE - 12].into_iter(), 12, SLOT)), 1);
+        reached(13);
+        assert_eq!(counted(&|| check_all(slots.clone(), 12, SLOT)), 0);
+        assert!(FILTER.iter().all(|w| w.load(Relaxed) == 0));
     }
 }
