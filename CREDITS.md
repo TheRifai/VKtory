@@ -28,6 +28,13 @@ Contributions taken in through pull requests to VIctory after the fork point inc
 (XTaskQueue ports), Mumogg (title memory range), Deliu Alexandru-Darius (cube-map denormals), and
 fxceless (BC7 rotation in BCPack).
 
+## Pieces taken from other GPL-3.0 projects
+
+- Title range-allocator race fixes (`VICTORY_ALLOC_LOCK`, `crates/victory-loader/src/hooks.rs`):
+  found by Lightje and DecayingEagle (VIctory-xmem issue #142); adapted from VIctory-xmem
+  `range_allocator.rs` by vMohammad24 (a8df01c) and VIctory-xmem-bazzite `alloc_race.rs` by
+  HioShan (d5d4534), GPL-3.0.
+
 ## Prior art read
 
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL
