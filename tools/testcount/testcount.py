@@ -35,6 +35,9 @@ RUNNING = re.compile(r'^\s*Running (?:unittests )?(\S+) \((.+)\)\s*$')
 DOCTESTS = re.compile(r'^\s*Doc-tests (\S+)\s*$')
 RESULT = re.compile(r'test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out')
 SKIPPED = re.compile(r'\bskipped\b')
+# Terminal colour and style codes. With CARGO_TERM_COLOR=always (ci.yml sets it) cargo starts its "Running" and
+# "Doc-tests" lines with them and colours "ok"/"FAILED" in "test result"; the patterns above match none of those.
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
 
 def binary_key(src, path):
@@ -47,9 +50,10 @@ def binary_key(src, path):
 
 def parse(lines):
     """Counts per test binary {key: [passed, failed, ignored, filtered]} and the lines that say "skipped", from the
-    output of cargo test (stdout and stderr together, in order)."""
+    output of cargo test (stdout and stderr together, in order). Colour codes are removed from each line first."""
     counts = {}; skipped = []; key = None
     for l in lines:
+        l = ANSI.sub('', l)
         m = RUNNING.match(l)
         if m: key = binary_key(m[1], m[2]); continue
         m = DOCTESTS.match(l)
@@ -158,7 +162,10 @@ def main(argv):
         counts, skipped = parse(lines)
         return 1 if check(suite, spec, counts, skipped) else 0
     log = None
-    if '--log' in argv: log = argv[argv.index('--log') + 1]
+    if '--log' in argv:
+        i = argv.index('--log') + 1
+        if i >= len(argv): print('testcount.py run <suite> --log FILE: --log needs a file', file=sys.stderr); return 2
+        log = argv[i]
     return run(suite, spec, log)
 
 

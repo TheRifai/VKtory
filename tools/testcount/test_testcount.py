@@ -59,6 +59,22 @@ class Parse(unittest.TestCase):
         self.assertEqual(counts['victory_core doc-tests'], [0, 0, 0, 0])
         self.assertEqual(skipped, ['no SM 6.6 device; skipped'])
 
+    def test_coloured_output(self):
+        """CARGO_TERM_COLOR=always (ci.yml): cargo's status words and libtest's verdicts come wrapped in colour codes."""
+        bold_green, bold_red, green, red, reset = '\x1b[1m\x1b[92m', '\x1b[1m\x1b[31m', '\x1b[32m', '\x1b[31m', '\x1b[0m'
+        text = (CARGO
+                .replace('     Running ', f'{bold_green}     Running{reset} ')
+                .replace('   Doc-tests ', f'{bold_green}   Doc-tests{reset} ')
+                .replace('test result: ok.', f'test result: {green}ok{reset}.')
+                .replace('test result: FAILED.', f'test result: {red}FAILED{reset}.')
+                .replace('no SM 6.6 device; skipped', f'{bold_red}no SM 6.6 device; skipped{reset}'))
+        self.assertIn('\x1b[', text)
+        self.assertEqual(tc.parse(text.splitlines(True)), tc.parse(CARGO.splitlines(True)))
+        counts, _ = tc.parse(text.splitlines(True))
+        self.assertNotIn('(unnamed binary)', counts)
+        self.assertEqual(counts['vkback src/lib.rs'], [180, 2, 13, 0])
+        self.assertEqual(counts['victory_core doc-tests'], [0, 0, 0, 0])
+
     def test_result_without_a_header(self):
         counts, _ = tc.parse(['test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'])
         self.assertEqual(counts, {'(unnamed binary)': [2, 0, 0, 0]})
@@ -170,6 +186,8 @@ class Main(unittest.TestCase):
         self.fake(1)
         self.assertEqual(quiet(tc.main, [])[0], 2)
         self.assertEqual(quiet(tc.main, ['run', 'nope'])[0], 2)
+        code, out = quiet(tc.main, ['run', 'fake', '--log'])
+        self.assertEqual(code, 2); self.assertIn('--log needs a file', out)
 
 
 if __name__ == '__main__':
