@@ -75,8 +75,8 @@ pub struct TexWatch {
     partial_held: HashMap<u64, u64>,
     /// Textures made dirty by their retry's time alone, no write reported since ([`TexWatch::tick`]), and those
     /// written while they waited (`take_dirty` hurried them: their next try is for a write).
-    timer: std::collections::HashSet<u64>,
-    hurried: std::collections::HashSet<u64>,
+    timer: crate::fx::FxSet<u64>,
+    hurried: crate::fx::FxSet<u64>,
     /// Row 5 parity question: partly filled textures since their first partial fill, and whether a slot named
     /// them then; how long until a fill found all of their memory (ms: < 50, < 250, < 1000, < 5000, more), of
     /// those completed at a retry due by time alone (no write or page-map report) and those named; partly filled

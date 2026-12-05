@@ -17,7 +17,7 @@
 
 use crate::{img_bytes, VulkanBackend};
 use ash::vk;
-use std::collections::HashMap;
+use crate::fx::HashMap;
 use std::time::{Duration, Instant};
 
 /// How long a copy's first page must have been unmapped before the copy goes: victory-gpu's
@@ -74,7 +74,7 @@ pub(crate) struct Life {
     /// fill that found a gap (title page number), until a remap report for it comes in stream order. Then: still
     /// unmapped at the report (the report is the unmap: the fill, earlier in stream order, saw an unmap from its
     /// future), or mapped (the page came later). Counters; the set is cut back at `GAP_PAGES_MAX`.
-    pub(crate) gap_seen: std::collections::HashSet<u64>,
+    pub(crate) gap_seen: crate::fx::FxSet<u64>,
     pub(crate) gap_unmap_ahead: u64,
     pub(crate) gap_mapped_later: u64,
 }

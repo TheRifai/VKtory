@@ -284,7 +284,7 @@ impl ListState {
 #[derive(Default)]
 pub struct Counts {
     pub draws: [u64; 4],
-    pub pipes: [std::collections::HashSet<u64>; 4],
+    pub pipes: [crate::fx::FxSet<u64>; 4],
     pub bounds_calls: u64,
     pub bounds_narrow: u64,
     pub bounds_clamped: u64,
