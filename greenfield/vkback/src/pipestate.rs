@@ -162,7 +162,7 @@ pub fn topology(t: u32) -> vk::PrimitiveTopology {
 /// a superset of host.rs:132 `integer_format`).
 pub fn host_state(g: &GraphicsState, depth_bounds_ok: bool, conservative_ok: bool) -> (GraphicsState, Vec<(&'static str, String)>) {
     let mut notes = vec![];
-    let count = (g.rt_count as usize).min(8);
+    let count = g.rt_count as usize;
     for i in 0..count {
         let b = if g.independent_blend { &g.blend[i] } else { &g.blend[0] };
         if b.logic_enable {
