@@ -23,7 +23,19 @@ WINE=$VKTORY_PROTON/files/bin/wine
 export WINEPREFIX=$VKTORY_PREFIX/pfx WINEFSYNC=1 WINEDEBUG=-all
 
 ended() { grep -aq 'EXIT [0-9]' "$L" 2>/dev/null; }
-hosts() { local n; n=$(grep -ac 'victory_gpu::host' "$L" 2>/dev/null) || true; echo "${n:-0}"; }
+# Reads only what log.txt gained since the last look (a timed run's log grows to ~6 MB): sets NEW (host lines in
+# it) and GONE (1 when it holds the EXIT line).
+off=0
+look() {
+    local size chunk
+    size=$(stat -c %s "$L" 2>/dev/null || echo 0) NEW=0 GONE=0
+    [ "$size" -gt "$off" ] || return 0
+    chunk=$(tail -c +$((off + 1)) "$L" 2>/dev/null | head -c $((size - off)))
+    off=$size
+    NEW=$(grep -ac 'victory_gpu::host' <<< "$chunk") || true
+    grep -aq 'EXIT [0-9]' <<< "$chunk" && GONE=1
+    return 0
+}
 # The title process of this run: the title exe on its command line and this run's vk.log in its environment.
 title_pids() {
     local p
@@ -71,9 +83,11 @@ dump() {
 }
 
 armed=0 last=0 tlast=$(date +%s) tworld=
-while ! ended; do
+while :; do
     sleep 1
-    now=$(date +%s) n=$(hosts)
+    look
+    [ "$GONE" = 1 ] && break
+    now=$(date +%s) n=$((last + ${NEW:-0}))
     [ "$n" -gt "$last" ] && { last=$n; tlast=$now; }
     [ "$armed" = 0 ] && [ "$n" -ge 3 ] && { armed=1; echo "hangcatch: armed at $(date +%T) ($n host lines)"; }
     if [ -n "$TEST" ]; then
