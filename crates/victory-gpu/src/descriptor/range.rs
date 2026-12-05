@@ -94,3 +94,18 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
         u64::from(buffer.NumElements) * element,
     ))
 }
+
+// victory-formats' mirrors of the view descriptions (`viewdesc`, which keys placed-view shapes)
+// against the windows crate's structs: sizes and the union's place.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    use victory_formats::viewdesc as v;
+    assert!(size_of::<v::SrvDesc>() == size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>());
+    assert!(size_of::<v::UavDesc>() == size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>());
+    assert!(offset_of!(v::SrvDesc, union) == offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous));
+    assert!(offset_of!(v::UavDesc, union) == offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous));
+    assert!(size_of::<v::BufferSrv>() == size_of::<D3D12_BUFFER_SRV>() && size_of::<v::BufferUav>() == size_of::<D3D12_BUFFER_UAV>());
+    assert!(size_of::<v::Tex2dSrv>() == size_of::<D3D12_TEX2D_SRV>() && size_of::<v::Tex2dArraySrv>() == size_of::<D3D12_TEX2D_ARRAY_SRV>());
+    assert!(size_of::<v::Tex2dUav>() == size_of::<D3D12_TEX2D_UAV>() && size_of::<v::Tex2dArrayUav>() == size_of::<D3D12_TEX2D_ARRAY_UAV>());
+    assert!(size_of::<v::Tex3dUav>() == size_of::<D3D12_TEX3D_UAV>() && size_of::<v::Tex1dArraySrv>() == size_of::<D3D12_TEX1D_ARRAY_SRV>());
+};

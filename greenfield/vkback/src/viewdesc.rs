@@ -16,102 +16,10 @@
 use ash::vk;
 use std::mem::{offset_of, size_of};
 
-/// `D3D12_SHADER_RESOURCE_VIEW_DESC`: the union's largest members (`D3D12_BUFFER_SRV`,
-/// `D3D12_TEX2D_ARRAY_SRV`) are 24 bytes, its alignment 8 (`UINT64 FirstElement`).
-#[repr(C)]
-struct SrvDesc {
-    format: u32,
-    dimension: u32,
-    mapping: u32,
-    union: [u64; 3],
-}
-/// `D3D12_UNORDERED_ACCESS_VIEW_DESC`: the union's largest member is `D3D12_BUFFER_UAV` (32 bytes).
-#[repr(C)]
-struct UavDesc {
-    format: u32,
-    dimension: u32,
-    union: [u64; 4],
-}
-/// `D3D12_RENDER_TARGET_VIEW_DESC`: union of 16 bytes, 8-aligned (`D3D12_BUFFER_RTV`).
-#[repr(C)]
-struct RtvDesc {
-    format: u32,
-    dimension: u32,
-    union: [u64; 2],
-}
-/// `D3D12_DEPTH_STENCIL_VIEW_DESC`: union of 12 bytes of `UINT`s, 4-aligned.
-#[repr(C)]
-struct DsvDesc {
-    format: u32,
-    dimension: u32,
-    flags: u32,
-    union: [u32; 3],
-}
-#[repr(C)]
-struct BufferSrv {
-    first: u64,
-    num: u32,
-    stride: u32,
-    flags: u32,
-}
-#[repr(C)]
-struct BufferUav {
-    first: u64,
-    num: u32,
-    stride: u32,
-    counter_offset: u64,
-    flags: u32,
-}
-/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV`.
-#[repr(C)]
-struct StructureSrv {
-    location: u64,
-}
-/// Texture SRV members, for where `ResourceMinLODClamp` sits: `D3D12_TEX1D_SRV`, `D3D12_TEX3D_SRV` and
-/// `D3D12_TEXCUBE_SRV` share one layout, as do `D3D12_TEX1D_ARRAY_SRV` and `D3D12_TEXCUBE_ARRAY_SRV`.
-#[repr(C)]
-struct Tex1dSrv {
-    most_detailed: u32,
-    levels: u32,
-    min_lod_clamp: f32,
-}
-#[repr(C)]
-struct Tex1dArraySrv {
-    most_detailed: u32,
-    levels: u32,
-    first_slice: u32,
-    slices: u32,
-    min_lod_clamp: f32,
-}
-#[repr(C)]
-struct Tex2dSrv {
-    most_detailed: u32,
-    levels: u32,
-    plane: u32,
-    min_lod_clamp: f32,
-}
-#[repr(C)]
-struct Tex2dArraySrv {
-    most_detailed: u32,
-    levels: u32,
-    first_slice: u32,
-    slices: u32,
-    plane: u32,
-    min_lod_clamp: f32,
-}
-/// `D3D12_TEX2D_UAV` and `D3D12_TEX2D_ARRAY_UAV`, for where `PlaneSlice` sits.
-#[repr(C)]
-struct Tex2dUav {
-    mip: u32,
-    plane: u32,
-}
-#[repr(C)]
-struct Tex2dArrayUav {
-    mip: u32,
-    first_slice: u32,
-    slices: u32,
-    plane: u32,
-}
+// The D3D12 view descriptions' layouts are shared with victory-gpu, which keys placed-view shapes
+// by them (`victory_formats::viewdesc`).
+use victory_formats::viewdesc::{BufferSrv, BufferUav, DsvDesc, RtvDesc, SrvDesc, StructureSrv, Tex1dArraySrv, Tex1dSrv, Tex2dArraySrv, Tex2dArrayUav, Tex2dSrv, Tex2dUav, UavDesc};
+
 /// `D3D12_SAMPLER_DESC`.
 #[repr(C)]
 struct SamplerDesc {
@@ -125,12 +33,9 @@ struct SamplerDesc {
     max_lod: f32,
 }
 
-// The real structs' sizes (d3d12.h): a mismatch means a mirror above is wrong.
-const _: () = assert!(size_of::<SrvDesc>() == 40 && size_of::<UavDesc>() == 40);
-const _: () = assert!(size_of::<RtvDesc>() == 24 && size_of::<DsvDesc>() == 24);
-const _: () = assert!(size_of::<Tex1dSrv>() == 12 && size_of::<Tex1dArraySrv>() == 20 && size_of::<Tex2dSrv>() == 16 && size_of::<Tex2dArraySrv>() == 24);
-const _: () = assert!(size_of::<Tex2dUav>() == 8 && size_of::<Tex2dArrayUav>() == 16);
-const _: () = assert!(size_of::<BufferSrv>() == 24 && size_of::<BufferUav>() == 32 && size_of::<SamplerDesc>() == 52);
+// The real struct's size (d3d12.h): a mismatch means the mirror above is wrong (the view
+// descriptions' are checked where they live).
+const _: () = assert!(size_of::<SamplerDesc>() == 52);
 
 const fn word(byte: usize) -> usize {
     byte / 4

@@ -133,11 +133,15 @@ pub(super) fn constant_of(i: u32, generation: u32) -> View {
 /// filler words are not part of it (`crate::resource::without_filler`):
 /// the title leaves stack garbage there, and every new value made a new
 /// shape (569 shapes became 321,829 in twelve minutes of play, each a
-/// record nobody would name again). A view read back from its record has
-/// them zeroed, as the texture it names is keyed anyway.
+/// record nobody would name again). So are the view description's unused
+/// words, for the same reason (`victory_formats::viewdesc::without_padding`:
+/// 102,685 shapes in two minutes of the house were 30,959 without them,
+/// and the table's 2^22 would have filled in under half an hour). A view
+/// read back from its record has them zeroed: D3D12 reads nothing there,
+/// and the texture it names is keyed anyway.
 pub(super) fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
+    rest[..10].copy_from_slice(&victory_formats::viewdesc::without_padding(unordered, desc[..10].try_into().expect("ten words")));
     rest[10..].copy_from_slice(&desc[12..]);
     (
         (unordered, crate::resource::without_filler(resource), rest),
@@ -258,3 +262,25 @@ pub(super) fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::shape_of;
+
+    /// Two placed buffer views that differ only where the title's stack shows through (the
+    /// resource's filler, the view description's padding) are one shape; a field D3D12 reads
+    /// (NumElements) makes another.
+    #[test]
+    fn a_placed_view_shape_ignores_the_stack_garbage_in_its_padding() {
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 0 { 1 } else { 0x40 + k as u32 });
+        // A buffer SRV: format 0, dimension 1, mapping, padding (word 3), FirstElement, NumElements,
+        // stride, flags, tail padding (word 9), address (words 10-11), the rest.
+        let desc = |pad: u32, num: u32| -> [u32; 16] { [0, 1, 0x1688, pad, 0, 0, num, 16, 0, !pad, 0x4000, 0xd, 0, 0, 0, 0] };
+        let (a, at) = shape_of(false, &resource, &desc(0x1234, 64));
+        let (b, _) = shape_of(false, &resource, &desc(0xbeef, 64));
+        assert_eq!(at, 0xd_0000_4000);
+        assert_eq!(a, b, "the padding is no part of the shape");
+        let (c, _) = shape_of(false, &resource, &desc(0x1234, 65));
+        assert_ne!(a, c, "NumElements is");
+    }
+}
