@@ -131,7 +131,7 @@ impl crate::VulkanBackend {
     pub(crate) fn sentinel_prepare(&mut self) -> Result<crate::dev::Buf, String> {
         let canary = self.d.buffer(CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
         unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
-        let counts = crate::layout::desc_counts(self.cfg.heap_slots);
+        let counts = crate::layout::DESC_COUNTS;
         for b in [3u32, 4, 5] {
             let fmt = if b == 3 { vk::Format::R32_UINT } else { vk::Format::UNDEFINED };
             let range = if b == 3 { CANARY / 4 } else { CANARY };

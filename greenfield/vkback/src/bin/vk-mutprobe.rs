@@ -441,7 +441,7 @@ fn main() -> Result<(), String> {
         let limits = instance.get_physical_device_properties(phys).limits;
         let d = Dev { entry, instance: instance.clone(), phys, dev: dev.clone(), queue, family, mem, pool, name: name.clone(), limits, m5: None, min_lod: false, depth_bounds: false, conservative: false, custom_border: false, present_wait: false, mesh_queries: false, keep: None, samplers: Default::default() };
         let heap_slots = vkback::layout::HEAP_SLOTS;
-        let base = vkback::layout::make(&d, heap_slots)?;
+        let base = vkback::layout::make(&d)?;
         let base_size = dbx.get_descriptor_set_layout_size(base.sets[0]);
         println!(
             "today's seven typed bindings (heap_slots {heap_slots}): set 0 layout {} MiB, per-stage descriptors {}",

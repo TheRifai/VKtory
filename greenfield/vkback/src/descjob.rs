@@ -65,7 +65,11 @@ pub(crate) const ALL_BINDINGS: u16 = 0x1ff;
 /// - Clearing: bits clear only when `write_null_slot` (-> `aside_null_slot`)
 ///   queues `Job::Null` for all dirty bits, or when a synchronous `BufJob` fails
 ///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
-/// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x1ff`), never skipping a null write.
+/// - Range: every index is checked against its binding's count before it reaches the masks
+///   (`queue_desc` -> `desccheck::check_slot`; title slots past `layout::HEAP_SLOTS` are refused in
+///   `write_slot`), and `layout::HEAP_SLOTS` plus the flat views stay below `RAW_TWIN` (its const
+///   assert). So a slot is always `< RAW_TWIN` and a raw twin is always binding 4 or 5; `bit_of`
+///   asserts it, there is no fallback for other indices.
 /// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
 ///   descriptor job (`queue_write_raw`), so a new writer that would bypass the marks is caught loudly.
 #[derive(Default)]
@@ -74,27 +78,21 @@ pub(crate) struct SlotMasks {
 }
 
 impl SlotMasks {
+    /// The slot and its bit for a write of `binding` at `index` (see the range rule above).
     #[inline]
-    fn bit_of(binding: u32, index: u32) -> Option<(u32, u16)> {
-        if index < crate::RAW_TWIN {
-            (binding < 7).then_some((index, 1u16 << binding))
-        } else {
-            let slot = index - crate::RAW_TWIN;
-            if slot < crate::RAW_TWIN {
-                match binding {
-                    4 => Some((slot, 1 << 7)),
-                    5 => Some((slot, 1 << 8)),
-                    _ => None,
-                }
-            } else {
-                None
+    fn bit_of(binding: u32, index: u32) -> (u32, u16) {
+        match index.checked_sub(crate::RAW_TWIN) {
+            None => (index, 1u16 << binding),
+            Some(slot) => {
+                assert!(slot < crate::layout::HEAP_SLOTS && (binding == 4 || binding == 5), "raw twin past the layout: binding {binding} index {index}");
+                (slot, if binding == 4 { 1 << 7 } else { 1 << 8 })
             }
         }
     }
 
     #[inline]
     fn mark(&mut self, index: u32, mask: u16) {
-        if mask == 0 || index >= crate::RAW_TWIN {
+        if mask == 0 {
             return;
         }
         if self.bits.is_empty() {
@@ -105,24 +103,17 @@ impl SlotMasks {
 
     #[inline]
     fn mark_desc(&mut self, binding: u32, index: u32) {
-        if let Some((slot, bit)) = Self::bit_of(binding, index) {
-            self.mark(slot, bit);
-        }
+        let (slot, bit) = Self::bit_of(binding, index);
+        self.mark(slot, bit);
     }
 
     #[inline]
     fn get(&self, index: u32) -> u16 {
-        if index >= crate::RAW_TWIN {
-            return ALL_BINDINGS;
-        }
         self.bits.get(index as usize).copied().unwrap_or(0)
     }
 
     #[inline]
     fn take(&mut self, index: u32) -> u16 {
-        if index >= crate::RAW_TWIN {
-            return ALL_BINDINGS;
-        }
         self.bits.get_mut(index as usize).map_or(0, std::mem::take)
     }
 
@@ -145,7 +136,7 @@ fn null_bindings(index: u32, mask: u16, mut f: impl FnMut(u32, u32)) {
             0..=6 => f(b, index),
             7 => f(4, index + crate::RAW_TWIN),
             8 => f(5, index + crate::RAW_TWIN),
-            _ => {}
+            _ => unreachable!("masked to ALL_BINDINGS"),
         }
     }
 }
@@ -598,7 +589,7 @@ impl VulkanBackend {
             ptr: [self.dbuf0.ptr as usize, self.dbuf1.ptr as usize, self.strides.as_ref().map_or(0, |b| b.ptr as usize)],
             boff: std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)),
             dsz: self.dsz,
-            cnt: crate::layout::desc_counts(self.cfg.heap_slots),
+            cnt: crate::layout::DESC_COUNTS,
             null: self.null_blobs,
             dbx: self.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
@@ -919,9 +910,21 @@ mod tests {
         m.clear(7);
         assert_eq!(m.get(7), 0);
 
-        // Above RAW_TWIN: conservative fallback returns ALL_BINDINGS.
-        assert_eq!(m.get(crate::RAW_TWIN), ALL_BINDINGS);
-        assert_eq!(m.take(crate::RAW_TWIN + 42), ALL_BINDINGS);
+        // The flat views sit in bindings 4/5 right above the title's slots, below the raw twins.
+        m.mark_desc(4, crate::layout::HEAP_SLOTS);
+        assert_eq!(m.get(crate::layout::HEAP_SLOTS), 1 << 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "raw twin past the layout")]
+    fn slot_masks_refuse_a_twin_past_the_layout() {
+        SlotMasks::default().mark_desc(4, crate::RAW_TWIN + crate::layout::HEAP_SLOTS);
+    }
+
+    #[test]
+    #[should_panic(expected = "raw twin past the layout")]
+    fn slot_masks_refuse_a_twin_of_a_typed_binding() {
+        SlotMasks::default().mark_desc(0, crate::RAW_TWIN + 5);
     }
 
     #[test]
