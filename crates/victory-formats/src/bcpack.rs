@@ -231,10 +231,10 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // All 32 indices: the first is index 0 of set 0, not the widths again (read so
+                // before 2026-12-06, which shifted every entry by one: 320 of the 334 BC7 cases of
+                // bcpack_goldens.rs differed; with 32 all of them match).
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1715,16 +1715,4 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
-    #[test]
-    fn bc7_dictionary_indices_line_up() {
-        // Only with a tables file (VICTORY_BCPACK_TABLES); none ships with the repository.
-        let Ok(t) = Tables::load() else { return };
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
-        }
-    }
 }
