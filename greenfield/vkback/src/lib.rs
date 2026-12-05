@@ -1773,7 +1773,7 @@ impl VulkanBackend {
         match self.pipelines.get(&id) {
             Some(p) => {
                 let shaders: Vec<String> = p.shaders.iter().map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str()))).collect();
-                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..(g.rt_count as usize).min(8)], g.blend[0], g.depth_clip));
+                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..g.rt_count as usize], g.blend[0], g.depth_clip));
                 format!("{shaders:?} {g:?}")
             }
             None => "unknown".into(),
@@ -2264,6 +2264,15 @@ impl VulkanBackend {
             return self.wait_made(id);
         }
         let info = self.pipelines.get(&id).ok_or("pipeline object unknown")?.clone();
+        // A graphics description `GraphicsState::parse` could not read (cut short, or past D3D12's
+        // limits, which CreateGraphicsPipelineState refuses) is no pipeline the title could have made.
+        // Refused once and loudly: without its state `pipejob::make` would take it for a compute pipeline.
+        if info.graphics_bad {
+            let e = format!("pipeline {id:#x}: graphics description not readable (cut short or past D3D12's limits)");
+            self.fail("pipeline graphics description refused", || e.clone());
+            self.pipe_failed.insert(id, e.clone());
+            return Err(pipewait::NotMade::Failed(e));
+        }
         // Live: shaders not translated yet are translated on background threads (translate-dir and
         // dxil-spirv are processes, 0.1-1 s each). A draw waits for them until they are done
         // (pipewait.rs: no drops): victory-gpu translates on the worker that makes the pipeline

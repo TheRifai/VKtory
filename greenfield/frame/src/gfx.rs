@@ -135,6 +135,8 @@ impl Tail {
 }
 
 impl GraphicsState {
+    /// The description as recorded; None when it is cut short or past D3D12's limits (the caller
+    /// refuses such a pipeline: `PipelineInfo::graphics_bad`).
     pub fn parse(b: &[u8]) -> Option<GraphicsState> {
         const BLEND: usize = 8 + 8 * 40;
         let fixed = BLEND + 4 + 44 + 52 + 4;
@@ -199,6 +201,11 @@ impl GraphicsState {
             });
         }
         let tail = Tail::read(b.get(at..)?)?;
+        // D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT (8): CreateGraphicsPipelineState refuses a
+        // D3D12_RT_FORMAT_ARRAY with more, so no such pipeline exists; `rt_count` indexes the arrays of 8.
+        if tail.fixed.targets.count > 8 {
+            return None;
+        }
         let (rt_formats, depth_format) = match tail.title {
             Some(t) => (t.0.formats, t.1),
             None => (tail.fixed.targets.formats, tail.fixed.depth_format),
@@ -279,5 +286,16 @@ mod tests {
         assert!(!older.depth_bounds);
         assert_eq!((older.rt_formats[0], older.depth_format), (28, 45));
         assert!(GraphicsState::parse(&b[..b.len() - 2]).is_none(), "a torn tail");
+    }
+
+    #[test]
+    fn more_than_d3d12s_8_render_targets_is_refused() {
+        // The host target count: after the input element count, strip cut, topology and 8 formats.
+        let at = 328 + 4 + 44 + 52 + 4 + 8 + 32;
+        let mut b = blob();
+        b[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(GraphicsState::parse(&b).unwrap().rt_count, 8, "D3D12's maximum");
+        b[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(GraphicsState::parse(&b).is_none());
     }
 }
