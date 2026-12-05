@@ -14,6 +14,8 @@
 # Then it ends the run (wineserver -k), so a hung load does not use the rest of RUN_SECS.
 # HANG_CATCH_TEST=N: fire at world + N s on a healthy run (tests the dump; the run is NOT ended, so the test also
 # shows whether the title goes on after winedbg detaches). HANG_CATCH_WINEDBG=0: skip the winedbg step.
+# A texcheck event (WORLD_AT "texcheck") stalls the renderer for a minute or more by design, so the catcher disarms
+# for the rest of the run once autopress.txt shows one (task 41b: it fired 12 s after each boat texcheck).
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 D=$(realpath -- "${1:?run dir}")
@@ -71,7 +73,9 @@ dump() {
     if [ "${HANG_CATCH_WINEDBG:-1}" != 0 ]; then
         timeout 20 "$WINE" winedbg --command "info proc" > "$H/winedbg-procs.txt" 2>&1
         local w
-        w=$(grep -aiF "$VKTORY_TITLE_EXE" "$H/winedbg-procs.txt" | grep -aoE '[0-9a-fA-F]{8}' | head -1)
+        # winedbg lists the title under its launcher, 'victory.exe' (task 41b), not the title exe's own name.
+        w=$(grep -aiE "'(victory\.exe|$(basename -- "$VKTORY_TITLE_EXE" | sed 's/[.]/\\./g'))'" "$H/winedbg-procs.txt" |
+            grep -aoE '[0-9a-fA-F]{8}' | head -1)
         if [ -n "$w" ]; then
             printf 'attach 0x%s\ninfo thread\nbt all\ndetach\nquit\n' "$w" | timeout 45 "$WINE" winedbg > "$H/winedbg-bt.txt" 2>&1
             echo "winedbg rc $? (title 0x$w)" >> "$H/when.txt"
@@ -97,6 +101,11 @@ while :; do
             exit 0
         fi
         continue
+    fi
+    [ "$armed" = 1 ] || continue
+    if grep -aq 'texcheck at' "$D/autopress.txt" 2>/dev/null; then
+        echo "hangcatch: disarmed at $(date +%T): a texcheck was asked (it stalls the renderer by design)"
+        armed=2
     fi
     [ "$armed" = 1 ] || continue
     [ $((now - tlast)) -ge "$SECS" ] || continue
