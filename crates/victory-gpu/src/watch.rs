@@ -21,10 +21,10 @@
 //! clean and bit from all of them ([`open`]). A view mapped anew of a page
 //! that is guarded elsewhere has the others looked at again
 //! ([`views_mapped`]). What we write ourselves is told at one address and
-//! counts at all ([`writing`], [`landed_beside`], [`wrote`]). Not so for a
-//! page shown in more than [`MANY_VIEWS`] places (what the title shows where
-//! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
-//! before.
+//! counts at all ([`writing`], [`landed_beside`], [`wrote`]). A page shown in
+//! more than [`MANY_VIEWS`] places (what the title shows where it has nothing)
+//! is guarded where asked only, and so never clean ([`cover`]; vkback's guards,
+//! `live`, do not see it yet). `VICTORY_VIEW_GUARD=0`: each address for itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
@@ -1267,9 +1267,9 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
-/// cannot be (the kernel writes through it now, or the runtime is changing
-/// it), a write through it would not be seen: that block is not clean, and
-/// told as written at every asking, until it can. Whether all are covered.
+/// cannot be (the kernel writes through it now, the runtime is changing it,
+/// or the page has more than [`MANY_VIEWS`] views, left writable), a write through
+/// it would not be seen: that block is not clean, and told as written at every asking, until it can.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
@@ -1277,13 +1277,13 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !g.protected.contains(block) {
             continue; // not there, or not ours to guard
         }
-        #[cfg(feature = "diagnostics")]
-        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        g.aliased.insert(block);
-        let mut covered = true;
-        for other in others {
-            covered &= protect_alias(g, other / BLOCK);
-        }
+        // None named: more than MANY_VIEWS views (`shown_elsewhere`), not guarded together.
+        let covered = !others.is_empty() && {
+            #[cfg(feature = "diagnostics")]
+            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            g.aliased.insert(block);
+            others.into_iter().fold(true, |all, other| protect_alias(g, other / BLOCK) & all)
+        };
         if !covered {
             all = false;
             g.clean.remove(block);
@@ -1620,16 +1620,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     // A placed texture there changed with no descriptor written.
 }
 
-/// The runtime mapped a view of the physical bytes `[offset, offset + len)`
-/// of `section` (`crate::sections::title_memory_view`): the view is
-/// writable, so the same bytes guarded at another view must be checked
-/// again - and are, the pages noted written, which also has the next check
-/// guard the new view ([`cover`]).
-pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+/// The runtime mapped a view (`crate::sections::title_memory_view`) of
+/// bytes the title views `ranges` (`(address, bytes)`) show too, or that
+/// makes their page shown in more than [`MANY_VIEWS`] views: the view is
+/// writable, so the same bytes guarded there must be checked again - and
+/// are, the pages noted written, which also has the next check guard the
+/// new view ([`cover`]).
+pub(crate) fn views_mapped(ranges: &[(usize, usize)]) {
     if !view_guard() {
         return;
     }
-    let ranges = crate::sections::views_of_section(section, offset, len);
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
@@ -2994,22 +2994,64 @@ mod tests {
         drop_views(section, &[one, two], SIZE);
     }
 
-    /// A page shown in more than `MANY_VIEWS` views is guarded at each by
-    /// itself: the others stay writable, and nothing looks through them all.
+    /// A page shown in more than `MANY_VIEWS` views is guarded where asked
+    /// only: the others stay writable, so a write through one of them would
+    /// not be seen, and the block is never clean: told as written at every
+    /// asking.
     #[test]
-    fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+    fn a_page_of_many_views_is_never_clean() {
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
             crate::sections::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(!writable(one), "guarded where asked");
         assert!(writable(two), "another view of it is left alone");
-        // SAFETY: the guarded view, opened by the handler.
-        unsafe { ((one + 8) as *mut u8).write(1) };
-        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        // SAFETY: the other view, which nothing guards: no fault tells of this write.
+        unsafe { ((two + 8) as *mut u8).write(1) };
+        for _ in 0..2 {
+            assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "never clean");
+        }
+        assert!(!writable(one) && writable(two));
+        assert!(!guards().aliased.contains(one / BLOCK), "not guarded together with the others");
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A page guarded together at `MANY_VIEWS` views gets one more: those
+    /// views are not guarded together any more, so all are opened and the
+    /// block is not clean. A write through the new view is told at the next
+    /// asking, and every one after.
+    #[test]
+    fn a_page_that_passes_many_views_is_opened_at_all() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let (section, one, two) = two_views(BLOCK);
+        let map = || {
+            // SAFETY: another view of the section of `two_views`, unmapped by `drop_views`.
+            let at = unsafe { MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, 0, BLOCK).Value } as usize;
+            assert_ne!(at, 0);
+            crate::sections::title_memory_view(at, BLOCK, section, 0);
+            at
+        };
+        let mut views = vec![one, two];
+        views.extend((2..MANY_VIEWS).map(|_| map()));
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "clean: its other views are guarded");
+        assert!(views.iter().all(|&at| !writable(at)));
+        let last = map();
+        views.push(last);
+        assert!(views.iter().all(|&at| writable(at)), "opened at every view");
+        // SAFETY: the view just mapped, which nothing guards.
+        unsafe { ((last + 8) as *mut u8).write(1) };
+        for _ in 0..2 {
+            assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "never clean");
+        }
+        // SAFETY: the guarded view, opened by the handler (with none of its other views).
+        unsafe { ((one + 8) as *mut u8).write(2) };
+        assert!(writable(one));
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        drop_views(section, &views, BLOCK);
     }
 
     /// A write or mapping that runs past the end of the address space (a

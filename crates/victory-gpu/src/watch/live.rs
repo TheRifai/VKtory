@@ -210,7 +210,9 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
         }
         for (page, others) in elsewhere(blocks[i] * BLOCK, (blocks[k - 1] + 1 - blocks[i]) * BLOCK) {
             let block = page / BLOCK;
-            if !g.protected.contains(block) {
+            // A page of more than MANY_VIEWS views (no others named) is guarded at this view only, so a plain
+            // store through another view is not seen: an open gap here (`cover` tells such a block written instead).
+            if !g.protected.contains(block) || others.is_empty() {
                 continue;
             }
             LIVE_ALIASES[0].fetch_add(1, Relaxed);
