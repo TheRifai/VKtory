@@ -492,8 +492,6 @@ pub(crate) struct Aside {
     jobs: Vec<Job>,
     ctx: Option<Arc<Ctx>>,
     helper: Option<Helper>,
-    /// The helper could not be started: everything runs on the renderer.
-    failed: bool,
     /// Issues of the jobs run at the join, merged at the next `aside_begin`.
     notes: Notes,
     /// Bindings written non-null per slot in `dbuf0` (`0..RAW_TWIN`).
@@ -540,47 +538,44 @@ fn lock(h: &Helper) -> std::sync::MutexGuard<'_, Shared> {
     umem::lockwait::lock(&h.0).unwrap_or_else(|e| e.into_inner())
 }
 
-fn start_helper() -> Option<Helper> {
+fn start_helper() -> Helper {
     let h: Helper = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
     let h2 = h.clone();
-    std::thread::Builder::new()
-        .name("vkback-desc".into())
-        .spawn(move || loop {
-            let batch = {
-                let mut s = lock(&h2);
-                loop {
-                    if let Some(b) = s.queue.pop_front() {
-                        break b;
-                    }
-                    s = h2.1.wait(s).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let t0 = std::time::Instant::now();
-            let mut notes = Notes::default();
-            let ctx = &batch.ctx;
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                for j in &batch.jobs {
-                    if ctx.run(j, batch.mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
-                        note_uncommitted(&mut notes, j, "made aside");
-                    }
-                }
-            }));
-            if run.is_err() {
-                notes.note("descriptor bytes aside: the helper panicked (batch cut short)", String::new);
-            }
-            let mut jobs = batch.jobs;
-            let n = jobs.len() as u64;
-            jobs.clear();
+    umem::helper::spawn("vkback-desc", move || loop {
+        let batch = {
             let mut s = lock(&h2);
-            s.notes.add(notes);
-            s.busy.0 += t0.elapsed().as_nanos() as u64;
-            s.busy.1 += n;
-            s.spare.push(jobs);
-            s.done += 1;
-            h2.1.notify_all();
-        })
-        .ok()?;
-    Some(h)
+            loop {
+                if let Some(b) = s.queue.pop_front() {
+                    break b;
+                }
+                s = h2.1.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let mut notes = Notes::default();
+        let ctx = &batch.ctx;
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for j in &batch.jobs {
+                if ctx.run(j, batch.mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
+                    note_uncommitted(&mut notes, j, "made aside");
+                }
+            }
+        }));
+        if run.is_err() {
+            notes.note("descriptor bytes aside: the helper panicked (batch cut short)", String::new);
+        }
+        let mut jobs = batch.jobs;
+        let n = jobs.len() as u64;
+        jobs.clear();
+        let mut s = lock(&h2);
+        s.notes.add(notes);
+        s.busy.0 += t0.elapsed().as_nanos() as u64;
+        s.busy.1 += n;
+        s.spare.push(jobs);
+        s.done += 1;
+        h2.1.notify_all();
+    });
+    h
 }
 
 impl VulkanBackend {
@@ -765,7 +760,7 @@ impl VulkanBackend {
                 self.pf_add("aside: the submission thread's wait for them (not the renderer's time)", std::time::Duration::from_micros(busy.1));
             }
         }
-        if !(self.direct && self.batch) || self.aside.borrow().failed {
+        if !(self.direct && self.batch) {
             return;
         }
         // (Made now: the join runs collected jobs with it.)
@@ -778,21 +773,11 @@ impl VulkanBackend {
     fn aside_hand_off(&mut self) {
         {
             let mut a = self.aside.borrow_mut();
-            if !a.collecting || a.jobs.is_empty() || a.helper.is_some() {
-                drop(a);
-                self.aside_send();
-                return;
+            if a.collecting && !a.jobs.is_empty() && a.helper.is_none() {
+                a.helper = Some(start_helper());
             }
-            a.helper = start_helper();
-            if a.helper.is_some() {
-                drop(a);
-                self.aside_send();
-                return;
-            }
-            a.failed = true;
         }
-        self.note("descriptor bytes aside: no helper thread (made on the renderer)", String::new);
-        self.aside_join();
+        self.aside_send();
     }
 
     /// What is collected goes to the helper as a batch; later writes are collected behind it

@@ -145,7 +145,7 @@ impl Lookback {
         // Oldest first: the slot after the last written one.
         let order: Vec<(usize, u64)> = (0..FRAMES).map(|i| (self.next + i) % FRAMES).map(|k| (k, self.slots[k])).filter(|&(_, p)| p != 0).collect();
         let buf = self.buf.clone();
-        let started = std::thread::Builder::new().name("vkback-lookback".into()).spawn(move || {
+        umem::helper::spawn("vkback-lookback", move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let mut bytes = Vec::with_capacity(order.len() * SLOT as usize);
             for &(k, _) in &order {
@@ -160,10 +160,6 @@ impl Lookback {
                 Err(e) => format!("vkback lookback: ERROR mark {n}: {e}"),
             });
         });
-        if started.is_err() {
-            FROZEN.store(false, Release);
-            log(&format!("vkback lookback: ERROR mark {n}: the dump thread did not start"));
-        }
     }
 }
 

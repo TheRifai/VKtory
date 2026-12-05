@@ -72,7 +72,7 @@ pub(crate) fn start() {
         set_ranges(&parse_ranges(v));
         let Ok(base) = crate::envc!("VKB_LIVE_SHOT") else { return };
         let path = std::path::PathBuf::from(base).with_extension("watch");
-        let spawned = std::thread::Builder::new().name("vkb-watch-arm".into()).spawn(move || loop {
+        umem::helper::spawn("vkb-watch-arm", move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let _ = std::fs::remove_file(&path);
@@ -85,9 +85,6 @@ pub(crate) fn start() {
             }
             eprintln!("[watch] armed from {}: ranges {:x?}, per-op frames {frames}", path.display(), ranges);
         });
-        if let Err(e) = spawned {
-            eprintln!("[watch] the arming thread did not start: {e}");
-        }
     });
 }
 

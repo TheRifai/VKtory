@@ -40,7 +40,7 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
     static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let _ = std::thread::Builder::new().name("vkback-containers".into()).spawn(move || {
+        umem::helper::spawn("vkback-containers", move || {
             while let Ok(j) = rx.recv() {
                 // A panic in one job must not end the thread: every later shader's container
                 // would never be known and its pipelines would wait for good (xlate.rs).

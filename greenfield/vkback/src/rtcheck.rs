@@ -129,11 +129,7 @@ fn shared() -> Option<&'static Shared> {
         .get_or_init(|| {
             let path = crate::envc!("VKB_RTCHECK").ok()?;
             let (tx, rx) = sync_channel(1 << 16);
-            let spawned = std::thread::Builder::new().name("vkb-rtcheck".into()).spawn(move || run(rx, path));
-            if let Err(e) = spawned {
-                eprintln!("[rtcheck] the checker thread did not start: {e}");
-                return None;
-            }
+            umem::helper::spawn("vkb-rtcheck", move || run(rx, path));
             Some(Shared { tx, dropped: AtomicU64::new(0), frame: AtomicU64::new(0), heads: Mutex::new(Arc::new(vec![])) })
         })
         .as_ref()

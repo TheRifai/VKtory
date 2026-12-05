@@ -302,7 +302,7 @@ impl Presenter {
             p.cb = d.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p.pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
             p.recreate(d)?;
             if d.present_wait && crate::lat::on() {
-                p.shown = shown(ash::khr::present_wait::Device::new(&d.instance, &d.dev), p.out.clone());
+                p.shown = Some(shown(ash::khr::present_wait::Device::new(&d.instance, &d.dev), p.out.clone()));
             }
             Ok(p)
         }
@@ -1040,24 +1040,21 @@ struct Shown {
 /// distribution (tools/frec/frames.py) is read from these. Off the title, renderer, submission and
 /// present paths (rule 31): it only waits and appends a trace line. A swapchain is destroyed only once
 /// it waits for none (`settle`).
-fn shown(pw: ash::khr::present_wait::Device, out: Arc<(Mutex<Out>, Condvar)>) -> Option<std::sync::mpsc::Sender<Shown>> {
+fn shown(pw: ash::khr::present_wait::Device, out: Arc<(Mutex<Out>, Condvar)>) -> std::sync::mpsc::Sender<Shown> {
     let (tx, rx) = std::sync::mpsc::channel::<Shown>();
-    std::thread::Builder::new()
-        .name("vkback-shown".into())
-        .spawn(move || {
-            while let Ok(s) = rx.recv() {
-                // A second is far past any refresh: a present not shown by then is reported, not waited for.
-                let r = unsafe { pw.wait_for_present(s.swapchain, s.id, 1_000_000_000) };
-                let t = crate::lat::now_ns();
-                match r {
-                    Ok(()) => crate::lat::ev_at(t, "onscreen", s.id, t.saturating_sub(s.at) / 1000),
-                    Err(e) => crate::lat::ev_at(t, "shownerr", s.id, e.as_raw().unsigned_abs() as u64),
-                }
-                let mut g = lock_out(&out.0);
-                g.waiting -= 1;
-                out.1.notify_all();
+    umem::helper::spawn("vkback-shown", move || {
+        while let Ok(s) = rx.recv() {
+            // A second is far past any refresh: a present not shown by then is reported, not waited for.
+            let r = unsafe { pw.wait_for_present(s.swapchain, s.id, 1_000_000_000) };
+            let t = crate::lat::now_ns();
+            match r {
+                Ok(()) => crate::lat::ev_at(t, "onscreen", s.id, t.saturating_sub(s.at) / 1000),
+                Err(e) => crate::lat::ev_at(t, "shownerr", s.id, e.as_raw().unsigned_abs() as u64),
             }
-        })
-        .ok()?;
-    Some(tx)
+            let mut g = lock_out(&out.0);
+            g.waiting -= 1;
+            out.1.notify_all();
+        }
+    });
+    tx
 }

@@ -60,15 +60,12 @@ fn flush_locked(g: &mut Vec<u8>) {
     let tx = TX.get_or_init(|| {
         let path = std::env::var_os("VKB_LAT")?;
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        std::thread::Builder::new()
-            .name("vkback-lat".into())
-            .spawn(move || {
-                let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
-                while let Ok(b) = rx.recv() {
-                    let _ = f.write_all(&b);
-                }
-            })
-            .ok()?;
+        umem::helper::spawn("vkback-lat", move || {
+            let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+            while let Ok(b) = rx.recv() {
+                let _ = f.write_all(&b);
+            }
+        });
         Some(Mutex::new(tx))
     });
     if let Some(tx) = tx {

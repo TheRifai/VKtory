@@ -345,7 +345,7 @@ impl Memory {
         let o = self.order();
         if o.sender.get().is_some() { return; }
         let weak = std::sync::Arc::downgrade(self);
-        let t = std::thread::Builder::new().name("umem-binds".into()).spawn(move || loop {
+        let h = crate::helper::spawn("umem-binds", move || loop {
             {
                 let Some(m) = weak.upgrade() else { return };
                 let o = m.order();
@@ -365,10 +365,8 @@ impl Memory {
             // Woken by `mark_dirty`; the timeout only bounds a missed wake-up.
             std::thread::park_timeout(std::time::Duration::from_millis(20));
         });
-        match t {
-            Ok(h) => { let _ = o.sender.set(h.thread().clone()); self.log("umem: bind sender thread started"); }
-            Err(e) => self.log(&format!("umem: bind sender thread not started ({e}): binds go out with the submissions")),
-        }
+        let _ = o.sender.set(h.thread().clone());
+        self.log("umem: bind sender thread started");
     }
 
     /// The renderer's timeline: binds wait for it (at `reader_submitted`) before they change pages.

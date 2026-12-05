@@ -429,16 +429,13 @@ impl Writer {
             first_error: OnceLock::new(),
         });
         let w2 = w.clone();
-        let spawned = std::thread::Builder::new().name("vkback-shaderdb".into()).spawn(move || {
+        umem::helper::spawn("vkback-shaderdb", move || {
             loop {
                 let batch = w2.take();
                 // A panic in one batch must not end the thread: every later write would be lost.
                 crate::xlate::guarded("shader database write", || w2.write_batch(&batch, tr.as_deref(), source.as_deref(), &done));
             }
         });
-        if let Err(e) = spawned {
-            w.error(&format!("no thread for the shader database writer: {e}"));
-        }
         w
     }
 

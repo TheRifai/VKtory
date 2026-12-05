@@ -226,7 +226,7 @@ impl VulkanBackend {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)> = Default::default();
         let (dev, queue, timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone());
-        let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
+        umem::helper::spawn("vkback-submit", move || {
             while let Ok(first) = rx.recv() {
                 let mut jobs = vec![first];
                 while let Ok(j) = rx.try_recv() {
@@ -297,12 +297,7 @@ impl VulkanBackend {
                 st.1.notify_all();
             }
         });
-        match spawned {
-            Ok(_) => self.submitter = Some(Submitter { tx, state }),
-            // Deliberate fallback: submissions stay on the renderer (one per Execute), slower
-            // but correct.
-            Err(e) => self.note("no submission thread (submits stay on the renderer)", || e.to_string()),
-        }
+        self.submitter = Some(Submitter { tx, state });
     }
 
     /// Runs `f` on the queue after everything submitted so far: on the submission thread when there

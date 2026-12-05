@@ -6,6 +6,8 @@
 //! (the caller's detail: raw words, hash, queue, frame; plus the call site and thread), every hit
 //! is counted, and [`summary`] gives the counts for the renderer's stats line, so nothing is
 //! silent. [`invariant`] is the same for our own bookkeeping (rule 32c).
+//! [`stop`] is for our own setup that cannot run as built (a helper thread that did not start,
+//! `helper.rs`): it always ends the process, the same way a strict abort does.
 //!
 //! `VKB_STRICT=1` turns every hit into an abort: the line and a stack go to stderr (the run's
 //! log.txt) and to the warn sink (vk.log), then the process is killed. A strict abort is a finding
@@ -70,23 +72,34 @@ fn report(tag: &str, kind: &str, detail: impl FnOnce() -> String, at: &'static L
     let th = std::thread::current();
     let line = format!("{tag} {kind}: {} [at {}:{}, thread {}, hit {n}{}]", detail(), at.file(), at.line(), th.name().unwrap_or("?"), if n == FULL { "; later hits of this kind are counted only" } else { "" });
     if strict {
-        abort(&line);
+        abort("VKB_STRICT abort", &line);
     }
     crate::warn(&line);
     n
 }
 
-/// `VKB_STRICT=1`: the line plus a stack, then the end of the process.
-fn abort(line: &str) {
+/// Our own setup cannot run as built (a helper thread that did not start): the end of the process,
+/// with or without `VKB_STRICT`. There is no degraded second path for it (AGENTS.md rule 33).
+#[track_caller]
+pub fn stop(what: &str, detail: impl FnOnce() -> String) -> ! {
+    let at = Location::caller();
+    let line = format!("ERROR stop {what}: {} [at {}:{}, thread {}]", detail(), at.file(), at.line(), std::thread::current().name().unwrap_or("?"));
+    abort("VKtory stop", &line);
+    // Only a test's hook returns from `abort`.
+    panic!("{line}");
+}
+
+/// `VKB_STRICT=1` (and [`stop`]): the line plus a stack, then the end of the process.
+fn abort(why: &str, line: &str) {
     let bt = std::backtrace::Backtrace::force_capture();
-    let text = format!("VKB_STRICT abort: {line}\nstack:\n{bt}");
+    let text = format!("{why}: {line}\nstack:\n{bt}");
     if let Some(f) = *ON_STRICT.lock().unwrap_or_else(|e| e.into_inner()) {
         f(&text);
         return;
     }
     // stderr first and in place: it is the run's log.txt and needs no thread.
     eprintln!("{text}");
-    crate::warn(&format!("VKB_STRICT abort: {line} (stack in log.txt)"));
+    crate::warn(&format!("{why}: {line} (stack in log.txt)"));
     // Give the log writer thread a moment to put the line into vk.log.
     std::thread::sleep(std::time::Duration::from_millis(300));
     // SIGKILL, not abort(): under Wine a SIGABRT on a thread of the unix library goes into Wine's
@@ -143,7 +156,7 @@ mod tests {
             *SEEN.lock().unwrap() = t.to_owned();
         }
         *ON_STRICT.lock().unwrap() = Some(hook);
-        abort("ERROR rule32 test: words [7]");
+        abort("VKB_STRICT abort", "ERROR rule32 test: words [7]");
         let s = SEEN.lock().unwrap().clone();
         assert!(s.starts_with("VKB_STRICT abort: ERROR rule32 test: words [7]") && s.contains("stack:"), "{s}");
     }

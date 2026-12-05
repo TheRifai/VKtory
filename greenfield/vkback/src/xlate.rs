@@ -117,7 +117,7 @@ fn pool() -> &'static Pool {
         let p: &'static Pool = Box::leak(Box::new(Pool { q: Default::default(), queued: Default::default(), done: Default::default() }));
         let n = 4;
         for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("vkback-xlate{i}")).spawn(move || loop {
+            umem::helper::spawn(format!("vkback-xlate{i}"), move || loop {
                 let (key, job) = {
                     let mut g = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
                     loop {

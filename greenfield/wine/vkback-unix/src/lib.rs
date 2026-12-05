@@ -346,7 +346,7 @@ fn log_line(s: &str) {
     static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<String>>> = std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let _ = std::thread::Builder::new().name("vkback-log".into()).spawn(move || {
+        umem::helper::spawn("vkback-log", move || {
             use std::io::Write;
             let mut file = std::env::var_os("VKB_LIVE_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
             while let Ok(line) = rx.recv() {
@@ -458,11 +458,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         }));
         let dev = live.be.d.dev.clone();
         let timeline = live.be.timeline();
-        if let Err(e) = std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)) {
-            log_line(&format!("vkback live: renderer did not start: no timeline watcher: {e}"));
-            STOPPED.store(true, Relaxed);
-            return;
-        }
+        umem::helper::spawn("vkback-fences", move || watcher(dev, timeline));
         log_line("vkback live: the title's fences are answered from the timeline");
     }
     log_line(&format!("vkback live: renderer up on {} (events from the title follow)", live.be.d.name));
@@ -471,11 +467,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     let (dtx, drx) = std::sync::mpsc::channel::<vkback::live::Decoded>();
     let (btx, brx) = std::sync::mpsc::channel::<vkback::live::Decoded>();
     let Some(dec) = live.take_decoder() else { return };
-    if let Err(e) = std::thread::Builder::new().name("vkback-decode".into()).spawn(move || decoder(dec, rx, dtx, brx)) {
-        log_line(&format!("vkback live: renderer did not start: no thread for the list stage: {e}"));
-        STOPPED.store(true, Relaxed);
-        return;
-    }
+    umem::helper::spawn("vkback-decode", move || decoder(dec, rx, dtx, brx));
     loop {
         // A queue held behind a page-mapping copy goes on once it is mapped, also while no event
         // comes (vkback maporder.rs): an idle tick every 2 ms.
@@ -567,7 +559,7 @@ extern "C" fn live_events(args: *mut c_void) -> i32 {
         let mut tx = LIVE_TX.lock().unwrap_or_else(|p| p.into_inner());
         if tx.is_none() {
             let (t, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new().name("vkback-live".into()).spawn(move || renderer(rx)).ok();
+            umem::helper::spawn("vkback-live", move || renderer(rx));
             *tx = Some(t);
         }
         QUEUED.fetch_add(data.len() as u64, Relaxed);

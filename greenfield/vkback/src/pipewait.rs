@@ -402,7 +402,7 @@ impl VulkanBackend {
             self.pcache_saved = (Instant::now(), n);
             if let Some(path) = self.pcache_path.clone().filter(|_| self.pcache_off.is_none()) {
                 let (dev, cache) = (self.d.dev.clone(), self.pcache);
-                let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
+                umem::helper::spawn("vkback-pcache", move || {
                     let _ = pipejob::save_cache(&dev, cache, &path);
                 });
             }
