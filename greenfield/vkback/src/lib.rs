@@ -177,6 +177,10 @@ struct Img {
     /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as victory-gpu's host
     /// copies (resource.rs `base_level`, `Made::base`). 0 for every other image.
     base: u32,
+    /// The title's texture is console-linear and has more than one level (`TextureInfo::tiling`),
+    /// taken once when the image is made: the mip-linear view count (`write_slot`) reads it at every
+    /// view write, where asking the texture provider cost ~1.2 ms a present in the house (#152's counter).
+    linear_mips: bool,
 }
 
 impl Img {
@@ -3333,7 +3337,7 @@ impl Backend for VulkanBackend {
             if let Some(t) = self.twins.remove(&(id, p)) {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
-                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0 }, views, "depth twin destroyed while descriptors show it");
+                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, linear_mips: false }, views, "depth twin destroyed while descriptors show it");
                 self.inflight_temps.push((self.serial + 1, vec![t.buf]));
             }
         }
