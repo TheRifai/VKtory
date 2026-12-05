@@ -247,9 +247,9 @@ impl VulkanBackend {
         if self.watch.is_some() || crate::envc!("VKB_WATCH_SHADER").is_ok() {
             self.slot_dbg.insert(index, format!("{:?}", view.to_owned()).chars().take(400).collect());
         }
-        if index >= self.cfg.heap_slots {
+        if index >= crate::layout::HEAP_SLOTS {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
-            return Exit::Final("the slot's index is past the backend's descriptor array (cfg.heap_slots), whatever its words");
+            return Exit::Final("the slot's index is past the backend's descriptor array (layout::HEAP_SLOTS), whatever its words");
         }
         match view {
             ViewRef::Constant { address, size } => {

@@ -114,8 +114,6 @@ pub struct Config {
     pub shaders: Vec<(String, String)>,
     /// Resources whose host.bin content must NOT be uploaded (reference outputs).
     pub skip_upload: HashSet<u64>,
-    /// Entries per bindless array in set 0.
-    pub heap_slots: u32,
     /// Title address of each memory heap object (for placed resources).
     pub heap_addrs: HashMap<u64, u64>,
 }
@@ -670,10 +668,9 @@ impl VulkanBackend {
         let host_path = cfg.capture.join("host.bin");
         // Live (no capture): no host.bin, the index is empty.
         let host = if host_path.exists() { hostbin::index(&host_path).map_err(|e| format!("host.bin: {e}"))? } else { HostIndex { packed: false, textures: vec![] } };
-        let n = cfg.heap_slots;
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
-            let layout = layout::make(&d, n)?;
+            let layout = layout::make(&d)?;
             let [l0, _] = layout.sets;
             let dbx = ash::ext::descriptor_buffer::Device::new(&d.instance, &d.dev);
             let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
@@ -797,7 +794,8 @@ impl VulkanBackend {
                 sentinel: None,
                 buffers: HashMap::new(),
                 view_addr: Default::default(),
-                mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
+                // Right above the title's slots; below the raw twins (`layout::HEAP_SLOTS`'s assert).
+                mem_base: layout::HEAP_SLOTS,
                 rec: listrec::ListRec::new(),
                 pstate: Default::default(),
                 last_vb_slots: Default::default(),
@@ -1072,7 +1070,7 @@ impl VulkanBackend {
     fn queue_desc(&mut self, binding: u32, index: u32, blob: &[u8]) {
         // Past the binding's slots the bytes would land in the next binding or past the buffer:
         // not written, counted (desccheck.rs).
-        if !desccheck::check_slot(binding, index, layout::desc_counts(self.cfg.heap_slots)[binding as usize]) {
+        if !desccheck::check_slot(binding, index, layout::DESC_COUNTS[binding as usize]) {
             return;
         }
         self.aside_mark_desc(binding, index);
@@ -1106,7 +1104,7 @@ impl VulkanBackend {
     /// Every descriptor starts as a null descriptor (robustness2) so a read of a slot the replay never wrote returns 0
     /// instead of faulting the GPU; samplers start as a default sampler.
     fn null_fill(&mut self) -> Result<(), String> {
-        let counts = layout::desc_counts(self.cfg.heap_slots);
+        let counts = layout::DESC_COUNTS;
         for (b, &cnt) in counts.iter().enumerate() {
             let blob = if b < 2 { self.img_blob(b as u32, vk::ImageView::null()) } else { self.buf_blob(b as u32, 0, 0, vk::Format::UNDEFINED) };
             self.null_blobs[b] = blob;

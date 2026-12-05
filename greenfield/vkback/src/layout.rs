@@ -14,36 +14,33 @@ pub struct Layout {
     pub pipe: vk::PipelineLayout,
 }
 
-/// Slots per resource-descriptor binding (set 0, bindings 0-6) for `heap_slots`: the layout, the null
-/// fill and the slot-range check (desccheck.rs) all read it.
+/// Slots per resource-descriptor binding (set 0, bindings 0-6): the layout, the null fill and the
+/// slot-range check (desccheck.rs) all read it.
 ///
-/// The typed bindings are addressed by the title's slot (`0..heap_slots`); bindings 4/5 also hold
-/// the raw twins at `index + RAW_TWIN`. A slot census on the house scene (a contributor-side
+/// The typed bindings are addressed by the title's slot (`0..HEAP_SLOTS`); bindings 4/5 also hold
+/// the flat views above them (`flatviews.rs`, from `HEAP_SLOTS` on) and the raw twins at
+/// `index + RAW_TWIN`. A slot census on the house scene (a contributor-side
 /// diagnostic of PR #34, not in the tree) reached the last slot of every binding, so the arrays are
 /// sized to exactly those ranges. The old fixed 2^21/2^22
 /// counts declared 20,971,520 descriptors against the device's 8,388,606
 /// (`VkPipelineLayoutCreateInfo-descriptorType-03018` and friends), and the storage-buffer pair
 /// alone was 2 over.
-pub(crate) fn desc_counts(heap_slots: u32) -> [u32; 7] {
-    let typed = heap_slots;
-    let twin = typed + crate::RAW_TWIN; // heap_slots <= RAW_TWIN (`make`)
+pub(crate) const DESC_COUNTS: [u32; 7] = {
+    let (typed, twin) = (HEAP_SLOTS, HEAP_SLOTS + crate::RAW_TWIN);
     [typed, typed, typed, typed, twin, twin, typed]
-}
+};
 
-/// The heap's view slots: the title's 1,245,184 (both console versions). The run and the tools (vk-xlcost,
-/// vk-mutprobe) all take it from here.
+/// The heap's view slots: the title's 1,245,184 (both console versions). The run, the layout and the
+/// tools (vk-xlcost, vk-mutprobe) all take it from here; a larger shader-visible heap from the title
+/// is a loud error (`live.rs`, at the heap's creation).
 pub const HEAP_SLOTS: u32 = 1_245_184;
-const _: () = assert!(HEAP_SLOTS > 0 && HEAP_SLOTS <= crate::RAW_TWIN, "the typed slots of bindings 4/5 must stay below the raw twins");
+const _: () = assert!(
+    HEAP_SLOTS > 0 && HEAP_SLOTS + crate::flatviews::SLOTS <= crate::RAW_TWIN,
+    "the typed slots and the flat views above them in bindings 4/5 must stay below the raw twins"
+);
 
-/// Makes the layout for a heap of `heap_slots` view slots.
-pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
-    if heap_slots == 0 || heap_slots > crate::RAW_TWIN {
-        return Err(format!(
-            "{heap_slots} out of range 1..={} (deliberately unhandled: 0 is an empty layout, above RAW_TWIN \
-             the typed slots of bindings 4/5 overlap the raw twins)",
-            crate::RAW_TWIN
-        ));
-    }
+/// Makes the layout for the heap's `HEAP_SLOTS` view slots.
+pub fn make(d: &Dev) -> Result<Layout, String> {
     let e = |x: vk::Result| format!("vulkan: {x}");
     let all = vk::ShaderStageFlags::ALL;
     let ty = [
@@ -55,7 +52,7 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         vk::DescriptorType::STORAGE_BUFFER,
         vk::DescriptorType::UNIFORM_BUFFER,
     ];
-    let counts = desc_counts(heap_slots);
+    let counts = DESC_COUNTS;
     let b0: Vec<_> = ty
         .iter()
         .enumerate()

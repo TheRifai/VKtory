@@ -192,7 +192,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
 fn main() -> Result<(), String> {
     let a = args()?;
     let d = Dev::new()?;
-    let layout = vkback::layout::make(&d, vkback::layout::HEAP_SLOTS)?;
+    let layout = vkback::layout::make(&d)?;
     let mut hashes: Vec<String> = std::fs::read_dir(a.dir.join("CS"))
         .map_err(|e| format!("{}: {e}", a.dir.display()))?
         .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".dxil").map(str::to_owned))
