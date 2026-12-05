@@ -30,8 +30,11 @@ fxceless (BC7 rotation in BCPack).
 
 ## Pieces taken from other GPL-3.0 projects
 
-- BCPack synthetic test cases (`crates/victory-formats/src/bcpack_goldens/`, 1,076 cases): from
-  Darner 150de10 via Valhalla-xmem fd91917 (GPL-3.0).
+- BCPack synthetic test cases (`crates/victory-formats/tests/bcpack_goldens/`, 1,076 cases): from
+  Mandy PR #2567 (GPL-3.0-or-later) by way of Darner 150de10 and Valhalla-xmem fd91917 (GPL-3.0);
+  expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.
+  The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
+  case set.
 
 ## Prior art read
 
