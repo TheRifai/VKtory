@@ -103,6 +103,15 @@
   `move_list_tags`), and `retire` counts objects freed while open lists may name them (stats line:
   "objects freed while open lists named them", must be 0). Tests: retire.rs, live/twinslots.rs (`flush_serial_`).
 
+## Also: hangs and stale texels from older RADV (2026-12-05)
+
+vkd3d-proton's workaround table (`libs/vkd3d/device_workarounds.c`) records two RADV bugs this code can reach:
+a scalar (SMEM) load of a NULL sparse page hangs the GPU on a bogus page fault instead of reading 0 (fixed in
+Mesa 26.2; umem's sparse title windows leave unmapped pages bound to nothing), and coherent images mishandled in
+the Vulkan memory model, MakeTexelVisible (fixed in 26.3.1). Neither bites on the reference system (26.3.1).
+vkback warns at start below 26.3.1 (`dev.rs` `MESA_MINIMUM`): read a hang report from an older driver with that
+in mind. Not seen in our runs; source: the vkd3d-proton table only.
+
 ## Same class, not covered by the arena rule (rule 21)
 
 Fresh memory reachable through slots: images with memory of their own (larger than a quarter block, or
