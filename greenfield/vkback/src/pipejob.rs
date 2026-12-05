@@ -595,9 +595,9 @@ fn remove_stale_temps(path: &std::path::Path) {
 
 /// Above this the saved cache is not loaded: a healthy cache of this title is ~100-300 MB. On 2026-11-27 the shared
 /// cache had grown to 2.46 GB (saves keep every loaded entry, and RGP runs added RADV's IR text to the entries), and
-/// every boot read all of it (docs/learnings/running-the-game.md, "RenderDoc live capture"). 1 GiB, not 512 MiB
-/// (2026-12-02): two translators' pipelines of this title were 477 MiB, and one step over the limit is every pipeline
-/// made again.
+/// every boot read all of it (docs/learnings/running-the-game.md, "RenderDoc live capture"). One translator version's
+/// pipelines are about 250-400 MB on the reference card, and the file keeps every version's entries until it is
+/// refused once and rewritten, so 1 GiB holds two to three versions; above the limit every pipeline is made again.
 pub const MAX_CACHE_BYTES: u64 = 1 << 30;
 
 /// Why the shared pipeline cache must be neither loaded nor saved in this process, if it must not:
