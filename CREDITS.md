@@ -28,6 +28,11 @@ Contributions taken in through pull requests to VIctory after the fork point inc
 (XTaskQueue ports), Mumogg (title memory range), Deliu Alexandru-Darius (cube-map denormals), and
 fxceless (BC7 rotation in BCPack).
 
+## Pieces taken from other GPL-3.0 projects
+
+- BCPack synthetic test cases (`crates/victory-formats/src/bcpack_goldens/`, 1,076 cases): from
+  Darner 150de10 via Valhalla-xmem fd91917 (GPL-3.0).
+
 ## Prior art read
 
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL

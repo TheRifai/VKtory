@@ -1180,6 +1180,10 @@ fn bc6<'a>(
 }
 
 #[cfg(test)]
+#[path = "bcpack_goldens.rs"]
+mod goldens;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn the_supplied_tables_parse() {
