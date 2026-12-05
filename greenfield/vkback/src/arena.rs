@@ -90,26 +90,23 @@ struct Maker {
 }
 
 impl Maker {
-    fn start(dev: &ash::Device) -> Option<Maker> {
+    fn start(dev: &ash::Device) -> Maker {
         let (ask, asked) = std::sync::mpsc::channel::<u32>();
         let (done, made) = std::sync::mpsc::channel();
         let dev = dev.clone();
-        let thread = std::thread::Builder::new()
-            .name("vkback-arena".into())
-            .spawn(move || {
-                for ty in asked {
-                    let _tag = umem::memreport::tag("vkback arena block");
-                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }.ok();
-                    if done.send((ty, m)).is_err() {
-                        if let Some(m) = m {
-                            unsafe { dev.free_memory(m, None) };
-                        }
-                        return;
+        let thread = umem::helper::spawn("vkback-arena", move || {
+            for ty in asked {
+                let _tag = umem::memreport::tag("vkback arena block");
+                let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }.ok();
+                if done.send((ty, m)).is_err() {
+                    if let Some(m) = m {
+                        unsafe { dev.free_memory(m, None) };
                     }
+                    return;
                 }
-            })
-            .ok()?;
-        Some(Maker { ask, made, thread: Some(thread) })
+            }
+        });
+        Maker { ask, made, thread: Some(thread) }
     }
 }
 
@@ -287,15 +284,10 @@ impl Arena {
         // The next block, asked of the maker while this one still has room.
         let room: u64 = self.blocks.iter().filter(|b| b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
         if spare.is_none() && room < block() / 2 && !self.pending.contains(&ty) {
-            if self.maker.is_none() {
-                self.maker = Maker::start(dev);
-            }
-            match &self.maker {
-                Some(mk) if mk.ask.send(ty).is_ok() => self.pending.push(ty),
-                // No thread (spawn failed): made here, as before the maker.
-                _ => {
-                    self.new_block(dev, ty, next);
-                }
+            let mk = self.maker.get_or_insert_with(|| Maker::start(dev));
+            match mk.ask.send(ty) {
+                Ok(()) => self.pending.push(ty),
+                Err(_) => umem::loud::stop("a helper thread is gone", || "vkback-arena (the block maker)".into()),
             }
         }
         Got::Piece(m, off, piece)

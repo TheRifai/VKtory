@@ -38,7 +38,7 @@ impl Triggers {
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(base) = base {
             let (b, s) = (bits.clone(), stop.clone());
-            if let Err(e) = std::thread::Builder::new().name("vkback-triggers".into()).spawn(move || {
+            umem::helper::spawn("vkback-triggers", move || {
                 while !s.load(Ordering::Relaxed) {
                     let mut seen = 0u32;
                     for (i, ext) in EXTENSIONS.iter().enumerate() {
@@ -51,9 +51,7 @@ impl Triggers {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-            }) {
-                eprintln!("vkback live: no trigger polling thread ({e}); debug trigger files are not seen");
-            }
+            });
         }
         Self { bits, stop }
     }

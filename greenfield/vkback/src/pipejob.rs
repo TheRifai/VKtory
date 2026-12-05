@@ -488,7 +488,7 @@ impl Workers {
         let done: Arc<(Mutex<Vec<Done>>, Condvar)> = Arc::default();
         for i in 0..all {
             let (dev, queue, done) = (dev.clone(), queue.clone(), done.clone());
-            let _ = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
+            umem::helper::spawn(format!("vkback-pipe{i}"), move || {
                 loop {
                     let job = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());

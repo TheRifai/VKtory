@@ -153,10 +153,7 @@ pub(super) fn base() -> Option<&'static Path> {
     BASE.get_or_init(|| {
         let b = std::env::var_os("VKB_LIVE_SHOT").map(PathBuf::from)?;
         let r = b.clone();
-        let started = std::thread::Builder::new().name("vkback-shotreq".into()).spawn(move || poll(&r));
-        if let Err(e) = started {
-            log(&format!("vkback shot: ERROR the request thread could not start ({e}); no .req/.src shots this run"));
-        }
+        umem::helper::spawn("vkback-shotreq", move || poll(&r));
         Some(b)
     })
     .as_deref()
@@ -233,21 +230,16 @@ pub(super) fn src_failed() {
 
 /// Hands a copy whose fence was seen done to `vkback-shot` (a channel send: the presenter never waits).
 pub(super) fn done(t: Taken) {
-    static TX: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Taken>>>> = OnceLock::new();
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Taken>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Taken>();
         let (ftx, frx) = std::sync::mpsc::sync_channel::<File>(FILE_QUEUE);
-        let io = std::thread::Builder::new().name("vkback-shotio".into()).spawn(move || write_files(frx));
-        let cv = std::thread::Builder::new().name("vkback-shot".into()).spawn(move || convert(rx, ftx));
-        (io.is_ok() && cv.is_ok()).then(|| Mutex::new(tx))
+        umem::helper::spawn("vkback-shotio", move || write_files(frx));
+        umem::helper::spawn("vkback-shot", move || convert(rx, ftx));
+        Mutex::new(tx)
     });
-    match tx {
-        Some(tx) => {
-            if let Err(e) = tx.lock().unwrap_or_else(|p| p.into_inner()).send(t) {
-                give_up(e.0, "the converter thread is gone");
-            }
-        }
-        None => give_up(t, "the writer threads could not start"),
+    if let Err(e) = tx.lock().unwrap_or_else(|p| p.into_inner()).send(t) {
+        give_up(e.0, "the converter thread is gone");
     }
 }
 

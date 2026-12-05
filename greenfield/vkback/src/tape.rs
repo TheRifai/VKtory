@@ -246,8 +246,6 @@ pub struct Tape {
     /// Whether the current list's command buffers are virtual (set at its start, `taping`).
     pub list_taping: Cell<bool>,
     workers: RefCell<Vec<(std::sync::mpsc::Sender<Arc<Batch>>, std::thread::JoinHandle<()>)>>,
-    /// Replays on the renderer when no worker thread could be started (deliberate fallback).
-    fallback: RefCell<Option<WorkerState>>,
     /// Batches handed to the workers whose command buffers are not submitted yet (`flush_held`).
     pub pending: RefCell<Vec<Arc<Batch>>>,
     /// Command buffers whose replay failed (submitted without them), since the last ask.
@@ -261,7 +259,7 @@ pub struct Tape {
 
 impl Tape {
     pub fn new(f: Fns, pool: vk::CommandPool, family: u32) -> Tape {
-        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
+        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), workers: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
     }
 
     fn push(&self, cb: vk::CommandBuffer, op: Op) {
@@ -312,18 +310,15 @@ impl Tape {
             let (tx, rx) = std::sync::mpsc::channel::<Arc<Batch>>();
             let (f, family, failed) = (self.f.clone(), self.family, self.failed.clone());
             let k = w.len();
-            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &rx, &failed)) {
-                Ok(h) => w.push((tx, h)),
-                Err(_) => break,
-            }
+            let h = umem::helper::spawn(format!("vkback-rec{k}"), move || worker(&f, family, timeline, &rx, &failed));
+            w.push((tx, h));
         }
-        // Every worker of the current count takes tapes from the batch until none is left.
-        let sent = w.iter().take(want.min(n)).filter(|(tx, _)| tx.send(b.clone()).is_ok()).count();
-        if sent == 0 {
-            let mut fb = self.fallback.borrow_mut();
-            let st = fb.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, self.family), free: vec![], inflight: Default::default() });
-            st.retire(&self.f, timeline);
-            st.run(&b, &self.failed, |t, st| st.record(&self.f, t));
+        // Every worker of the current count takes tapes from the batch until none is left. A worker
+        // ends only when its sender is dropped (`shutdown`), so a failed send is a worker that died.
+        for (k, (tx, _)) in w.iter().take(want.min(n)).enumerate() {
+            if tx.send(b.clone()).is_err() {
+                umem::loud::stop("a helper thread is gone", || format!("vkback-rec{k} (a recording worker)"));
+            }
         }
         Some(b)
     }
@@ -340,9 +335,6 @@ impl Tape {
         for (tx, h) in self.workers.borrow_mut().drain(..) {
             drop(tx);
             let _ = h.join();
-        }
-        if let Some(st) = self.fallback.borrow_mut().take() {
-            unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
         }
     }
 }

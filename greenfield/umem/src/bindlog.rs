@@ -50,7 +50,7 @@ fn open(path: Option<std::ffi::OsString>) -> Option<Log> {
     let path = path?;
     let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
     let (tx, rx) = sync_channel::<Vec<u8>>(QUEUE);
-    std::thread::Builder::new().name("umem-bindlog".into()).spawn(move || writer(file, rx)).ok()?;
+    crate::helper::spawn("umem-bindlog", move || writer(file, rx));
     #[cfg(test)]
     SPAWNED.fetch_add(1, Relaxed);
     Some(Log { tx, dropped: AtomicU64::new(0) })

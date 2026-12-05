@@ -11,6 +11,7 @@ mod driver;
 mod freelist;
 pub mod lookup;
 mod bindlog;
+pub mod helper;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
 pub use bindlog::{dropped as bindlog_dropped, line as bindlog_line, on as bindlog_on};
 pub use device::choose_device;

@@ -285,6 +285,27 @@ fn list_commands_go_through_the_tape() {
     assert!(failures.is_empty(), "direct vkCmd calls:\n  {}", failures.join("\n  "));
 }
 
+/// Helper threads start through `umem::helper::spawn`, which stops the run when one cannot start
+/// (rule 33: no degraded second path). Before it, about twenty sites each handled a failed start
+/// their own way: dropped silently (the renderer itself), a slower path on the renderer, or a log
+/// line and a run without the thread. Fails on any other thread start in greenfield code the game runs.
+#[test]
+fn helper_threads_start_through_umem_helper() {
+    let mut failures = vec![];
+    for (rel, text) in sources() {
+        // The PE side (crates/, apps/) does not link umem; its threads are not covered yet.
+        if !rel.starts_with("greenfield/") || rel == "greenfield/umem/src/helper.rs" || rel.contains("/src/bin/") || rel.contains("/tools/") {
+            continue;
+        }
+        for (i, l) in non_test(&rel, &text).iter().enumerate() {
+            if l.contains("thread::Builder::new()") || l.contains("thread::spawn(") {
+                failures.push(format!("{rel}:{}: a thread started past umem::helper::spawn", i + 1));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "thread starts:\n  {}", failures.join("\n  "));
+}
+
 /// The unix calls' codes have one definition, greenfield/wine/codes.rs, which both sides include
 /// (rule 3). victory-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
 /// codes.rs (2026-11-29): the copy would have sent OP_STATS to OP_GPU_COPY. Fails on a

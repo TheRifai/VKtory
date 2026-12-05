@@ -193,11 +193,11 @@ enum Msg {
     Tex(std::path::PathBuf, Arc<Big>, u64, u64),
 }
 
-fn writer() -> Option<&'static SyncSender<Msg>> {
-    static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
+fn writer() -> &'static SyncSender<Msg> {
+    static TX: OnceLock<SyncSender<Msg>> = OnceLock::new();
     TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(QUEUE);
-        let t = std::thread::Builder::new().name("vkback-tlcap".into()).spawn(move || {
+        umem::helper::spawn("vkback-tlcap", move || {
             use std::io::Write;
             let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
             for m in rx {
@@ -226,15 +226,14 @@ fn writer() -> Option<&'static SyncSender<Msg>> {
                 }
             }
         });
-        t.is_ok().then_some(tx)
+        tx
     })
-    .as_ref()
 }
 
 fn send(m: Msg) {
-    match writer().map(|tx| tx.try_send(m)) {
-        Some(Ok(())) => {}
-        Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
+    match writer().try_send(m) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             DROPPED.fetch_add(1, Relaxed);
         }
     }
@@ -722,7 +721,7 @@ impl VulkanBackend {
         }
         entries.rotate_left((slot + 1) % STAGE_FRAMES);
         let dir = dir.to_path_buf();
-        let t = std::thread::Builder::new().name("vkback-tlstage".into()).spawn(move || {
+        umem::helper::spawn("vkback-tlstage", move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let mut bytes: Vec<u8> = vec![];
             let mut txt = format!("# present image format WxH layers bpp offset length (into tlstage-mark{n}.bin); images left out past {STAGE_BYTES} bytes a frame so far {left_out}\n");
@@ -739,9 +738,6 @@ impl VulkanBackend {
                 crate::hotkey::log(&format!("vkback tlcap: ERROR stage dump of mark {n}: {e}"));
             }
         });
-        if t.is_err() {
-            STAGE_FROZEN.store(false, Relaxed);
-        }
     }
 
     /// The open run of target-less draws ends: the after-copies of its images.
