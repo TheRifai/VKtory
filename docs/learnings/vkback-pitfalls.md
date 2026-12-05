@@ -19,6 +19,8 @@ noted). Status is *solid* unless marked.
 - **Live staged buffer copies:** Vulkan forbids overlapping destination regions in one
   `vkCmdCopyBuffer`; staged writes to a shared destination must be resolved to disjoint regions
   while preserving last-write-wins semantics. See the finding below.
+- **CPU reads of title memory** go through `read_self`, `peek_small` or umem `read_backing`, never a raw pointer
+  after a `locate_span` check: GPU-only pages fault (2026-12-05, below).
 - The builder-check lesson (mirror `of_builder`, fail open) is at the end; vkback now takes
   victory-gpu's own decision per pipeline (211d763f, live-bridge.md).
 
@@ -33,6 +35,21 @@ noted). Status is *solid* unless marked.
   nested overlap, last-write-wins bytes, and the unchanged non-overlap path. An ignored GPU test
   uploaded real bytes and checked readback after the production resolver and one Vulkan copy;
   it passed on RADV with `VK_LAYER_KHRONOS_validation` enabled and reported no validation errors.
+
+## Title memory the CPU may not read (2026-12-05)
+
+- **`locate_span` (or `locate`) being `Some` does not mean the CPU may read the address.** It says the GPU has the
+  bytes. A pool view in the title's GPU-only view spaces (console protection 0x800, umem `pool_view_gpu_only`,
+  boat30.md "C2") is bound for the GPU with nothing mapped for the CPU. texcheck's in-place pass read the title
+  side through a raw pointer after that check and faulted on the first byte of such a texture (SEGV_ACCERR on
+  `vkback-live`, three city and boat cores on 4177940 and 7ac1ed5). It now copies the title
+  side on the GPU (`texcheck_inplace_start`). Our own CPU reads of title memory go through `selfread::read_self`,
+  `peek_small` or umem `read_backing`, which fail with an error instead of a signal. *Solid* (cores and code read).
+- **A fault on one of vkback's own threads leaves no Windows trace.** They are plain Rust threads without a Wine
+  TEB; Wine's `segv_handler` takes the signal and faults again on the NULL TEB, so there is no exception, no
+  crash report from the PE side, and `coredumpctl` names only ntdll frames (`save_context`, `segv_handler`). The
+  original fault is in the kernel's signal frame (CR2, si_code) one frame below. A run that ends by its timeout
+  (exit 124) can hide such a core: check `coredumpctl list --since <run start>`. *Solid* (gdb on the cores).
 
 ## Push constants and user data
 
