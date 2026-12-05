@@ -147,8 +147,11 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+const INCREMENTS: [u32; 4] = [32, 16, 128, 128];
+
+/// [`INCREMENTS`] of heap type `kind`.
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    INCREMENTS.get(kind as usize).copied()
 }
 
 /// Device method.
@@ -567,6 +570,21 @@ pub(crate) extern "system" fn create_heap(
         crate::record::noted(start);
     }
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // The heap sync reads a placed shader-visible heap by watch page and leaves a record that
+    // crosses a page end to the page of its first byte (`sync_heaps`): a write to its second page
+    // only would go unseen. A page holds whole records from a start on a record; where the title
+    // placed it is its data, so another start is an error, not repaired.
+    if placed && visible && let Some(step) = increment(desc.kind).filter(|&step| !start.is_multiple_of(u64::from(step))) {
+        static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::error!(
+                "ERROR rule32 a placed shader-visible descriptor heap does not start on a record: start {start:#x}, \
+                 record {step} bytes, {} records, type {} [at {}:{}, hit {n}]",
+                desc.count, desc.kind, file!(), line!()
+            );
+        }
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,

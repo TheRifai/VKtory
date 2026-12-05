@@ -749,6 +749,12 @@ to translate or compile new shaders are exempt and reported separately.
   completes, with a counted timeout. Prior art: XCL `hle/d3d12x/cpu_writes.rs` (per-queue fence, writes applied in
   submission order; without it a title there hung after its second frame). Re-implement with umem's timeline, not
   their D3D12 shape (issue #72). Seen on: 541713298 (main, read).
+- **Guarded, never fired:** "a placed shader-visible descriptor heap does not start on a record"
+  (`descriptor.rs` `create_heap`): the title placed a shader-visible view or sampler heap at an address that is
+  not a multiple of the record size. The heap sync reads such heaps by watch page and leaves a record that crosses
+  a page end to the page of its first byte, so a write to the second page only would go unseen. The start is the
+  title's data, so it is reported, not repaired. A const assert in `descriptor/sync.rs` checks our side (a watch
+  page holds whole records). If it ever fires: make the sync read a record that crosses a page end from both pages.
 - **Start:** `greenfield/umem/src/loud.rs`, `crates/victory-hle/src/loud.rs`, `crates/victory-hle/src/modules/xmem.rs`;
   `docs/learnings/loud-fail.md`.
 
