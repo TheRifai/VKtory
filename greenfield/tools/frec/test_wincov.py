@@ -48,6 +48,15 @@ def make_run(root, name, upto, start=-3.0, lost=(), freeze=None, marker=True, to
     return d
 
 
+def put_log(d, lat_newer_by, name='log.txt', parent=False):
+    """A game log in run `d` (or its parent) whose mtime is `lat_newer_by` s before lat.txt's."""
+    lat = os.stat(os.path.join(d, 'lat.txt')).st_mtime
+    p = os.path.join(os.path.dirname(d) if parent else d, name)
+    with open(p, 'w') as f: f.write('log\n')
+    os.utime(p, (lat - lat_newer_by, lat - lat_newer_by))
+    return p
+
+
 class Coverage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.root = self.tmp.name
@@ -114,6 +123,43 @@ class Coverage(unittest.TestCase):
         self.assertIn('window coverage: 0 %', wincov.line(c))
 
 
+class LatTimeCheck(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_log(self):
+        d = make_run(self.root, 'r', 152)
+        self.assertIsNone(wincov.lat_age(d))
+        self.assertIn('no log to compare', wincov.time_line(None))
+        self.assertFalse(wincov.lat_copied(None))
+
+    def test_the_folder_the_run_wrote(self):
+        d = make_run(self.root, 'r', 152)
+        put_log(d, 0.5); put_log(d, -0.1, 'vk.log')   # the newest log counts: vk.log, 0.1 s after lat.txt
+        x, name = wincov.lat_age(d)
+        self.assertAlmostEqual(x, -0.1, delta=0.01); self.assertEqual(name, 'vk.log')
+        self.assertEqual(wincov.time_line((x, name)), 'lat.txt time check: lat.txt is 0.1 s older than vk.log')
+        self.assertFalse(wincov.lat_copied((x, name)))
+
+    def test_a_later_copy(self):
+        d = make_run(self.root, 'r', 152); put_log(d, 9.0)
+        age = wincov.lat_age(d)
+        self.assertAlmostEqual(age[0], 9.0, delta=0.01)
+        self.assertEqual(wincov.time_line(age), 'lat.txt time check: lat.txt is 9.0 s newer than log.txt')
+        self.assertTrue(wincov.lat_copied(age))
+
+    def test_log_in_the_parent_folder(self):
+        d = make_run(self.root, 'r', 152); put_log(d, 120.0, 'vk.log', parent=True)
+        self.assertEqual(wincov.lat_age(d)[1], os.path.join('..', 'vk.log'))
+        self.assertTrue(wincov.lat_copied(wincov.lat_age(d)))
+
+    def test_slack(self):
+        self.assertFalse(wincov.lat_copied((2.0, 'log.txt'))); self.assertTrue(wincov.lat_copied((2.1, 'log.txt')))
+
+
 class SpanCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.root = self.tmp.name
@@ -154,6 +200,18 @@ class SpanCheck(unittest.TestCase):
         code, out = self.main(0, 150, a1, b1)
         self.assertEqual(code, 1); self.assertIn('no world marker', out)
 
+    def test_late_copy_refused(self):
+        a1 = make_run(self.root, 'a1', 152); put_log(a1, 0.3)
+        b1 = make_run(self.root, 'b1', 152); put_log(b1, 14.0, 'vk.log')
+        code, out = self.main(0, 150, a1, b1)
+        self.assertEqual(code, 1, out)
+        self.assertIn('lat.txt time check: lat.txt is 14.0 s newer than vk.log', out)
+        self.assertIn('b1: lat.txt is 14.0 s newer than vk.log (more than 2 s): a later copy', out)
+        self.assertNotIn('a1: lat.txt is', out)
+        # A single run is checked too.
+        self.assertEqual(self.main(0, 150, b1)[0], 1)
+        self.assertEqual(self.main(0, 150, a1)[0], 0)
+
     def test_missing_run_folder(self):
         code, out = self.main(0, 150, os.path.join(self.root, 'nothing'))
         self.assertEqual(code, 2); self.assertIn('cannot read', out)
@@ -174,6 +232,28 @@ class FramesPrintsTheLine(unittest.TestCase):
             self.assertEqual(len(cov), 1, r.stdout)
             self.assertIn('presents lost in the trace: 60', cov[0])
             self.assertEqual(cov[0], wincov.line(wincov.run_coverage(d, 0.0, 150.0)))
+            self.assertEqual(lines[-1], wincov.time_line(None))
+            self.assertNotIn('WARNING', r.stdout + r.stderr)
+
+    def frames(self, d):
+        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'frames.py'), d, '0', '150', '--no-perf', '-n', '0'],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def test_frames_py_warns_on_a_late_copy_and_still_measures(self):
+        with tempfile.TemporaryDirectory() as root:
+            d = make_run(root, 'copy', 152); put_log(d, 0.2)
+            ok = self.frames(d)
+            self.assertIn('lat.txt time check: lat.txt is 0.2 s newer than log.txt', ok.stdout.splitlines())
+            self.assertNotIn('WARNING', ok.stdout + ok.stderr)
+            put_log(d, 30.0)
+            r = self.frames(d)
+            lines = r.stdout.splitlines()
+            self.assertEqual(lines[:-2], ok.stdout.splitlines()[:-1])   # the same output before the check and warning
+            self.assertEqual(lines[-2], 'lat.txt time check: lat.txt is 30.0 s newer than log.txt')
+            self.assertTrue(lines[-1].startswith('WARNING: lat.txt is 30.0 s newer than log.txt: it is a later copy'))
+            self.assertIn('WARNING: lat.txt is 30.0 s newer', r.stderr)
 
 
 if __name__ == '__main__':

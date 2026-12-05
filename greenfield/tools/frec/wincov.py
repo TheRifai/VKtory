@@ -17,16 +17,21 @@ autopress.txt, as frames.py; without that marker world 0 is the trace's first ev
   - unreadable lines: lines of lat.txt cut off (the game was killed while the trace was written) or without a
     leading timestamp and kind (counted; wincov.py skips them).
 coverage % = (covered span - gaps with lost presents) / window length.
+lat.txt time check: world 0 is anchored on lat.txt's file time, so lat.txt must not be newer than the run's newest
+log.txt / vk.log (in the run folder or its parent) by more than 2 s; a later copy shifts the window by the difference,
+and a shift under ~35 s still shows 100 % coverage (the trace starts 32-47 s before world entry).
 
-The refusal (several runs): their covered spans start or end more than --tol seconds apart (default 2: the world
+The refusal (one run or several): their covered spans start or end more than --tol seconds apart (default 2: the world
 marker has 1 s steps), a run covers under --min-pct of the window (default 99), lost more than --max-lost presents
-in it (default 0), or has no world marker. frames.py prints the same coverage line for its own window."""
+in it (default 0), has no world marker, or its lat.txt is more than 2 s newer than its logs. frames.py prints the
+same two lines for its own window (a WARNING instead of the refusal)."""
 import os
 import re
 import sys
 import time
 
 GAP_MS = 1000.0
+LAT_SLACK = 2.0   # s lat.txt may be newer than the run's newest log (the trace writer flushes within ~1 s)
 
 
 def world_ns(d):
@@ -125,18 +130,54 @@ def line(c, gap_ms=GAP_MS):
     return s
 
 
+def lat_age(d):
+    """(seconds lat.txt's mtime is after the newest of log.txt / vk.log in run `d` or its parent, that log's name),
+    None without such a log. world_ns anchors world 0 on lat.txt's mtime; the game writes its logs until it exits,
+    so a lat.txt much newer than them is a copy, and its world window is shifted by the difference. Coverage alone
+    does not show shifts under ~35 s: the trace starts 32-47 s before world entry, so a shifted window is still full."""
+    lat = os.stat(os.path.join(d, 'lat.txt')).st_mtime
+    logs = []
+    for folder in (d, os.path.dirname(os.path.abspath(d))):
+        for name in ('log.txt', 'vk.log'):
+            p_ = os.path.join(folder, name)
+            if os.path.isfile(p_): logs.append((os.stat(p_).st_mtime, os.path.relpath(p_, d)))
+    if not logs:
+        return None
+    mt, name = max(logs)
+    return lat - mt, name
+
+
+def time_line(age):
+    """The lat.txt time check line (`age`: lat_age's result)."""
+    if age is None:
+        return 'lat.txt time check: no log to compare (no log.txt or vk.log in the run folder or its parent)'
+    x, name = age
+    return f'lat.txt time check: lat.txt is {x:.1f} s newer than {name}' if x >= 0 else \
+        f'lat.txt time check: lat.txt is {-x:.1f} s older than {name}'
+
+
+def lat_copied(age):
+    """True when lat.txt is more than LAT_SLACK s newer than the run's newest log: a later copy, window shifted."""
+    return age is not None and age[0] > LAT_SLACK
+
+
 def run_coverage(d, a, b, gap_ms=GAP_MS):
     world = world_ns(d)
     pres, first, bad = read_presents(d)
     if first is None:
         raise ValueError(f'{d}: no events in lat.txt')
-    return coverage(pres, world if world is not None else first, a, b, gap_ms, bad, world is not None)
+    c = coverage(pres, world if world is not None else first, a, b, gap_ms, bad, world is not None)
+    c['latage'] = lat_age(d)
+    return c
 
 
 def compare(covs, tol=2.0, min_pct=99.0, max_lost=0):
     """Reasons [str] the runs {name: coverage} do not compare; empty when they do."""
     why = []
     for n, c in covs.items():
+        if lat_copied(c.get('latage')):
+            why.append(f"{n}: lat.txt is {c['latage'][0]:.1f} s newer than {c['latage'][1]} (more than {LAT_SLACK:g} s): "
+                       f"a later copy, its world window is shifted by about that much; measure in the folder the run wrote")
         if not c['marker']: why.append(f'{n}: no world marker in autorun.txt/autopress.txt, its world seconds are not the others\'')
         if c['start'] is None: why.append(f'{n}: no frames in the window'); continue
         if c['pct'] < min_pct: why.append(f"{n}: covers {c['pct']:.1f} % of the window, under {min_pct:g} %")
@@ -168,9 +209,10 @@ def main(argv):
         except (OSError, ValueError) as e:
             print(f'wincov.py: cannot read {d}: {e}', file=sys.stderr); return 2
         print(f'{d}: {line(covs[d], opt["gap"])}')
+        print(f'{d}: {time_line(covs[d]["latage"])}')
     why = compare(covs, opt['tol'], opt['pct'], opt['lost'])
     if why:
-        print('REFUSED: these runs do not cover the same stretch of the game, so their numbers do not compare:')
+        print('REFUSED: these runs do not measure the same stretch of the game, so their numbers do not compare:')
         for w_ in why: print('  - ' + w_)
         return 1
     print(f'OK: {len(covs)} runs cover the same span of world {lo:g}..{hi:g} s (within {opt["tol"]:g} s)')

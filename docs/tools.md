@@ -439,11 +439,15 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   Before comparing arms: `python3 -I greenfield/tools/frec/wincov.py <from_s> <to_s> <run>... [--tol 2]
   [--min-pct 99] [--max-lost 0] [--gap-ms 1000]`. Exit 0 = the runs compare; 1 = refused, with the reasons (spans
   start or end more than `--tol` s apart, a run under `--min-pct` of the window, presents lost in the trace, no world
-  marker); 2 = a run folder cannot be read.
+  marker, lat.txt more than 2 s newer than the run's logs); 2 = a run folder cannot be read.
+- **lat.txt time check:** both print `lat.txt time check: lat.txt is X s newer than log.txt` (the newest log.txt /
+  vk.log in the run folder or its parent; `no log to compare` without one). Over 2 s, lat.txt is a later copy and
+  world 0, taken from its file time, is shifted by about X s: frames.py prints a WARNING (numbers still printed),
+  wincov.py refuses. Coverage alone misses such shifts under ~35 s (the trace starts 32-47 s before world entry).
 - **Where:** `greenfield/tools/frec/wincov.py` (also frames.py's world anchor), tests `test_wincov.py`.
 - **Cost:** one pass over lat.txt per run (seconds). **Limits:** lost rows are seen only as missing present numbers
   (vkback numbers every present); world 0 comes from lat.txt's mtime, so a copied or touched lat.txt shifts the
-  window (it then shows as frames starting late).
+  window; the time check catches it only when the run's logs were not copied or touched with it.
 
 ### Save points
 - `tools/save.sh backup|restore|add|list`: named copies of the title's save folder in the prefix

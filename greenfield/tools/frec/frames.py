@@ -399,6 +399,12 @@ if rm:
         v = sorted((st[b_] - st[a_]) / 1e6 for st in full)
         if v: print(f'   {what:42s} {v[len(v)//2]:7.2f} {v[int(.9*len(v))]:7.2f} {v[int(.99*len(v))]:7.2f} {v[-1]:7.2f} {sum(v):9.0f}')
 print(wincov.line(wincov.coverage(pres, world, A, None if B_OPEN else B, GAP_MS, bad, MARKER), GAP_MS))
+LAT_AGE = wincov.lat_age(D)
+print(wincov.time_line(LAT_AGE))
+if wincov.lat_copied(LAT_AGE):
+    w_ = (f'WARNING: lat.txt is {LAT_AGE[0]:.1f} s newer than {LAT_AGE[1]}: it is a later copy and world 0 (taken from its '
+          f'file time) is shifted by about that much; the numbers above are for a shifted window. Measure in the folder the run wrote.')
+    print(w_); print(w_, file=sys.stderr)
 slt = [s for s, _ in slow]
 for x in sorted(frames, key=lambda x: -x['f'])[:N]:
     fr = x['fr']
