@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""frames.py <run-dir> [from_s to_s] [-m min_ms] [-n N] [-l labels] [--no-perf] [--require-world]: the frame flight recorder's reader (AGENTS.md
+"""frames.py <run-dir> [from_s to_s] [-m min_ms] [-n N] [-l labels] [--no-perf] [--require-world] [--gap-ms MS]: the frame flight recorder's reader (AGENTS.md
 rule 33 catalog: tools.md "Frame flight recorder"). Grown from <scratch>/spikes/frames.py (stream-spikes).
 
 A frame = the stretch between two renderer 'present' events of the lat trace (the title's Present calls as vkback
@@ -18,55 +18,34 @@ the N (20) slowest frames with their cause class and evidence. Classes (largest 
   gpu, render:<group> (pipeline, texture/stream, slots/descriptors, submit/present, other), title:<sub>
   (heap-sync, io, title-cpu, title-blocked; title-cpu from sched.txt's presenting title thread (frec ttid), the PE's
 GetThreadTimes moved in 10 ms ticks under Wine)."""
-import sys, os, re, time, bisect, subprocess, collections
+import sys, os, re, bisect, subprocess, collections
+
+sys.dont_write_bytecode = True  # no __pycache__ next to the script
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I leaves the script's folder out
+import wincov   # noqa: E402  (window coverage: world entry, present gaps, lost rows; also the A/B span check)
 
 a = sys.argv[1:]
-MIN = 33.3; N = 20; PERF = True; LABELS = 25
+MIN = 33.3; N = 20; PERF = True; LABELS = 25; GAP_MS = wincov.GAP_MS
 if '-m' in a: i = a.index('-m'); MIN = float(a[i + 1]); del a[i:i + 2]
 if '-n' in a: i = a.index('-n'); N = int(a[i + 1]); del a[i:i + 2]
 if '--no-perf' in a: a.remove('--no-perf'); PERF = False
 REQUIRE_WORLD = '--require-world' in a
 if REQUIRE_WORLD: a.remove('--require-world')
 if '-l' in a: i = a.index('-l'); LABELS = int(a[i + 1]); del a[i:i + 2]
+if '--gap-ms' in a: i = a.index('--gap-ms'); GAP_MS = float(a[i + 1]); del a[i:i + 2]
 D = a[0]; A = float(a[1]) if len(a) > 1 else 0.0; B = float(a[2]) if len(a) > 2 else 1e9
+B_OPEN = len(a) <= 2
 
-def mono_anchor():
-    """Wall minus CLOCK_MONOTONIC of the run (not of now: a reboot since the run resets the monotonic clock):
-    lat.txt's last event time against the file's mtime (the writer flushes within ~a second)."""
-    p_ = os.path.join(D, 'lat.txt'); last = None
-    with open(p_, 'rb') as f:
-        f.seek(0, 2); f.seek(max(0, f.tell() - 65536))
-        for l in f.read().split(b'\n'):
-            q = l.split(None, 1)
-            if q and q[0].isdigit(): last = int(q[0])
-    return os.stat(p_).st_mtime - last / 1e9 if last else time.time() - time.clock_gettime(time.CLOCK_MONOTONIC)
-
-
-off_w = mono_anchor()
-world = None
-for log in ('autorun.txt', 'autopress.txt'):
-    path = os.path.join(D, log)
-    if not os.path.isfile(path):
-        continue
-    mt = os.stat(path).st_mtime
-    d = time.localtime(mt)
-    with open(path) as marker:
-        for line in marker:
-            m = re.search(r'in the world at (\d+):(\d+):(\d+)', line)
-            if m:
-                w_ = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, int(m[1]), int(m[2]), int(m[3]), 0, 0, -1))
-                if w_ > mt + 60: w_ -= 86400  # the run crossed midnight
-                world = (w_ - off_w) * 1e9
-                break
-    if world is not None:
-        break
+world = wincov.world_ns(D)
+MARKER = world is not None
 if REQUIRE_WORLD and world is None:
     sys.exit('frames.py: no world-entry marker in autorun.txt or autopress.txt')
 
 # --- lat trace -----------------------------------------------------------------------------------------------
-ev = []; slow = []; period = 10000; labels = {}; frec = {}; frec_t = {}
+ev = []; slow = []; period = 10000; labels = {}; frec = {}; frec_t = {}; bad = 0
 for l in open(os.path.join(D, 'lat.txt'), errors='replace'):
     p = l.split(None, 3)
+    if wincov.unreadable(l, p): bad += 1
     if len(p) < 3: continue
     k = p[1]
     if k == 'slowbatch': slow.append((int(p[0]), l.split(' ', 2)[2].strip())); continue
@@ -419,6 +398,7 @@ if rm:
     for a_, b_, what in steps:
         v = sorted((st[b_] - st[a_]) / 1e6 for st in full)
         if v: print(f'   {what:42s} {v[len(v)//2]:7.2f} {v[int(.9*len(v))]:7.2f} {v[int(.99*len(v))]:7.2f} {v[-1]:7.2f} {sum(v):9.0f}')
+print(wincov.line(wincov.coverage(pres, world, A, None if B_OPEN else B, GAP_MS, bad, MARKER), GAP_MS))
 slt = [s for s, _ in slow]
 for x in sorted(frames, key=lambda x: -x['f'])[:N]:
     fr = x['fr']

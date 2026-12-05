@@ -74,17 +74,21 @@ jobs:
         working-directory: greenfield/vkback/translate
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Every test suite runs through tools/testcount/testcount.py: the suite's command from
+      # tools/testcount/counts.toml, then a failure when a test binary ran fewer tests than its floor there
+      # (a test that silently stopped running: compiled out, renamed out of a filter, its binary not run).
       # xtask's tests include the asset policy (repository_passes_policy) and lint_tables_match.
       - name: Tests, root workspace
         run: |
-          cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked
-          # victory-gpu's native lib tests: a cfg(windows) item left on shared code broke their build unseen (c3fe670).
-          cargo test -p victory-gpu --lib --locked
+          python3 -I tools/testcount/testcount.py run root
+          python3 -I tools/testcount/testcount.py run gpu-lib
       - name: Tests, greenfield
-        working-directory: greenfield
         run: |
-          cargo test -p umem -p frame -p vkback --lib --locked
-          cargo test -p vkback --test policy --locked
+          python3 -I tools/testcount/testcount.py run greenfield
+          python3 -I tools/testcount/testcount.py run policy
       - name: Tests, X11 events
-        working-directory: greenfield
-        run: xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real_events_decode -- --ignored --exact
+        run: python3 -I tools/testcount/testcount.py run x11
+      - name: Tests, tool scripts
+        run: |
+          python3 -I tools/testcount/test_testcount.py
+          python3 -I greenfield/tools/frec/test_wincov.py
