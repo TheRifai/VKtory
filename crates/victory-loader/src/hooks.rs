@@ -69,11 +69,17 @@ const ALLOC_LOCK: usize = 0x76b8e70;
 const ALLOC_TAKE: usize = 0x4b40;
 const ALLOC_DROP: usize = 0x4d9dab0;
 
-/// `VICTORY_ALLOC_LOCK=1` (A/B, default off until the boat-load and soak gates pass; read once).
-/// Owner: the boat-load hang and crash 2 (T90, research/forks-s3-linux-vulkan-20261206.md A1).
+/// `VICTORY_ALLOC_LOCK=1` (A/B, default off until the boat-load and soak gates pass; read once;
+/// `0` or `1`, anything else stops the start).
+/// Owner: the boat-load hang (a worker stuck at title+0xad522d) and the -1 link crash
+/// (title+0x2626911); VIctory-xmem issue #142.
 /// Reason: off/on runs measure the fix. Default on, then remove the switch, once the gates pass.
 fn alloc_lock_wanted() -> bool {
-    std::env::var("VICTORY_ALLOC_LOCK").is_ok_and(|v| v.trim() == "1")
+    match std::env::var("VICTORY_ALLOC_LOCK").as_deref() {
+        Err(_) | Ok("0") => false,
+        Ok("1") => true,
+        Ok(v) => panic!("VICTORY_ALLOC_LOCK={v}: 0 or 1"),
+    }
 }
 
 /// The stub the allocator's call goes to: takes the lock, calls `+0xbc0380` with the caller's
