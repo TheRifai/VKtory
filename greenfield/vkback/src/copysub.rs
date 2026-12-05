@@ -104,44 +104,50 @@ pub(crate) fn footprint_len(format: u32, width: u32, height: u32, depth: u32, ro
 impl VulkanBackend {
     /// One image-to-image region: vkCmdCopyImage, or through a buffer when it pairs a depth or stencil
     /// plane with a colour image, or two different depth formats (`ds_colour_copy`); a pair of unequal
-    /// texels is not copied (counted).
-    pub(crate) fn copy_image_region(&mut self, cb: vk::CommandBuffer, s: &crate::Img, d: &crate::Img, r: vk::ImageCopy) {
+    /// texels is not copied (counted). True when the copy was recorded: only then did the GPU write
+    /// `d` (the caller's `copy_wrote`).
+    pub(crate) fn copy_image_region(&mut self, cb: vk::CommandBuffer, s: &crate::Img, d: &crate::Img, r: vk::ImageCopy) -> bool {
         if s.depth == d.depth {
             if !s.depth || s.fmt == d.fmt {
                 unsafe { self.vk.cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[r]) };
-                return;
+                return true;
             }
             // Different depth formats (D32S8 -> D32): not size-compatible for vkCmdCopyImage. The
             // depth plane has the same texel size; go through a buffer as the depth-colour pairs do.
-            match (plane_texel_bytes(s.fmt, r.src_subresource.aspect_mask), plane_texel_bytes(d.fmt, r.dst_subresource.aspect_mask)) {
+            return match (plane_texel_bytes(s.fmt, r.src_subresource.aspect_mask), plane_texel_bytes(d.fmt, r.dst_subresource.aspect_mask)) {
                 (Some(a), Some(b)) if a == b => self.ds_colour_copy(cb, s.image, d.image, r, a),
                 // 16-bit with 32-bit depth: D3D12 copies only within one format family, and vkback makes no D24
                 // (fmt.rs maps D24S8 to D32S8). Deliberately unhandled (rule 33): a title bug or a wrong image format of ours.
-                (a, b) => self.fail("depth copy of unequal plane texels (deliberately unhandled, not copied)", || format!("{:?} {a:?} -> {:?} {b:?}", s.fmt, d.fmt)),
-            }
-            return;
+                (a, b) => {
+                    self.fail("depth copy of unequal plane texels (deliberately unhandled, not copied)", || format!("{:?} {a:?} -> {:?} {b:?}", s.fmt, d.fmt));
+                    false
+                }
+            };
         }
         match ds_colour_pair(s.fmt, r.src_subresource.aspect_mask, s.bpp, d.fmt, r.dst_subresource.aspect_mask, d.bpp) {
             Ok(bytes) => self.ds_colour_copy(cb, s.image, d.image, r, bytes),
-            Err(e) => self.note("depth-colour copy of unequal texels (not copied)", || e),
+            Err(e) => {
+                self.note("depth-colour copy of unequal texels (not copied)", || e);
+                false
+            }
         }
     }
 
-    /// The regions of one image copy, each through [`copy_image_region`].
-    pub(crate) fn copy_image_regions(&mut self, cb: vk::CommandBuffer, s: &crate::Img, d: &crate::Img, regions: &[vk::ImageCopy]) {
-        for &r in regions { self.copy_image_region(cb, s, d, r); }
+    /// The regions of one image copy, each through [`copy_image_region`]. True when any was recorded.
+    pub(crate) fn copy_image_regions(&mut self, cb: vk::CommandBuffer, s: &crate::Img, d: &crate::Img, regions: &[vk::ImageCopy]) -> bool {
+        regions.iter().fold(false, |any, &r| self.copy_image_region(cb, s, d, r) | any)
     }
 
     /// A copy of one region between a depth or stencil plane and a colour image (`ds_colour_pair`):
     /// through a buffer, in each image's own texel layout (vkd3d-proton copies these with
     /// maintenance8, which ash 0.38 does not have; its meta fallback renders them). The buffer is
-    /// freed once the list's batch is done (as a twin's, `inflight_temps`).
-    pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, region: vk::ImageCopy, bytes: u32) {
+    /// freed once the list's batch is done (as a twin's, `inflight_temps`). True when recorded.
+    pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, region: vk::ImageCopy, bytes: u32) -> bool {
         let e = region.extent;
         let size = (u64::from(e.width) * u64::from(e.height) * u64::from(e.depth.max(1)) * u64::from(bytes)).max(16);
         let Ok(buf) = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
             self.note("depth-colour copy: no buffer (not copied)", || format!("{size} bytes"));
-            return;
+            return false;
         };
         let to_buf = vk::BufferImageCopy::default().image_subresource(region.src_subresource).image_offset(region.src_offset).image_extent(e);
         let from_buf = vk::BufferImageCopy::default().image_subresource(region.dst_subresource).image_offset(region.dst_offset).image_extent(e);
@@ -153,6 +159,7 @@ impl VulkanBackend {
         }
         self.note("plane copy through a buffer", || format!("{:?} -> {:?} {}x{}x{}", region.src_subresource.aspect_mask, region.dst_subresource.aspect_mask, e.width, e.height, e.depth));
         self.inflight_temps.push((self.serial + 1, vec![buf]));
+        true
     }
 }
 
