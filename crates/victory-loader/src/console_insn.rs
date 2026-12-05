@@ -384,6 +384,14 @@ unsafe fn zero_through_fault(line: usize) -> bool {
     true
 }
 
+/// Whether `code`, where an illegal-instruction fault happened, begins with one of the
+/// replacements this module writes: the jump to a `clzero` loop's stub, the two waits' stand-ins
+/// ([`wait_patch`]) or the NOPs `clwb` becomes. None of them raises that fault itself, so a fault
+/// found there was raised by the instruction before another thread replaced it.
+fn replaced_already(code: &[u8]) -> bool {
+    matches!(code, [0xe9, ..] | [0x90, ..] | [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, ..])
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -412,7 +420,18 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Two threads faulted at one place: the other one replaced the instruction after this
+        // one faulted on it. Every replacement is written under `PATCHING`, so once the lock is
+        // ours the bytes are whole (the `clwb` NOPs are written one by one): look again then.
+        // What stands there is ours and runs on this CPU, so the thread goes back to it.
+        // Idea and test cases from ReVIctory 35c87fc (SovietBearz0r): about 2 runs in 50 ended
+        // with 0xc000001d while a world loaded.
+        drop(PATCHING.lock().unwrap_or_else(|e| e.into_inner()));
+        // SAFETY: the same `n` readable bytes, read again after the patch lock.
+        let now = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
+        return if replaced_already(now) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -580,6 +599,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_where_another_thread_replaced_the_instruction_is_told_apart() {
+        // The jump to a stub, the waits' stand-ins, clwb's NOPs.
+        assert!(replaced_already(&[0xe9, 0x2a, 0xea, 0x9c, 0xfa, 0x90]));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Monitorx).unwrap()));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Mwaitx).unwrap()));
+        assert!(replaced_already(&[0x90, 0x90, 0x90]));
+        // The instructions themselves, and anything else, are not.
+        assert!(!replaced_already(&[0x0f, 0x01, 0xfa]));
+        assert!(!replaced_already(&[0x0f, 0x0b]));
+        assert!(!replaced_already(&[0xf3, 0x0f, 0x1e, 0xfa]));
+        assert!(!replaced_already(&[]));
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {

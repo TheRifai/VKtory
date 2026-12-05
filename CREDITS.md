@@ -28,6 +28,12 @@ Contributions taken in through pull requests to VIctory after the fork point inc
 (XTaskQueue ports), Mumogg (title memory range), Deliu Alexandru-Darius (cube-map denormals), and
 fxceless (BC7 rotation in BCPack).
 
+## Pieces taken from other GPL-3.0 projects
+
+- Console-instruction race (two threads faulting on one console-only instruction):
+  `crates/victory-loader/src/console_insn.rs` `replaced_already`, idea and test cases from
+  ReVIctory 35c87fc by SovietBearz0r (GPL-3.0).
+
 ## Prior art read
 
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL
