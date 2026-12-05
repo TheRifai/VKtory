@@ -1,0 +1,59 @@
+# Test-count floors (tools/testcount/testcount.py): per suite, the command that runs it and the fewest tests each
+# test binary must run (passed + failed). Keys: "<binary> <source>" as cargo names them (testcount.py's docstring).
+# A floor is lowered only in the commit that removes the tests, with the reason; raise it when tests are added
+# (`testcount.py check` says "floor can be raised to N").
+#
+# The CI suites run the steps of .github/workflows/ci.yml (which calls `testcount.py run <suite>`).
+# The GPU suites need the card (run them under `tools/lock.sh gpu`).
+
+[root]
+dir = "."
+cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked"
+[root.floor]
+"victory_core src/lib.rs" = 13
+"victory_formats src/lib.rs" = 49
+"victory_shader src/lib.rs" = 242
+"xtask src/main.rs" = 6
+
+# victory-gpu's native lib tests: a cfg(windows) item left on shared code broke their build unseen (c3fe670).
+[gpu-lib]
+dir = "."
+cmd = "cargo test -p victory-gpu --lib --locked"
+[gpu-lib.floor]
+"victory_gpu src/lib.rs" = 54
+
+[greenfield]
+dir = "greenfield"
+cmd = "cargo test -p umem -p frame -p vkback --lib --locked"
+[greenfield.floor]
+"frame src/lib.rs" = 15
+"umem src/lib.rs" = 22
+"vkback src/lib.rs" = 184
+
+[policy]
+dir = "greenfield"
+cmd = "cargo test -p vkback --test policy --locked"
+[policy.floor]
+"policy tests/policy.rs" = 6
+
+# Needs an X server; CI runs it under Xvfb.
+[x11]
+dir = "greenfield"
+cmd = "xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real_events_decode -- --ignored --exact"
+[x11.floor]
+"vkback src/lib.rs" = 1
+
+# vkback's GPU tests (ignored without the card): every ignored lib test but the X11 one (x11 suite) and valdump's
+# (it reads a module named by VALDUMP_SPV and returns without one).
+[vkback-gpu]
+dir = "greenfield"
+cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump"
+[vkback-gpu.floor]
+"vkback src/lib.rs" = 11
+
+# The depth-twin GPU tests alone (gates for twin changes).
+[vkback-twinslots]
+dir = "greenfield"
+cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 live::twinslots"
+[vkback-twinslots.floor]
+"vkback src/lib.rs" = 7

@@ -383,6 +383,22 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   `vkGetDescriptorEXT` route is dumped, not dispatched (a half-written slot's buffer address is garbage and
   faults).
 
+## Tests
+
+### Test-count floors (testcount.py)
+- **Answers:** whether a test suite ran as many tests as it should. A test that stops running passes silently: a cfg
+  left on a module, a test renamed out of a gate's filter, a test binary not built, GPU tests compiled out on this
+  platform.
+- **Run:** `python3 -I tools/testcount/testcount.py run <suite> [--log FILE]` runs the suite's command from
+  `tools/testcount/counts.toml` and fails when a test binary ran (passed + failed) fewer tests than its floor;
+  `check <suite> <log>...` does the same on saved output, `count <log>...` prints the counts as floor lines, `list`
+  the suites. CI's suites: root, gpu-lib, greenfield, policy, x11 (ci.yml runs them so). GPU suites: vkback-gpu,
+  vkback-twinslots (under `tools/lock.sh gpu`). A suite may set `max_skipped` (the most lines saying "skipped",
+  with `--nocapture` in its command). Exit 0 ok, 1 a floor missed, the command's status when it failed, 2 usage.
+- **Where:** `tools/testcount/{testcount.py,counts.toml,test_testcount.py}`.
+- **Limits:** counts tests, not what they check: a test that returns early without its device counts as run (only
+  `max_skipped` sees the ones that say so). Lower a floor only in the commit that removes the tests, with the reason.
+
 ## Vulkan API misuse
 
 ### Vulkan validation run (AGENTS.md rule 35)
@@ -411,7 +427,27 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   `RUN_SECS` bounds the whole launch, including loading, and defaults to 360 seconds.
 - The run folder contains `lat.txt` and `report.txt`. A missing world marker or a trace
   that ends before the requested window is an error. For an A/B comparison, use the same
-  save and window for all runs and check the report for any fresh shader translation.
+  save and window for all runs and check the report for any fresh shader translation, then
+  check that the arms cover the same span (`wincov.py`, next entry).
+
+### Window coverage and the A/B span check (wincov.py)
+- **Answers:** how much of the world window a run's latency trace really covers, and whether the runs of an A/B
+  comparison cover the same stretch of the game. A 0..150 s window that held frames only for world 0..30 s still
+  printed a mean, p99 and fps.
+- **Run:** frames.py prints the line for its own window, after its summary block: `window coverage: X % of world
+  a..b s (frames from s to e s); gaps over 1000 ms: N (...); presents lost in the trace: N; unreadable lat lines: N`.
+  Before comparing arms: `python3 -I greenfield/tools/frec/wincov.py <from_s> <to_s> <run>... [--tol 2]
+  [--min-pct 99] [--max-lost 0] [--gap-ms 1000]`. Exit 0 = the runs compare; 1 = refused, with the reasons (spans
+  start or end more than `--tol` s apart, a run under `--min-pct` of the window, presents lost in the trace, no world
+  marker, lat.txt more than 2 s newer than the run's logs); 2 = a run folder cannot be read.
+- **lat.txt time check:** both print `lat.txt time check: lat.txt is X s newer than log.txt` (the newest log.txt /
+  vk.log in the run folder or its parent; `no log to compare` without one). Over 2 s, lat.txt is a later copy and
+  world 0, taken from its file time, is shifted by about X s: frames.py prints a WARNING (numbers still printed),
+  wincov.py refuses. Coverage alone misses such shifts under ~35 s (the trace starts 32-47 s before world entry).
+- **Where:** `greenfield/tools/frec/wincov.py` (also frames.py's world anchor), tests `test_wincov.py`.
+- **Cost:** one pass over lat.txt per run (seconds). **Limits:** lost rows are seen only as missing present numbers
+  (vkback numbers every present); world 0 comes from lat.txt's mtime, so a copied or touched lat.txt shifts the
+  window; the time check catches it only when the run's logs were not copied or touched with it.
 
 ### Save points
 - `tools/save.sh backup|restore|add|list`: named copies of the title's save folder in the prefix
