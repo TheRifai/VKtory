@@ -22,6 +22,10 @@
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
 #                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
 #                   shot event (a request made while one is open is dropped; the log warns).
+#   HANG_CATCH=1    start tools/hangcatch.sh beside autopress: on a load hang (no host line for 12 s while the
+#                   title still logs) it saves thread states, log tails and a winedbg backtrace to <run>/hang/ and
+#                   ends the run (see that file; HANG_CATCH_TEST=N, HANG_CATCH_WINEDBG=0); its lines: <run>/hangcatch.txt
+#   HANG_SCHED=1    also sample the title's threads with schedsamp.py (<run>/sched.txt)
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -116,6 +120,9 @@ world_at() {
 
 run() {
     [ "${AUTOPRESS:-1}" = 1 ] && { autopress > "$D/autopress.txt" 2>&1 & }
+    [ "${HANG_CATCH:-0}" = 1 ] && { "$VKTORY_ROOT/tools/hangcatch.sh" "$D" > "$D/hangcatch.txt" 2>&1 & }
+    # schedsamp.py finds this run's title by VICTORY_EXE=<run>/victory.exe in its environment (a marker only).
+    [ "${HANG_SCHED:-0}" = 1 ] && { export VICTORY_EXE=$D/victory.exe; python3 -I "$VKTORY_ROOT/greenfield/tools/frec/schedsamp.py" "$D" > "$D/schedsamp.txt" 2>&1 & }
     local rc=0
     if [ -n "${RUN_SECS:-}" ] && [ "$RUN_SECS" != 0 ]; then
         timeout "$RUN_SECS" "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" > "$D/log.txt" 2>&1 || rc=$?

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# hangcatch.sh <run dir>: the load-hang catcher, started by play.sh beside autopress when HANG_CATCH=1 (default off).
+# Read-only towards the title: it reads /proc and the run's logs, and (unless HANG_CATCH_WINEDBG=0) asks Proton's
+# winedbg for every thread's backtrace. Ruling: reviews/fable-gate1-point2-20261205.md, "Catcher spec".
+#
+# It arms once 3 "victory_gpu::host" lines (one a second while the title draws) are in log.txt. It fires once, when
+# no new host line has come for HANG_CATCH_SECS (default 12) s while log.txt still grows (the title's HLE threads
+# still log) and log.txt has no EXIT line. On firing it writes <run>/hang/:
+#   when.txt       the time and why it fired; "HANG" as its last line once the dump is complete
+#   proc-1.txt, proc-2.txt  per thread of the title process and the wineserver: tid, comm, stat, State, context
+#                  switches, wchan; taken 2 s apart (CPU time that moved = spinning, none = sleeping)
+#   lat-tail.txt   the last 200 lines of VKB_LAT's file;  vk-tail.txt  the last 100 lines of vk.log
+#   winedbg-procs.txt, winedbg-bt.txt  winedbg's process list, then attach, info thread, bt all, detach
+# Then it ends the run (wineserver -k), so a hung load does not use the rest of RUN_SECS.
+# HANG_CATCH_TEST=N: fire at world + N s on a healthy run (tests the dump; the run is NOT ended, so the test also
+# shows whether the title goes on after winedbg detaches). HANG_CATCH_WINEDBG=0: skip the winedbg step.
+set -uo pipefail
+. "$(dirname "$0")/lib.sh"
+D=$(realpath -- "${1:?run dir}")
+L=$D/log.txt H=$D/hang
+SECS=${HANG_CATCH_SECS:-12} TEST=${HANG_CATCH_TEST:-}
+WINE=$VKTORY_PROTON/files/bin/wine
+export WINEPREFIX=$VKTORY_PREFIX/pfx WINEFSYNC=1 WINEDEBUG=-all
+
+ended() { grep -aq 'EXIT [0-9]' "$L" 2>/dev/null; }
+hosts() { local n; n=$(grep -ac 'victory_gpu::host' "$L" 2>/dev/null) || true; echo "${n:-0}"; }
+# The title process of this run: the title exe on its command line and this run's vk.log in its environment.
+title_pids() {
+    local p
+    for p in /proc/[0-9]*; do
+        tr '\0' '\n' < "$p/cmdline" 2>/dev/null | grep -qF "$VKTORY_TITLE_EXE" || continue
+        tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qxF "VKB_LIVE_LOG=$D/vk.log" || continue
+        echo "${p#/proc/}"
+    done
+}
+threads() {
+    local p t
+    for p in $(title_pids) $(pgrep -x wineserver); do
+        echo "## pid $p: $(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-200)"
+        for t in /proc/"$p"/task/*; do
+            printf '%s %s | stat %s | %s | vol %s nonvol %s | wchan %s\n' "${t##*/}" \
+                "$(cat "$t/comm" 2>/dev/null)" "$(cut -d' ' -f3,14,15,39 "$t/stat" 2>/dev/null)" \
+                "$(grep -m1 '^State:' "$t/status" 2>/dev/null)" \
+                "$(awk '/^voluntary_ctxt/{print $2}' "$t/status" 2>/dev/null)" \
+                "$(awk '/^nonvoluntary_ctxt/{print $2}' "$t/status" 2>/dev/null)" "$(cat "$t/wchan" 2>/dev/null)"
+        done
+    done
+}
+
+dump() {
+    mkdir -p "$H"
+    echo "$(date '+%F %T') $1" > "$H/when.txt"
+    echo "hangcatch: firing at $(date +%T): $1"
+    threads > "$H/proc-1.txt" 2>&1
+    sleep 2
+    threads > "$H/proc-2.txt" 2>&1
+    [ -n "${VKB_LAT:-}" ] && tail -n 200 "$VKB_LAT" > "$H/lat-tail.txt" 2>&1
+    tail -n 100 "$D/vk.log" > "$H/vk-tail.txt" 2>&1
+    if [ "${HANG_CATCH_WINEDBG:-1}" != 0 ]; then
+        timeout 20 "$WINE" winedbg --command "info proc" > "$H/winedbg-procs.txt" 2>&1
+        local w
+        w=$(grep -aiF "$VKTORY_TITLE_EXE" "$H/winedbg-procs.txt" | grep -aoE '[0-9a-fA-F]{8}' | head -1)
+        if [ -n "$w" ]; then
+            printf 'attach 0x%s\ninfo thread\nbt all\ndetach\nquit\n' "$w" | timeout 45 "$WINE" winedbg > "$H/winedbg-bt.txt" 2>&1
+            echo "winedbg rc $? (title 0x$w)" >> "$H/when.txt"
+        else
+            echo "winedbg: the title is not in winedbg's process list" >> "$H/when.txt"
+        fi
+    fi
+    echo HANG >> "$H/when.txt"
+}
+
+armed=0 last=0 tlast=$(date +%s) tworld=
+while ! ended; do
+    sleep 1
+    now=$(date +%s) n=$(hosts)
+    [ "$n" -gt "$last" ] && { last=$n; tlast=$now; }
+    [ "$armed" = 0 ] && [ "$n" -ge 3 ] && { armed=1; echo "hangcatch: armed at $(date +%T) ($n host lines)"; }
+    if [ -n "$TEST" ]; then
+        [ -z "$tworld" ] && grep -aq 'in the world at' "$D/autopress.txt" 2>/dev/null && tworld=$now
+        if [ -n "$tworld" ] && [ "$now" -ge $((tworld + TEST)) ]; then
+            dump "TEST (HANG_CATCH_TEST=$TEST): world + $TEST s on a healthy run; the run goes on"
+            exit 0
+        fi
+        continue
+    fi
+    [ "$armed" = 1 ] || continue
+    [ $((now - tlast)) -ge "$SECS" ] || continue
+    # log.txt must still grow (the title's other threads log): a run that ended quietly is not a hang.
+    [ $((now - $(stat -c %Y "$L" 2>/dev/null || echo 0))) -le 5 ] || continue
+    ended && break
+    dump "no host line for $((now - tlast)) s after $last host lines, log.txt still growing"
+    echo "hangcatch: ending the run (wineserver -k)"
+    "$VKTORY_PROTON/files/bin/wineserver" -k || true
+    exit 0
+done
+echo "hangcatch: run ended at $(date +%T), no hang seen ($last host lines)"
