@@ -35,7 +35,8 @@ and reported apart (maintainer rule). Goal runs need both caches warm (vkback st
   fence thread's GPU timestamps (victory-gpu queue.rs `Written::write`). DirectStorage page destinations already
   wrote through the pool window. CPU-side writers (title code, ReadFile/fread, XG copy_into, clzero emulation,
   xasync/dsp/apu outputs) cannot target 0x801 on the console either. Readers: vkback `peek_small` (GPU wait values).
-  *Solid* (code read).
+  *Solid* (code read). *Missed reader, fixed 2026-12-05:* texcheck's in-place pass read such pages through a raw pointer
+  and faulted (vkback-pitfalls.md, "Title memory the CPU may not read").
 - **C2 = GPU-only view spaces get no CPU view** (decided with the maintainer instead of lazy views on fault): a pool
   view in a 0x800 space is umem's GPU binding alone (`pool_view_gpu_only`, OP_POOL_VIEW a5 bit 1), no Wine call, no
   umem mmap/map_none; `xmem::write_title` is the one entry point for the emulated GPU/DMA writes (pool window);

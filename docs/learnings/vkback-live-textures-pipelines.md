@@ -95,9 +95,10 @@ VKB_MODE=2 (standalone), 100-150 s each.
   acquired from `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL (clean under VVL; a HOST-stage barrier cannot
   carry a queue family transfer). No spec text found that promises this keeps the bytes of an image
   created over memory nobody released: it relies on RADV linear images having no metadata, so neither
-  the acquire nor a transition does any work. Not checked per texture yet: a texcheck in-place pass
-  (branch greenfield/linear-inplace, not merged) stopped the renderer when triggered (TASKS "In-place linear
-  textures: contents check").
+  the acquire nor a transition does any work. Not checked per texture yet (TASKS "In-place linear textures:
+  contents check"): texcheck's in-place pass (`texcheck_inplace_start`) is on main, but up to 2026-12-05 it read
+  the title side through a raw pointer and crashed the renderer thread on GPU-only pages (vkback-pitfalls.md,
+  "Title memory the CPU may not read"); it now copies both sides on the GPU in one submission.
 - DRM-modifier tiling with MUTABLE_FORMAT also needs a VkImageFormatListCreateInfo
   (VUID-VkImageCreateInfo-tiling-02353), and its subresource layout is queried with the
   MEMORY_PLANE_0 aspect.
