@@ -124,6 +124,9 @@ struct List {
     upload_queue: std::sync::atomic::AtomicUsize,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
+    /// Its calls that are not with the other events yet (`crate::record`).
+    #[cfg(windows)]
+    calls: std::sync::Mutex<Vec<u8>>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -148,6 +151,18 @@ fn with_state(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Runs `f` with the calls of a title list that are not with the other events yet (none are kept of no list).
+#[cfg(windows)]
+pub(crate) fn with_calls(this: This, f: impl FnOnce(&mut Vec<u8>) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if this.is_null() {
+        let mut calls = Vec::new();
+        return f(&mut calls).or(Some(calls));
+    }
+    // SAFETY: the title passes one of our lists.
+    let calls = unsafe { &(*this.cast::<List>()).calls };
+    f(&mut calls.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -236,6 +251,8 @@ fn new_list(
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
+        #[cfg(windows)]
+        calls: Default::default(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -813,7 +830,8 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::record::count(crate::record::DRAWS);
 }
 
 /// Without Windows: draws and dispatches only counted.
@@ -878,22 +896,13 @@ pub(crate) extern "system" fn execute_indirect(
 
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::record::count(crate::record::DISPATCHES);
 }
 #[cfg(not(windows))]
 pub(crate) extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Draws (any kind, mesh and indirect included) and compute dispatches
-/// recorded since the last call.
-pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
-}
-
 /// GPU waits for a memory value: the list's commands after it run when the 32 or 64 bits at
 /// `address` compare as asked with `reference` (vkback waits).
 pub(crate) extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {

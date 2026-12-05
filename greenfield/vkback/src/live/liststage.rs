@@ -59,11 +59,11 @@ const BIG_SLOTS: usize = 512;
 pub struct Decoder {
     pending: Vec<SlotRead>,
     pending_targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
-    open: HashMap<u64, Vec<Rec>>,
+    open: crate::fx::FxMap<u64, Vec<Rec>>,
     /// Closed lists' recordings, shared with the Executes that name them (`Item::Execute`) and the
     /// parts of them a queue holds (`Held::Part`): a Reset records into another Vec while those
     /// still read the old one.
-    closed: HashMap<u64, Arc<Vec<Rec>>>,
+    closed: crate::fx::FxMap<u64, Arc<Vec<Rec>>>,
     /// Emptied slot-read buffers of re-recorded lists, for the next calls' records: a fresh
     /// buffer per call and its free at the list's next recording were most of the renderer's
     /// allocator time (perf-2 p16). At most `SLOT_POOL` kept.

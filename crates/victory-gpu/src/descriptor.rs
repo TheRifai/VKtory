@@ -15,6 +15,10 @@ pub(crate) mod copied;
 #[cfg(windows)]
 pub(crate) mod range;
 #[cfg(windows)]
+mod repeats;
+#[cfg(windows)]
+pub(crate) use repeats::slot_dedupable;
+#[cfg(windows)]
 pub(crate) mod sent;
 mod views;
 pub(crate) use views::*;
@@ -84,6 +88,12 @@ impl Heap {
 
 
 
+    /// Where its descriptors are: start and end.
+    #[cfg(windows)]
+    pub(crate) fn range(&self) -> (u64, u64) {
+        (self.start, self.start + u64::from(increment(self.desc.kind).unwrap_or(0)) * u64::from(self.desc.count))
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -105,10 +115,42 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Where the heaps in [`SHADER_HEAPS`] are (start, end; 0: free), for the many views that go elsewhere: the title makes most
+/// in memory of its own and copies their records over as bytes, so those ask here and take no lock.
+#[cfg(windows)]
+static HEAP_RANGES: [[std::sync::atomic::AtomicU64; 2]; 16] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 16];
+/// Whether there were ever more heaps than [`HEAP_RANGES`] holds (the list is asked then).
+#[cfg(windows)]
+static HEAPS_LEFT_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes a heap's range, or frees its place (the list's lock is held alone). A range stays where it is while its heap lives,
+/// so one that looks for another heap's finds it.
+#[cfg(windows)]
+fn note_range(was: (u64, u64), now: (u64, u64)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match HEAP_RANGES.iter().find(|r| (r[0].load(Relaxed), r[1].load(Relaxed)) == was) {
+        Some(r) => {
+            r[0].store(now.0, Relaxed);
+            r[1].store(now.1, Relaxed);
+        }
+        None if now != (0, 0) => HEAPS_LEFT_OUT.store(true, Relaxed),
+        None => {}
+    }
+}
+
+#[cfg(windows)]
+fn in_shader_heap(handle: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    HEAP_RANGES.iter().any(|r| (r[0].load(Relaxed)..r[1].load(Relaxed)).contains(&handle)) || HEAPS_LEFT_OUT.load(Relaxed)
+}
+
 /// Sends what the title wrote at `handle` to vkback, if it is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    if !in_shader_heap(handle) {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -141,7 +183,10 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        if let Some(i) = heaps.iter().position(|&(_, _, h)| h == at) {
+            let (start, end, _) = heaps.swap_remove(i);
+            note_range((start, end), (0, 0));
+        }
     }
 }
 
@@ -264,6 +309,8 @@ fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// (The calls that make views and copy them are not recorded: a slot's words say all vkback asks of it. They were 36,000
+/// events a frame in a busy street. Those that name a resource object still are, so vkback makes it in time.)
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -292,7 +339,10 @@ pub(crate) fn forget(resource: usize) {
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         #[cfg(windows)]
-        live_forget(i, views.list[i as usize].1);
+        {
+            live_forget(i, views.list[i as usize].1);
+            repeats::gone(i);
+        }
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -301,6 +351,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
+#[cfg(test)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
@@ -315,36 +366,6 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 }
 
 
-/// Live slot-read dedupe (`record::slot`): whether a repeated read of these words may be left
-/// out within a list. Not for words that name no view (vkback nulls such slots), nor for views of
-/// textures that can be depth targets (vkback's depth twins act at every read of those), nor
-/// for views of memory placed as a texture, nor for buffer views that do not start on 4 bytes
-/// (vkback copies their bytes at the first read in each sync epoch, vkback `exact.rs`, so it must
-/// see every read; with the dedupe only the list's first op got a fresh copy).
-#[cfg(windows)]
-pub(crate) fn slot_dedupable(words: [u32; 3]) -> bool {
-    let [tag, i, generation] = words;
-    if tag != VIEW_TAG {
-        return false;
-    }
-    let view = view_at(i, generation);
-    let aligned = |view: &View| match view {
-        View::Constant(address, _) => address.is_multiple_of(4),
-        _ => range::buffer_range(view).is_none_or(|(start, _)| start.is_multiple_of(4)),
-    };
-    match view {
-        Some(ref v @ View::Constant(..)) => aligned(v),
-        Some(View::Sampler(_) | View::ConsoleSampler(_)) => true,
-        Some(ref v @ (View::Shader(r, _) | View::Unordered(r, _, _))) => {
-            !crate::resource::depth_capable(r as crate::object::This) && aligned(v)
-        }
-        Some(ref v @ View::Placed(_, resource, _)) => resource[0] == 1 && aligned(v),
-        None => false,
-    }
-}
-
-
-
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -357,8 +378,6 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// `CreateConstantBufferView` with a null description. Leaving the slot
 /// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_this: This, desc: *const [u32; 4], handle: u64) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CreateCbv, _this, crate::record::Bytes::of(desc, 1), handle);
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
             let address = u64::from(lo) | u64::from(hi) << 32;
@@ -404,8 +423,6 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CreatePlacedSrv, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
     }
@@ -417,8 +434,6 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CreatePlacedUav, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
     }
@@ -426,8 +441,6 @@ pub(crate) extern "system" fn create_placed_uav(
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_this: This, desc: *const [u32; 13], handle: u64) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CreateSampler, _this, crate::record::Bytes::of(desc, 1), handle);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -435,8 +448,6 @@ pub(crate) extern "system" fn create_sampler(_this: This, desc: *const [u32; 13]
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_this: This, desc: *const [u32; 27], handle: u64) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CreateSamplerX, _this, crate::record::Bytes::of(desc, 1), handle);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -444,8 +455,6 @@ pub(crate) extern "system" fn create_sampler_x(_this: This, desc: *const [u32; 2
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_this: This, count: u32, dst: u64, src: u64, kind: u32) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CopyDescriptorsSimple, _this, count, dst, src, kind);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -482,8 +491,6 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
-    #[cfg(windows)]
-    crate::record::call!(crate::record::Entry::CopyDescriptors, _this, dst_ranges, crate::record::Bytes::of(dst_starts, dst_ranges as usize), crate::record::Bytes::of(dst_sizes, dst_ranges as usize), src_ranges, crate::record::Bytes::of(src_starts, src_ranges as usize), crate::record::Bytes::of(src_sizes, src_ranges as usize), kind);
     let Some(step) = increment(kind) else {
         return;
     };
@@ -608,6 +615,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        note_range((0, 0), (start, start + size));
     }
     #[cfg(not(windows))]
     let _ = visible;
