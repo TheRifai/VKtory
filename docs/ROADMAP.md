@@ -115,31 +115,48 @@ owner. Picture and stability bugs that block measurement still jump the queue.
   the city and the prison (and the boat for streaming or memory changes), batched where possible.
 - A frame budget per heavy scene: one GPU profiler capture (RGP) and one CPU profiler capture (Tracy) each, split into
   title logic, our translation and submit, GPU passes and waiting. The three biggest costs are the work list.
+- Phase 0 does not hold up M1 item 1: the owner's play session (2026-12-05) already names pipeline builds as the cause
+  of every stall over 1 s. Gate shots are taken at the native 3840x2160 window (the 1280x720 window of 2026-12-06 made
+  picture checks blind).
 
 Exit: every change can be judged with one command, and the frame budget names the top three costs.
 
-**Phase 1, M1 "no hitches": zero freezes over 100 ms on the benchmark routes.**
+**Phase 1, M1 "no hitches": zero freezes over 100 ms on the benchmark routes with a warm cache; a first (cold) run is
+counted apart and has none over 250 ms after the warm-up.**
 1. Shader and pipeline compiles never happen during play: record every pipeline the title makes, build them ahead of
    time at load or in a first-run warm-up (the vkd3d-proton / Fossilize way), and keep the cache across runs.
-2. Streaming hitches: the memory model (below) and the texture refill loop.
-3. Frame pacing: even frame delivery at 60 Hz without VRR (no frames made but never shown).
+2. Frame pacing: no frame is made that is not shown (14 % were dropped in the owner's session), then even delivery at
+   60 Hz without VRR. Presentwait stays parked unless the frame budget says otherwise.
+3. Streaming hitches: the always-bound memory window (gate in flight) and sparse-bind step 0, the texture refill loop,
+   then the memory model (M2 item 1).
 
-**Phase 2, M2 "steady 30": 1 % lows at or above 28 fps in the city and the prison.**
+M1 and M2 overlap: M2 item 1 starts as soon as its research is in. The exit bars are strict, the order is not.
+
+**Phase 2, M2 "steady 30" on every benchmark route (exit below).**
 1. The memory model: emulate less where the title does not depend on it. Adopt the proven fork ideas behind switches:
    catching writes through physical-page views (also the lead for the Series S hang, #48), the title's own GPU-access
    flags to skip watching CPU-only memory, and plain memory in place of the console's page swaps where it is safe.
 2. Cheaper descriptor-table mirroring (about 6.1 million heap writes a second now).
 3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (CNF's shader replacement shows
-   the way; the asset-policy question is the owner's to decide first).
-4. The frame chain in the city and the spikes in the prison, as the frame budget ranks them.
+   the way; the asset-policy question is the owner's to decide first). Only if the frame budget shows GPU passes among
+   the top three costs in the city or the prison.
+4. The frame chain in the city, the spikes in the prison, and the ranked GPU cuts (refills, native indirect count,
+   walker translation), as the frame budget ranks them.
 
-Exit: 1 % lows at or above 28 fps and the mean frame time under 33.3 ms in the city and the prison.
+Exit: on every benchmark route (city drive and gunfight included), the 99th-percentile frame time at or under 35.7 ms
+(28 fps) and the mean at or under 33.3 ms. The project goal stays every frame at or under 33.3 ms.
 
 **Phase 3, M3: Series S stable, long sessions.** The Series S hang (#48) fix, 60-minute runs on the benchmark, picture
 issues (texture pops, LOD cross-fade, black characters under VRAM pressure).
 
 **Phase 4, M4: 60 fps on screen.** Frame generation on a steady base, then reach and structure: 8 GB cards, other
 drivers, translator cleanups.
+
+**Kept from the earlier order.** Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching
+alone. Parked until the frame budget calls for them: guard lock D-a/D-b, the GTT age sweep (rebase first), the Goal J
+count, owner-gated system tests (sched_ext, SMT, stock clocks). Work already at its gate (the always-bound window, the
+LOD mask, texture pops, open PRs) finishes where it stands. The hook engine stays a diagnostics tool, default off, built
+in queue gaps.
 
 ## How work is judged
 
