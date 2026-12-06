@@ -102,38 +102,44 @@ makes speed numbers meaningless) or come after it.
 
 ## Order of work
 
-**Phase 0: a trustworthy baseline (now).**
-- Finish `tools/bench`.
-- City (scripted turns) and prison baselines on main: recorded 2026-12-04 (see above). The boat baseline is still due.
-- Rebase and re-gate the GTT age sweep.
+Set 2026-12-06 with the owner: fix first, measure only to decide. Work is ranked by what a player feels: hitches first,
+then frame pacing, then the average frame rate. A diagnostic runs only when it settles a named decision. Every change
+lands behind a switch (default off until its gate passes); a fresh build of main plus passed switches is kept for the
+owner. Picture and stability bugs that block measurement still jump the queue.
 
-Exit: every PR can be judged with one command, and the baseline numbers are recorded.
+**Phase 0: one benchmark, run every night (first, days not weeks).**
+- Scripted routes, run by a plain script (no agent session per run): a city drive (city70), the prison, the camp
+  gunfight, a boat load. Per route: 1 % low fps, frames over 33.3 ms, hitches over 100 ms, then the mean. Finish
+  `tools/bench` for this.
+- A nightly run of the latest build against the day before, with one results table. Speed claims still use A/B/B/A in
+  the city and the prison (and the boat for streaming or memory changes), batched where possible.
+- A frame budget per heavy scene: one GPU profiler capture (RGP) and one CPU profiler capture (Tracy) each, split into
+  title logic, our translation and submit, GPU passes and waiting. The three biggest costs are the work list.
 
-**Phase 1: the biggest frame-time wins.**
-One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
-1. Picture fixes in flight: texture pops (`VKB_HOLD_DIRECT`; hold-old is closed), LOD cross-fade mask.
-2. The frame chain in the city. Step 1: measure which link the frame waits for (three delay probes, the title's fence waits, list close times, queue ids). Step 2, if step 1 allows: send a big Execute to the GPU in pieces. Step 3, if step 1 allows: write index slots early; then translate lists before their Execute or on several threads, after a design review. Presentwait stays parked.
-3. Spikes (the prison and every p99): sparse-bind step 0, then the always-bound memory window, then a bounded bind wait if still needed.
-4. The texture refill loop: counts first (jobs 39, 40), then one exact bound.
-5. GPU time: measure again first (DIAG-0), then the ranked cuts of `research/gpu-overhead` (refills, native indirect count, walker translation). Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching alone.
-6. The title's side: guard lock D-a (gate queued), D-b on paper. They move up only if the title-thread probe says so.
-7. Later or parked: GTT age sweep (rebase first), Goal J count, owner-gated system tests (sched_ext, SMT, stock clocks).
+Exit: every change can be judged with one command, and the frame budget names the top three costs.
 
-Exit: the mean frame time in the city and the prison is under 33.3 ms.
+**Phase 1, M1 "no hitches": zero freezes over 100 ms on the benchmark routes.**
+1. Shader and pipeline compiles never happen during play: record every pipeline the title makes, build them ahead of
+   time at load or in a first-run warm-up (the vkd3d-proton / Fossilize way), and keep the cache across runs.
+2. Streaming hitches: the memory model (below) and the texture refill loop.
+3. Frame pacing: even frame delivery at 60 Hz without VRR (no frames made but never shown).
 
-**Phase 2: every frame under the line.**
-- Track 3 (spikes, stalls, streaming, pacing), with walk scripts through crowds.
+**Phase 2, M2 "steady 30": 1 % lows at or above 28 fps in the city and the prison.**
+1. The memory model: emulate less where the title does not depend on it. Adopt the proven fork ideas behind switches:
+   catching writes through physical-page views (also the lead for the Series S hang, #48), the title's own GPU-access
+   flags to skip watching CPU-only memory, and plain memory in place of the console's page swaps where it is safe.
+2. Cheaper descriptor-table mirroring (about 6.1 million heap writes a second now).
+3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (CNF's shader replacement shows
+   the way; the asset-policy question is the owner's to decide first).
+4. The frame chain in the city and the spikes in the prison, as the frame budget ranks them.
 
-Exit: p99 under 33.3 ms in all reference scenes, warm caches.
+Exit: 1 % lows at or above 28 fps and the mean frame time under 33.3 ms in the city and the prison.
 
-**Phase 3: parity and long sessions.**
-- Tracks 4 and 5: picture issues and long-session stability, with 60-minute runs in the bench.
+**Phase 3, M3: Series S stable, long sessions.** The Series S hang (#48) fix, 60-minute runs on the benchmark, picture
+issues (texture pops, LOD cross-fade, black characters under VRAM pressure).
 
-**Phase 4: reach and structure.**
-- Track 7 (8 GB cards, Series S, other drivers) and track 6 (translator, cleanups). Some cleanups can land earlier when they make a speed change simpler.
-
-Picture and stability bugs that block measurement (wrong lighting, crashes in a reference scene) jump the queue in
-any phase.
+**Phase 4, M4: 60 fps on screen.** Frame generation on a steady base, then reach and structure: 8 GB cards, other
+drivers, translator cleanups.
 
 ## How work is judged
 
