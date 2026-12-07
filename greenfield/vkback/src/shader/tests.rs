@@ -45,19 +45,30 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let tool = script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\n[ \"$2\" = --host ] || exit 2\ncat \"$0.says\"\necho \"$3\" | tr -d ,");
     let probe = script(&d, "dxil-probe", "exit 0");
     let says = d.join("translate-dir.says");
-    std::fs::write(&says, "00aa").unwrap();
+    // Two words: victory-shader's fingerprint, translate-dir's own (the host follows in the script).
+    std::fs::write(&says, "00aa 11").unwrap();
     let (a, build) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
     assert_eq!(Some(build), tools_fingerprint(&tool, &probe));
     assert_eq!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, a, "one answer, one name");
-    std::fs::write(&says, "00ab").unwrap();
+    std::fs::write(&says, "00ab 11").unwrap();
     let (b, _) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
+    std::fs::write(&says, "00ab 12").unwrap();
+    assert_ne!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, b, "another translate-dir source, the same name");
+    std::fs::write(&says, "00ab 11").unwrap();
+    // translate-dir rebuilt with nothing changed in what it says (its source, lock file and
+    // switches): the same name, so the cache is kept; its build for the log differs.
+    let rebuilt = script(&d, "translate-dir-2", "[ \"$1\" = --fingerprint ] || exit 2\n[ \"$2\" = --host ] || exit 2\ncat \"$0.says\"\necho \"$3\" | tr -d , # rebuilt");
+    std::fs::copy(&says, d.join("translate-dir-2.says")).unwrap();
+    let (c, build_c) = settled(|| cache_folder(&rebuilt, &probe, HOST)).unwrap();
+    assert_eq!(c, b, "a rebuild that says the same keeps the name");
+    assert_ne!(Some(build_c), tools_fingerprint(&tool, &probe));
     // The translator is told the device, and writes other shaders for another one.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { lanes: 32, rdna: false, ..HOST })).unwrap().0, b);
     // So is dxil-probe.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { denorm: [true, false], ..HOST })).unwrap().0, b);
-    // Another build of a tool with the same answer: another name too.
+    // Another build of dxil-probe, still keyed by its bytes: another name.
     let probe2 = script(&d, "dxil-probe-2", "exit 0 # rebuilt");
     assert_ne!(settled(|| cache_folder(&tool, &probe2, HOST)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
@@ -321,7 +332,13 @@ fn no_fingerprint_no_cache_folder() {
     let words = script(&d, "words", "echo translated 0, failed 0");
     assert!(settled(|| cache_folder(&words, &probe, HOST)).is_err());
     assert!(cache_folder(&d.join("missing"), &probe, HOST).is_err());
-    let ok = script(&d, "ok", "echo 1f");
+    // One word: a translate-dir from before its own source joined the key.
+    let one = script(&d, "one", "echo 1f");
+    assert!(settled(|| cache_folder(&one, &probe, HOST)).unwrap_err().contains("two hex words"));
+    let three = script(&d, "three", "echo 1f 2e 3d");
+    assert!(settled(|| cache_folder(&three, &probe, HOST)).is_err());
+    let ok = script(&d, "ok", "echo 1f 2e");
+    assert!(settled(|| cache_folder(&ok, &probe, HOST)).is_ok());
     assert!(cache_folder(&ok, &d.join("missing"), HOST).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -6,8 +6,9 @@
 //! `shader::Host`). Without it RADV on RDNA (victory-shader `VKBACK_HOST`).
 //!
 //! translate-dir --fingerprint: victory-shader's `emit::translation_fingerprint()` in hex, with this
-//! tool's settings and the environment's switches applied: everything a translation made by this
-//! process environment depends on besides the container. vkback keys its shader cache on it
+//! tool's settings and the environment's switches applied, then a space and the hash of this tool's
+//! own source, Cargo.toml and Cargo.lock (build.rs): everything a translation made by this process
+//! environment depends on besides the container. vkback keys its shader cache on it
 //! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
 use std::{fmt::Write as _, fs, path::PathBuf};
 use rayon::prelude::*;
@@ -90,8 +91,9 @@ fn main() {
     // VKB_EARLY_DEPTH=1; on for good since the user's validate1 (2026-11-28: prison hair seam gone).
     emit::set_early_depth(true);
     if first == "--fingerprint" {
-        // After every setting above: the fingerprint reads them.
-        println!("{}", emit::translation_fingerprint().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        // After every setting above: the fingerprint reads them. The second word is this tool's own
+        // source, settings and locked dependencies (build.rs); vkback keys on both words.
+        println!("{} {}", emit::translation_fingerprint().iter().map(|b| format!("{b:02x}")).collect::<String>(), env!("TRANSLATE_DIR_SOURCE_HASH"));
         return;
     }
     let (inp, out) = (PathBuf::from(first), PathBuf::from(a.next().unwrap()));

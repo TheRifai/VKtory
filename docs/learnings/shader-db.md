@@ -172,6 +172,16 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   file's modification time only: the `-wal`/`-shm` files are made by any open, and on 12-05 something opened
   nearly every key (190 such files that day), which would have counted every key as used. A run that only
   reads a full database writes nothing to it, so `vk-store warm` marks the database it warms.
+- **A rebuild alone made a new key** until 2026-12-07: the key held translate-dir's binary bytes, so any rebuild
+  (a comment, a test, a change elsewhere in the crate) started a new ~1 GB database and a whole re-translation
+  (~254 s of CPU, T10-A). The key now holds the token form of the translator's source (comments, doc comments
+  and `#[cfg(test)]` code left out; idea after larp-amd `2e27d2c` / KittyGasm `71eda57`, our own lexer) and
+  translate-dir's Cargo.lock, so a dependency bump still moves it. Not in the key: the compiler and the build
+  profile (the translator is plain deterministic code; `debug_assertions` and the `diagnostics` feature are in
+  the fingerprint), and any path dependency's source (victory-shader has none; its test
+  `this_crates_tree_leaves_out_its_test_files` fails when one appears). The rectangle stages stay keyed by the
+  rect-gs binary inside each database (`Tools::rect_tool`). A translator change still runs the whole-store DXIL
+  diff (rule 15) and bumps `TRANSLATOR_VERSION` when its output changes.
 
 ## Open
 

@@ -205,11 +205,8 @@ impl Host {
     }
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries: one translator build.
-/// Part of the shader cache's key (`cache_folder`) and the key of the warm-up list
-/// (`warm::Warm::open`), so translations made by another build are not reused (they were, keyed
-/// by the loop limit alone: the "stale translator trap" in docs/learnings/live-bridge.md). `None`
-/// if either cannot be read.
+/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries: one translator build, for
+/// the log (`cache_folder`'s second value). `None` if either cannot be read.
 pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Option<String> {
     let mut h = blake3::Hasher::new();
     for p in [translate_dir, probe] {
@@ -219,8 +216,9 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 }
 
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
-/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
+/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment,
+/// of the dxil-probe binary and of the device's facts dxil-probe is told. Also: the tools' build
+/// (`tools_fingerprint`), for the log. It
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
@@ -236,19 +234,28 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
 /// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
 ///
-/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
-/// before it). There is no key to fall back on that would not share a folder between translators,
-/// so the callers refuse to start.
+/// translate-dir's answer is two hex words: victory-shader's fingerprint (its source in token
+/// form, so comments and tests do not count, and the switches) and translate-dir's own (its
+/// source in token form, Cargo.toml and Cargo.lock: every crate it links, at its locked version).
+/// Together they say everything its translations depend on, so its binary's bytes are not in the
+/// key and a rebuild that changes no code keeps the cache. dxil-probe (a C++ build, rebuilt
+/// rarely) is keyed by its bytes.
+///
+/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` with two words
+/// (a build from before either). There is no key to fall back on that would not share a folder
+/// between translators, so the callers refuse to start.
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
+    let probe_bytes = std::fs::read(probe).map_err(|e| format!("{}: {e}", probe.display()))?;
     let o = Command::new(translate_dir).arg("--fingerprint").args(host.args()).output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
+    let words: Vec<&str> = said.split(' ').collect();
+    if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-07? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
-    h.update(build.as_bytes());
+    h.update(blake3::hash(&probe_bytes).as_bytes());
     h.update(host.probe_args()[1].as_bytes());
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
 }

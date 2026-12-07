@@ -17,6 +17,10 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+// The token form the build script keys the translator's cache on (build.rs), here for its tests.
+#[cfg(test)]
+#[path = "../build/srchash.rs"]
+mod srchash;
 
 /// The version of what the translator makes, part of the key of every
 /// cached translation (`victory-gpu`'s `shader_cache`): **bump it with any

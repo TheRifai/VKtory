@@ -384,6 +384,11 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   the warm step's key with the one in vk.log (`shader cache tr-<key>`); on a mismatch play.sh prints
   `COLD: warm key X != run key Y` and exits 3 (measure.sh still writes the report, with the COLD line on top).
   By hand: `VKB_DXIL_PROBE=<probe> tools/store-warm.sh <bin dir>`.
+- **The key** (`shader::cache_folder`): `translate-dir --fingerprint` answers two hex words, victory-shader's
+  fingerprint (its `src` in token form, `crates/victory-shader/build/srchash.rs`, plus every `VICTORY_*`
+  switch's value and the host settings) and translate-dir's own (its `main.rs` in token form, its Cargo.toml and
+  Cargo.lock); with dxil-probe's bytes and the device's facts they make `tr-<key>`. Comments, doc comments and
+  `#[cfg(test)]` code do not move it; a rebuild alone does not either.
 - **Where:** `greenfield/vkback/src/bin/vk-store.rs`, `tools/store-warm.sh`, `tools/play.sh` (`warm_stale`,
   `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
 - **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
