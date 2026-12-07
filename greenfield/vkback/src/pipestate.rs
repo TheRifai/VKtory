@@ -6,7 +6,20 @@
 //! graphics pipeline declares them dynamic (`pipejob::DYNAMIC`), so each draw records them;
 //! `DynSet` skips a value the command buffer already holds.
 use ash::vk;
-use frame::gfx::GraphicsState;
+use frame::gfx::{GraphicsState, GraphicsStateError};
+
+pub(crate) fn report_invalid_graphics(error: GraphicsStateError, source: impl FnOnce() -> String) {
+    match error {
+        GraphicsStateError::RenderTargetCount(count) => {
+            crate::listrec::beyond_d3d12("more than D3D12's 8 render targets", || {
+                format!("{} names {count} render targets in its graphics description; pipeline refused", source())
+            });
+        }
+        GraphicsStateError::Malformed => {
+            umem::loud::fail("graphics-state blob does not parse", source);
+        }
+    }
+}
 
 /// The dynamic state last recorded into the command buffer `cb`, so a draw records only what
 /// changed, as vkd3d-proton's dirty flags do (command.c:8405-8464 `update_dynamic_state`:
@@ -162,7 +175,7 @@ pub fn topology(t: u32) -> vk::PrimitiveTopology {
 /// a superset of host.rs:132 `integer_format`).
 pub fn host_state(g: &GraphicsState, depth_bounds_ok: bool, conservative_ok: bool) -> (GraphicsState, Vec<(&'static str, String)>) {
     let mut notes = vec![];
-    let count = (g.rt_count as usize).min(8);
+    let count = g.rt_count as usize;
     for i in 0..count {
         let b = if g.independent_blend { &g.blend[i] } else { &g.blend[0] };
         if b.logic_enable {

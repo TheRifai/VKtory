@@ -251,9 +251,12 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
         }
         let graphics = match &e.state {
             None => None,
-            Some(st) => match state_of.get(st.as_str()).and_then(|b| frame::gfx::GraphicsState::parse(b)) {
-                Some(g) => Some(Box::new(g)),
-                None => {
+            Some(st) => match state_of.get(st.as_str()).map(|b| frame::gfx::GraphicsState::parse(b)) {
+                Some(Ok(g)) => Some(Box::new(g)),
+                bad => {
+                    if let Some(Err(error @ frame::gfx::GraphicsStateError::RenderTargetCount(_))) = bad {
+                        crate::pipestate::report_invalid_graphics(error, || format!("shader store state {st}"));
+                    }
                     s.no_state += 1;
                     continue;
                 }
