@@ -19,8 +19,9 @@
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
-#                   them by rising time; leave a burst time to finish (frames divided by the run's frame
-#                   rate: about 25 fps normally, about 10 fps under validation).
+#                   them by rising time (bad lists exit 2 before the run); leave a burst time to finish
+#                   (frames divided by the run's frame rate: about 25 fps normally, about 10 under validation).
+#                   A shot while another is open is skipped with a warning.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -46,11 +47,11 @@ stop_world_at_timer() {
 validate_world_at() {
     local ev n rest kind arg has_arg n_value last=-1 frames
     local -a events
-    if [[ ${WORLD_AT+x} ]] && [ "${AUTOPRESS:-1}" != 1 ]; then
+    [ -n "${WORLD_AT:-}" ] || return 0
+    if [ "${AUTOPRESS:-1}" != 1 ]; then
         echo "world_at: WORLD_AT requires AUTOPRESS=1" >&2
         return 2
     fi
-    [ -n "${WORLD_AT:-}" ] || return 0
     IFS=';' read -ra events <<< "$WORLD_AT"
     for ev in "${events[@]}"; do
         ev=${ev#"${ev%%[![:space:]]*}"}
@@ -113,42 +114,6 @@ validate_world_at() {
     done
 }
 
-# WORLD_AT's events (see the header), sent while the world shows.
-world_at() {
-    validate_world_at || return $?
-    [ -n "${WORLD_AT:-}" ] || return 0
-    local t0 ev n n_value kind arg left shots=0 frames
-    local -a events
-    t0=$(date +%s)
-    IFS=';' read -ra events <<< "$WORLD_AT"
-    for ev in "${events[@]}"; do
-        ev=${ev#"${ev%%[![:space:]]*}"}
-        ev=${ev%"${ev##*[![:space:]]}"}
-        [ -n "$ev" ] || continue
-        n=${ev%%:*}
-        n_value=$((10#$n))
-        kind=${ev#*:} arg=
-        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
-        left=$((t0 + n_value - $(date +%s)))
-        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
-        [ "$left" -gt 0 ] && sleep_world_at "$left"
-        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
-        case $kind in
-            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
-            burst|shot)
-                frames=1
-                [ "$kind" = shot ] || frames=$((10#$arg))
-                if [ -e "$D/shot.req" ]; then
-                    echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
-                    continue
-                fi
-                # Write whole, then rename: vkback reads a .req it finds empty as one frame.
-                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
-                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
-                shots=$((shots + frames)) ;;
-        esac
-    done
-}
 # WORLD_AT_FUNCTIONS_END
 
 validate_world_at
@@ -203,6 +168,45 @@ autopress() {
     done
 }
 
+
+# WORLD_AT's events (see the header), sent while the world shows.
+# WORLD_AT_DISPATCH_BEGIN
+world_at() {
+    validate_world_at || return $?
+    [ -n "${WORLD_AT:-}" ] || return 0
+    local t0 ev n n_value kind arg left shots=0 frames
+    local -a events
+    t0=$(date +%s)
+    IFS=';' read -ra events <<< "$WORLD_AT"
+    for ev in "${events[@]}"; do
+        ev=${ev#"${ev%%[![:space:]]*}"}
+        ev=${ev%"${ev##*[![:space:]]}"}
+        [ -n "$ev" ] || continue
+        n=${ev%%:*}
+        n_value=$((10#$n))
+        kind=${ev#*:} arg=
+        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
+        left=$((t0 + n_value - $(date +%s)))
+        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
+        [ "$left" -gt 0 ] && sleep_world_at "$left"
+        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
+        case $kind in
+            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
+            burst|shot)
+                frames=1
+                [ "$kind" = shot ] || frames=$((10#$arg))
+                if [ -e "$D/shot.req" ]; then
+                    echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
+                    continue
+                fi
+                # Write whole, then rename: vkback reads a .req it finds empty as one frame.
+                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
+                shots=$((shots + frames)) ;;
+        esac
+    done
+}
+# WORLD_AT_DISPATCH_END
 run() {
     local autopress_pid= rc=0
     if [ "${AUTOPRESS:-1}" = 1 ]; then
@@ -239,7 +243,7 @@ run_with_save() (
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress world_at
+    export -f run autopress world_at validate_world_at sleep_world_at stop_world_at_timer
     export -f run_with_save
     # The lock runs the exported functions in a fresh shell. Keep the resolved
     # launcher path and options even when they came from the sourced config.
