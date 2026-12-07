@@ -9,8 +9,20 @@
 use crate::{VulkanBackend, GPU_FILLED};
 use ash::vk;
 
-/// One queued in-place image: id, readback buffer, byte length, title address, row pitch, height, width.
-type Item = (u64, crate::dev::Buf, u64, u64, u64, u64, u32, u32);
+/// One queued in-place image: the image's bytes and the title's bytes, each copied by the GPU into a
+/// readback buffer of `len` bytes in the same submission.
+struct Item {
+    id: u64,
+    image: crate::dev::Buf,
+    title: crate::dev::Buf,
+    len: u64,
+    address: u64,
+    pitch: u64,
+    /// Bytes of a row the image holds (`w * bpp`); the rest of the `pitch` is padding no image copy writes.
+    row: u64,
+    w: u32,
+    h: u32,
+}
 
 /// Readbacks queued by a texcheck trigger, compared at a later present without waiting on the renderer
 /// thread (a 5 s wait there can trip the title's own timeout while it is still at the menus).
@@ -154,7 +166,14 @@ impl VulkanBackend {
 
     /// Queues the in-place readbacks. In-place images have no memory of their own and are not in the
     /// arena (`mem_report`'s test); no `get_image_subresource_layout` call, so no VUID-07790 on an
-    /// optimal image. The copy goes through the live setup path; completion is polled at presents.
+    /// optimal image. Both sides are copied on the GPU through the live setup path; completion is polled
+    /// at presents.
+    ///
+    /// The title side is read through umem's buffer, never by the CPU at the title address: many in-place
+    /// textures sit in the title's GPU-only view spaces (console protection 0x800), where umem maps nothing
+    /// for the CPU (`pool_view_gpu_only`), and `locate_span` answers only that the GPU has the bytes: a CPU
+    /// read there faults. Both copies in one submission also read the same bytes, whatever the title unviews
+    /// later.
     pub(crate) fn texcheck_inplace_start(&mut self) -> Vec<String> {
         let mut out = vec![];
         if !self.tex_in_place.texcheck.items.is_empty() {
@@ -165,17 +184,26 @@ impl VulkanBackend {
                 && self.img_slots.get(*id).is_some_and(|s| !s.is_empty()))
             .map(|(id, _)| *id).collect();
         let mut items = vec![];
-        let mut failed = 0u64;
+        let (mut failed, mut short) = (0u64, 0u64);
         for id in shown {
             let Some(img) = self.images.get(&id).copied() else { continue };
             let Some(&(address, pitch, len, w, h)) = self.tex_in_place.layouts.get(&img.image) else { continue };
-            if len == 0 || !self.tm.as_ref().is_some_and(|tm| tm.locate_span(address, len).is_some()) {
+            // One buffer range must hold all `len` bytes: `locate_span` finds the first byte's record, and
+            // `remaining` says how far the GPU range goes from there.
+            let Some(loc) = self.tm.as_ref().and_then(|tm| tm.locate_span(address, len)).filter(|l| len != 0 && l.remaining >= len) else {
+                short += 1;
                 failed += 1;
                 continue;
-            }
-            let Ok(b) = self.d.buffer_readback(len, vk::BufferUsageFlags::TRANSFER_DST) else {
-                failed += 1;
-                continue;
+            };
+            let (image, title) = match (self.d.buffer_readback(len, vk::BufferUsageFlags::TRANSFER_DST), self.d.buffer_readback(len, vk::BufferUsageFlags::TRANSFER_DST)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (a, b) => {
+                    for buf in [a, b].into_iter().flatten() {
+                        self.d.free_buf(buf);
+                    }
+                    failed += 1;
+                    continue;
+                },
             };
             let copy = vk::BufferImageCopy::default()
                 .buffer_offset(0)
@@ -184,24 +212,32 @@ impl VulkanBackend {
                 .buffer_row_length((pitch / u64::from(img.bpp)) as u32)
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(0).base_array_layer(0).layer_count(1))
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-            // SAFETY: `cb` is recording; the image is alive in GENERAL (in place) and `b` is a transfer destination.
+            let raw = vk::BufferCopy { src_offset: loc.offset, dst_offset: 0, size: len };
+            // SAFETY: `cb` is recording; the image is alive in GENERAL (in place), `loc.buffer` is umem's (a
+            // transfer source) and holds `len` bytes from `loc.offset` (`remaining` checked above), and both
+            // readback buffers are transfer destinations of `len` bytes.
             let recorded = self.record_setup(|d, cb| unsafe {
-                d.dev.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, b.buf, &[copy]);
+                d.dev.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, image.buf, &[copy]);
+                d.dev.cmd_copy_buffer(cb, loc.buffer, title.buf, &[raw]);
                 let bar = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[bar], &[], &[]);
             });
             if recorded.is_err() {
-                self.d.free_buf(b);
+                self.d.free_buf(image);
+                self.d.free_buf(title);
                 failed += 1;
                 continue;
             }
-            items.push((id, b, len, address, pitch, u64::from(h), w, h));
+            items.push(Item { id, image, title, len, address, pitch, row: u64::from(w) * u64::from(img.bpp), w, h });
         }
         if !items.is_empty() {
             self.flush_setup();
             self.tex_in_place.texcheck = InPlacePending { serial: self.serial, presents: 0, items };
         }
-        out.push(format!("texcheck in place: {} images queued for readback, {failed} not queued", self.tex_in_place.texcheck.items.len()));
+        out.push(format!(
+            "texcheck in place: {} images queued for readback, {failed} not queued ({short} of them: title bytes not one GPU range)",
+            self.tex_in_place.texcheck.items.len()
+        ));
         out
     }
 
@@ -217,8 +253,9 @@ impl VulkanBackend {
             self.tex_in_place.texcheck.presents += 1;
             if self.tex_in_place.texcheck.presents > 300 {
                 let p = std::mem::take(&mut self.tex_in_place.texcheck);
-                for (_, b, _, _, _, _, _, _) in p.items {
-                    self.d.free_buf(b);
+                for it in p.items {
+                    self.d.free_buf(it.image);
+                    self.d.free_buf(it.title);
                 }
                 return vec!["texcheck in place: readback never completed, buffers dropped".into()];
             }
@@ -227,24 +264,17 @@ impl VulkanBackend {
         let pending = std::mem::take(&mut self.tex_in_place.texcheck);
         let mut out = vec![];
         let (mut same, mut differ) = (0u64, 0u64);
-        for (id, b, len, address, pitch, height, w, _h) in pending.items {
-            if !self.tm.as_ref().is_some_and(|tm| tm.locate_span(address, len).is_some()) {
-                out.push(format!("texcheck in place: {id:#x} title bytes went away before the comparison"));
-                self.d.free_buf(b);
-                continue;
-            }
-            // SAFETY: `b` is a mapped readback buffer of `len` bytes whose copy the timeline says is done.
-            let image = unsafe { std::slice::from_raw_parts(b.ptr, len as usize) };
-            // SAFETY: umem backs `[address, address + len)` (checked just above); title memory is unmapped only
-            // through umem on the title's threads (a diagnostic behind the texcheck trigger).
-            let title = unsafe { std::slice::from_raw_parts(address as *const u8, len as usize) };
-            // Both sides are the same 256-byte-padded linear rows (the image is bound over the title bytes).
-            let row = pitch as usize;
+        for it in pending.items {
+            // SAFETY: both are mapped readback buffers of `len` bytes whose copies the timeline says are done.
+            let (image, title) = unsafe { (std::slice::from_raw_parts(it.image.ptr, it.len as usize), std::slice::from_raw_parts(it.title.ptr, it.len as usize)) };
+            // Both sides are the same 256-byte-padded linear rows (the image is bound over the title bytes);
+            // only the `row` bytes the image holds are compared.
+            let (pitch, row) = (it.pitch as usize, it.row as usize);
             let mut differing = 0usize;
             let mut total = 0usize;
-            for y in 0..height as usize {
-                let at = y * pitch as usize;
-                if at + row > image.len() || at + row > title.len() {
+            for y in 0..it.h as usize {
+                let at = y * pitch;
+                if at + row > image.len() {
                     break;
                 }
                 differing += image[at..at + row].iter().zip(&title[at..at + row]).filter(|(a, b)| a != b).count();
@@ -254,12 +284,58 @@ impl VulkanBackend {
                 same += 1;
             } else {
                 differ += 1;
-                out.push(format!("texcheck in place: {id:#x} differs {:.2}% ({differing}/{total}) at {address:#x} {w}x{} pitch {pitch}",
-                    100.0 * differing as f64 / total.max(1) as f64, self.images.get(&id).map_or(0, |i| i.desc.height)));
+                out.push(format!("texcheck in place: {:#x} differs {:.2}% ({differing}/{total}) at {:#x} {}x{} pitch {pitch}",
+                    it.id, 100.0 * differing as f64 / total.max(1) as f64, it.address, it.w, it.h));
             }
-            self.d.free_buf(b);
+            self.d.free_buf(it.image);
+            self.d.free_buf(it.title);
         }
         out.push(format!("texcheck in place: {same} images match the title's bytes, {differ} differ"));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use frame::d3d::ResourceDesc;
+    use frame::texture::{TexKey, TextureInfo};
+
+    /// The in-place pass over a texture in a GPU-only view (nothing mapped for the CPU, as the title's 0x800
+    /// view spaces): the title side is copied on the GPU, so the pass compares instead of faulting on the
+    /// first byte (the city and boat cores of 2026-12-05). The rows are 400 bytes in a 512-byte pitch: the
+    /// padding no image copy writes is not compared. Needs the GPU (umem's device):
+    /// `cargo test -p vkback --lib -- --ignored texcheck --test-threads=1`.
+    #[test]
+    #[ignore = "needs the GPU (umem device)"]
+    fn texcheck_in_place_reads_a_gpu_only_view_on_the_gpu() {
+        let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
+        let w = umem::reserve(Some(0x2b00_0000_0000), 256 << 20).expect("reserve");
+        let pool = mem.create_pool(umem::Kind::GttCached, 64 << 20, 4 << 20).unwrap();
+        let (cpu, gpu) = (w, w + (128 << 20));
+        mem.pool_view(pool, 0, 64 << 10, cpu).unwrap();
+        mem.pool_view_gpu_only(pool, 0, 64 << 10, gpu, None).unwrap();
+        // The texture's bytes, written through the CPU view of the same pages (padding included).
+        for i in 0..64usize << 10 {
+            unsafe { ((cpu + i) as *mut u8).write_volatile((i * 7 + i / 512) as u8) };
+        }
+        let dir = std::env::temp_dir().join("vkback-texcheck");
+        let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
+        let cfg = crate::Config { tools, capture: dir, shaders: vec![], skip_upload: Default::default(), heap_slots: crate::layout::HEAP_SLOTS, heap_addrs: Default::default() };
+        let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
+        let mut be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem.clone()))).expect("backend");
+        // R8G8B8A8_UNORM, 100x32, console linear (layout 1).
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 100, height: 32, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 1, flags: 0 };
+        let key = TexKey::Object(1);
+        let at = gpu as u64;
+        be.tex = Some(Box::new(move |k: &TexKey| Some((TextureInfo::build(*k, desc, Some(at), None, 0)?, None))));
+        let img = be.make_linear_in_place(&desc, key).expect("make").expect("bound in place over the GPU-only view");
+        assert_eq!(be.tex_in_place.layouts[&img.image], (at, 512, 512 * 32, 100, 32));
+        be.images.insert(1, img);
+        be.img_slots.insert(1, vec![0]);
+        let queued = be.texcheck_inplace_start();
+        assert_eq!(queued, ["texcheck in place: 1 images queued for readback, 0 not queued (0 of them: title bytes not one GPU range)"]);
+        let lines = (0..1000).map(|_| be.texcheck_inplace_poll()).find(|l| !l.is_empty()).expect("the readback completes");
+        assert_eq!(lines, ["texcheck in place: 1 images match the title's bytes, 0 differ"]);
+        std::mem::forget(be);
     }
 }
