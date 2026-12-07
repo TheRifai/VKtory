@@ -20,7 +20,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p xtask 
 dir = "."
 cmd = "cargo test -p victory-gpu --lib --locked"
 [gpu-lib.floor]
-"victory_gpu src/lib.rs" = 56
+"victory_gpu src/lib.rs" = 57
 
 [greenfield]
 dir = "greenfield"
