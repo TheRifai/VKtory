@@ -17,8 +17,10 @@ mod blend;
 mod line;
 mod lookback;
 mod overlay;
+mod ring;
 mod scale;
 mod shot;
+mod slot;
 mod xcb;
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
@@ -28,12 +30,18 @@ pub enum Source<'a> {
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
+/// Reads the presenter's start switches (`VKB_BLIT_RING`, ring.rs): a bad value stops the start.
+pub(crate) fn init() {
+    ring::slots();
+}
+
 /// The X window of the title's HWND (0: none known yet), from the PE side.
 static GAME_WINDOW: AtomicU64 = AtomicU64::new(0);
 
 /// Why a finished title frame was not shown, counted since the start (a report only, never read back):
-/// window minimised, the last present still queued on the submission thread, the last blit's fence not
-/// signaled, no swapchain image free at once, swapchain out of date at the acquire.
+/// window minimised, the last present still queued on the submission thread, no blit slot free (every
+/// slot's fence not signaled yet; with one slot: the last blit's), no swapchain image free at once,
+/// swapchain out of date at the acquire.
 static SKIPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SKIP_MINIMISED: usize = 0;
 const SKIP_QUEUED: usize = 1;
@@ -140,14 +148,24 @@ impl Window {
                 false
             }
             Err(Failed(e)) => {
-                // Every failure, at most one line a second.
-                self.errors += 1;
-                if self.last_error.is_none_or(|t| t.elapsed().as_secs() >= 1) {
-                    self.last_error = Some(std::time::Instant::now());
-                    log(&format!("vkback live: present failed ({} so far): {e}", self.errors));
-                }
+                self.failed(&e, "", log);
                 false
             }
+            Err(Ended(e)) => {
+                // Its drop waits for the queue and retires every slot; the next frame makes a new one.
+                self.presenter = None;
+                self.failed(&e, "; the presenter is made again at the next frame", log);
+                false
+            }
+        }
+    }
+
+    /// Every failure, at most one line a second.
+    fn failed(&mut self, e: &str, then: &str, log: &mut dyn FnMut(&str)) {
+        self.errors += 1;
+        if self.last_error.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            self.last_error = Some(std::time::Instant::now());
+            log(&format!("vkback live: present failed ({} so far): {e}{then}", self.errors));
         }
     }
 }
@@ -155,9 +173,14 @@ impl Window {
 enum ShowError {
     /// The game window was destroyed.
     Gone,
+    /// The presenter stays usable (nothing was acquired or submitted).
     Failed(String),
+    /// The presenter must go: an image was acquired and cannot be presented (its slot's acquire semaphore
+    /// keeps a pending signal), a blit's submission failed (its fence never signals), or a fence cannot be
+    /// read. No slot is returned to the ring in such a state; `recreate` would keep the semaphores.
+    Ended(String),
 }
-use ShowError::{Failed, Gone};
+use ShowError::{Ended, Failed, Gone};
 
 impl From<String> for ShowError {
     fn from(e: String) -> Self {
@@ -183,23 +206,22 @@ struct Presenter {
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     extent: vk::Extent2D,
-    acquire: vk::Semaphore,
     /// Per swapchain image: signalled by its blit, waited for by its present (vkd3d-proton swapchain.c
     /// `vk_release_semaphores[swapchain_index]`, :2635/:3028). One semaphore for all images was signalled
     /// again by the next blit while the present engine could still be waiting on it; an image's own one
     /// is free again once that image is acquired again (its present is done then).
     done: Vec<vk::Semaphore>,
-    fence: vk::Fence,
-    /// The last blit's fence is not waited for yet (it is polled at the next show, never waited for).
-    in_flight: bool,
+    /// The blit slots (slot.rs) and their order (ring.rs): a slot's fence is polled at the next shows, oldest
+    /// first, never waited for.
+    slots: Vec<slot::Slot>,
+    ring: ring::Ring,
     /// The presents handed to the submission thread and their results (`Queued`).
     out: Arc<(Mutex<Out>, Condvar)>,
-    /// Presents skipped: the window minimised, the last present still queued, the last blit not done, no
+    /// Presents skipped: the window minimised, the last present still queued, no blit slot free, no
     /// swapchain image free at once, or the swapchain out of date (`skip_counts` splits them for title frames).
     skipped: u64,
     /// The performance panel (overlay.rs).
     overlay: crate::overlay::Panel,
-    cb: vk::CommandBuffer,
     presented: u64,
     /// The present id of the last present handed over (VK_KHR_present_id; 0: none yet). Ids rise
     /// across swapchains, as the extension asks of one surface's presents.
@@ -209,10 +231,10 @@ struct Presenter {
     shown: Option<std::sync::mpsc::Sender<Shown>>,
     /// The swapchain's device: freed with the presenter.
     dev: ash::Device,
-    /// The presenter's own command pool, for `cb` alone. Made, used (reset, record) and destroyed
-    /// on the thread that calls `Window::show` (the renderer); the submission thread only submits
-    /// `cb` (vkQueueSubmit needs no pool synchronisation). Before cmdpool-2 `cb` came from the
-    /// renderer's `Dev::pool`, which is legal only while both stay on one thread; with its own pool
+    /// The presenter's own command pool, for the slots' command buffers alone. Made, used (reset, record)
+    /// and destroyed on the thread that calls `Window::show` (the renderer); the submission thread only
+    /// submits them (vkQueueSubmit needs no pool synchronisation). Before cmdpool-2 the command buffer came
+    /// from the renderer's `Dev::pool`, which is legal only while both stay on one thread; with its own pool
     /// the presenter is out of `Dev::pool`'s recycling, trims and ledger (cbpool.rs) altogether.
     pool: vk::CommandPool,
     /// The swapchain's format.
@@ -223,9 +245,6 @@ struct Presenter {
     keep: bool,
     held: Option<(vk::Image, vk::DeviceMemory)>,
     held_full: bool,
-    /// The line's pixels, read by the blend draw (rewritten only once `fence` says the last
-    /// present is done).
-    panel: Option<crate::dev::Buf>,
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
@@ -236,11 +255,10 @@ struct Presenter {
     /// The title frame's (size, format) last logged.
     src_seen: Option<(u32, u32, vk::Format)>,
     /// Screenshots (shot.rs): the mark not taken yet (hotkey.rs; taken at the next title frame), the
-    /// readback buffers (made with the swapchain while `VKB_LIVE_SHOT` is set, host-cached), and the copy
-    /// recorded in the last blit, handed to the writer threads by the first present that finds its fence done.
+    /// readback buffers (made with the swapchain while `VKB_LIVE_SHOT` is set, host-cached); the copy
+    /// recorded in a blit is its slot's `pending`, handed to the writer threads when the slot is retired.
     mark_req: Option<(u32, u64)>,
-    ring: Vec<Arc<shot::ReadBuf>>,
-    pending: Option<shot::Taken>,
+    shots: Vec<Arc<shot::ReadBuf>>,
     /// `VKB_TLCAP`: the last shown frames, dumped by a mark (lookback.rs).
     lookback: Option<lookback::Lookback>,
 }
@@ -290,14 +308,12 @@ impl Presenter {
                 swapchain: vk::SwapchainKHR::null(),
                 images: vec![],
                 extent: vk::Extent2D { width: w, height: h },
-                acquire: vk::Semaphore::null(),
                 done: vec![],
-                fence: vk::Fence::null(),
-                in_flight: false,
+                slots: vec![],
+                ring: ring::Ring::new(ring::slots()),
                 out: Default::default(),
                 skipped: 0,
                 overlay: Default::default(),
-                cb: vk::CommandBuffer::null(),
                 presented: 0,
                 present_id: 0,
                 shown: None,
@@ -307,9 +323,8 @@ impl Presenter {
                 keep: true,
                 held: None,
                 held_full: false,
-                panel: None,
                 blend: None,
-                scale: match scale::Scale::new(d) {
+                scale: match scale::Scale::new(d, ring::slots()) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         log(&format!("vkback live: {e}; the title frame is shrunk with the bilinear blit"));
@@ -319,8 +334,7 @@ impl Presenter {
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
                 src_seen: None,
                 mark_req: None,
-                ring: vec![],
-                pending: None,
+                shots: vec![],
                 lookback: lookback::Lookback::new(d, log),
             };
             // From here on Drop frees what was made.
@@ -331,14 +345,15 @@ impl Presenter {
             if !p.surface_fn.get_physical_device_surface_support(d.phys, d.family, p.surface).unwrap_or(false) {
                 return Err("queue family cannot present to the surface".into());
             }
-            let sem = || d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string());
-            p.acquire = sem()?;
-            p.fence = d.dev.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
             p.pool = d
                 .dev
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(d.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(|e| e.to_string())?;
-            p.cb = d.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p.pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            for _ in 0..p.ring.len() {
+                p.slots.push(slot::Slot::new(d, p.pool)?);
+            }
+            // The arm's evidence in the run log (A/B runs of VKB_BLIT_RING).
+            log(&format!("vkback live: blit slots {} (VKB_BLIT_RING={})", p.ring.len(), u8::from(p.ring.len() > 1)));
             p.recreate(d)?;
             if d.present_wait && crate::lat::on() {
                 p.shown = shown(ash::khr::present_wait::Device::new(&d.instance, &d.dev), p.out.clone());
@@ -361,10 +376,8 @@ impl Presenter {
                 let _ = d.dev.queue_wait_idle(d.queue);
             }
             self.free_held();
-            // The device is idle: the last blit's copy is done.
-            if let Some(t) = self.pending.take() {
-                shot::done(t);
-            }
+            // The queue is idle: every slot's blit is done (or never ran).
+            self.retire_all();
             let caps = self.surface_fn.get_physical_device_surface_capabilities(d.phys, self.surface).map_err(|e| e.to_string())?;
             let extent = if caps.current_extent.width != u32::MAX { caps.current_extent } else { self.extent };
             if extent.width == 0 || extent.height == 0 {
@@ -429,12 +442,13 @@ impl Presenter {
             return;
         }
         let need = u64::from(self.extent.width) * u64::from(self.extent.height) * 4;
-        self.ring.retain(|b| b.buf.size >= need);
-        while self.ring.len() < shot::RING {
+        let want = shot::ring_len(self.ring.len());
+        self.shots.retain(|b| b.buf.size >= need);
+        while self.shots.len() < want {
             match shot::ReadBuf::new(d, need) {
-                Ok(b) => self.ring.push(b),
+                Ok(b) => self.shots.push(b),
                 Err(e) => {
-                    eprintln!("vkback live: screenshot buffer not made ({e}); {} of {} in the ring", self.ring.len(), shot::RING);
+                    eprintln!("vkback live: screenshot buffer not made ({e}); {} of {want} in the ring", self.shots.len());
                     break;
                 }
             }
@@ -492,9 +506,10 @@ impl Presenter {
         }
     }
 
-    /// Records the picture into swapchain image `dst` (left in TRANSFER_DST_OPTIMAL): the title's
-    /// frame letterboxed (and into the held copy), or the held copy with the compile line over it.
-    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, what: &Source) -> Result<(), String> {
+    /// Records the picture into swapchain image `dst` (left in TRANSFER_DST_OPTIMAL) with blit slot `k`'s
+    /// resources: the title's frame letterboxed (and into the held copy), or the held copy with the compile
+    /// line over it.
+    unsafe fn compose(&mut self, d: &Dev, cb: vk::CommandBuffer, k: usize, idx: usize, dst: vk::Image, what: &Source) -> Result<(), String> {
         let range = color_range();
         let to_dst = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
@@ -503,7 +518,8 @@ impl Presenter {
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .image(dst)
             .subresource_range(range);
-        // The held copy was read or written by earlier presents' transfers on this queue.
+        // The held copy was read or written by earlier presents' transfers on this queue (single for all
+        // slots: the queue runs the blits in order, and these barriers order them on it).
         let held_b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
         let tt = |cb| unsafe {
             let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ);
@@ -525,7 +541,7 @@ impl Presenter {
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let flags = if shrink { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
-                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32) {
+                        (Some(sc), Some(_)) => match sc.prepare(d, cb, k, src, fmt, bw as u32, bh as u32) {
                             Ok(()) => true,
                             Err(e) => {
                                 eprintln!("vkback live: {e}; this frame is shrunk with the bilinear blit");
@@ -542,16 +558,16 @@ impl Presenter {
                         .image(src)
                         .subresource_range(range);
                     // The title's last write to the frame -> the filter's read (or the blit's); the
-                    // intermediate's earlier reads (the previous present's copy) are ordered by the
-                    // same all-commands source stage.
+                    // slot's intermediate's earlier reads (its previous present's copy) are ordered by
+                    // the same all-commands source stage.
                     let to = if filter { vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER } else { vk::PipelineStageFlags::TRANSFER };
                     d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[held_b], &[], &[to_dst, src_b]);
                     if let Some(sc) = self.scale.as_mut() {
-                        sc.stamp_begin(cb);
+                        sc.stamp_begin(cb, k);
                     }
                     let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                     let (from, from_layout, from_size, filter_kind) = if filter {
-                        (self.scale.as_ref().unwrap().image(), vk::ImageLayout::GENERAL, (bw, bh), vk::Filter::NEAREST)
+                        (self.scale.as_ref().unwrap().image(k), vk::ImageLayout::GENERAL, (bw, bh), vk::Filter::NEAREST)
                     } else {
                         (src, vk::ImageLayout::GENERAL, (w as i32, h as i32), if shrink || (bw as u32, bh as u32) != (w, h) { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
                     };
@@ -578,7 +594,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), flags.unwrap());
+                        self.scale.as_ref().unwrap().record(cb, k, (w, h), (bw as u32, bh as u32), flags.unwrap());
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -593,12 +609,12 @@ impl Presenter {
                         self.held_full = true;
                     }
                     if let Some(sc) = self.scale.as_mut() {
-                        sc.stamp_end(cb);
+                        sc.stamp_end(cb, k);
                     }
                     // The line stays on for a moment after a wait (pipewait `LINGER`); the held copy
                     // above is the clean picture.
                     if let Some((text, done, total)) = line {
-                        self.draw_line(d, cb, idx, dst, text, done, total)?;
+                        self.draw_line(d, cb, k, idx, dst, text, done, total)?;
                     }
                 }
                 Source::Overlay { text, done, total } => {
@@ -613,7 +629,7 @@ impl Presenter {
                         }
                         None => d.dev.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &black, &[range]),
                     }
-                    self.draw_line(d, cb, idx, dst, text, done, total)?;
+                    self.draw_line(d, cb, k, idx, dst, text, done, total)?;
                 }
             }
         }
@@ -671,7 +687,7 @@ impl Presenter {
         }
         let (ew, eh) = (self.extent.width, self.extent.height);
         let need = u64::from(ew) * u64::from(eh) * 4;
-        let buf = (mark.is_some() || req).then(|| self.ring.iter().find(|b| b.free_for(need)).cloned()).flatten();
+        let buf = (mark.is_some() || req).then(|| self.shots.iter().find(|b| b.free_for(need)).cloned()).flatten();
         if let Some(b) = &buf {
             b.lend();
         }
@@ -692,7 +708,7 @@ impl Presenter {
                 log(&format!("vkback mark {n}: screenshot of shown frame {} (title present {present}) {ew}x{eh} copied in its present submission -> {}", self.presented + 1, path.display()));
                 outs.push(shot::Out::Png { n, path });
             } else {
-                log(&format!("vkback mark {n}: no screenshot (no free readback buffer of {ew}x{eh}: {} in the ring)", self.ring.len()));
+                log(&format!("vkback mark {n}: no screenshot (no free readback buffer of {ew}x{eh}: {} in the ring)", self.shots.len()));
             }
         }
         let src = if src_dump {
@@ -735,13 +751,14 @@ impl Presenter {
             Source::Title { src, w, h, fmt, .. } => (src, w, h, fmt),
             Source::Overlay { .. } => (vk::Image::null(), 0, 0, vk::Format::UNDEFINED),
         };
-        // The last present's outcome (it ran on the submission thread since).
+        // The last present's outcome (it ran on the submission thread since). A failed submission's fence
+        // never signals and its acquire semaphore keeps its signal: the presenter ends (`Ended`).
         let (submitted, presented) = {
             let mut g = lock_out(&self.out.0);
             (g.submitted.take(), g.presented.take())
         };
         if let Some(e) = submitted {
-            return Err(Failed(format!("present submit: {e}")));
+            return Err(Ended(format!("present submit: {e}")));
         }
         match presented {
             Some(vk::Result::ERROR_OUT_OF_DATE_KHR) | Some(vk::Result::SUBOPTIMAL_KHR) => self.recreate(d)?,
@@ -749,6 +766,10 @@ impl Presenter {
             None => {}
         }
         self.follow(d, log)?;
+        // Slots whose blit is done come free (ring.rs), minimised or not, so shots are handed on at once.
+        // The newest is left alone while its present is still queued (see the check below).
+        let queued = lock_out(&self.out.0).queued > 0;
+        self.retire(queued, log).map_err(Ended)?;
         if !self.mapped {
             self.skipped += 1;
             count_skip(SKIP_MINIMISED, &what);
@@ -760,37 +781,26 @@ impl Presenter {
                 return Err(Failed(format!("present source format {fmt:?} cannot be blitted")));
             }
             // The submission thread still has the last present (`Queued::run`): its vkQueueSubmit
-            // takes `fence` and its vkQueuePresentKHR takes `swapchain`, and both parameters must be
-            // externally synchronized (Vulkan spec, "Threading Behavior"), so neither the fence check
-            // nor the acquire below may run beside it. Not waited for either, for the reason the
-            // fence check gives: this frame is not shown. While it is queued its fence cannot be
-            // signaled yet, so only the time between its submit and its present's return skips a
-            // frame that the fence check alone would have shown.
-            if lock_out(&self.out.0).queued > 0 {
+            // takes its slot's fence and its vkQueuePresentKHR takes `swapchain`, and both parameters must
+            // be externally synchronized (Vulkan spec, "Threading Behavior"), so neither the acquire below
+            // nor that fence's check may run beside it. Not waited for either, for the reason the slot
+            // check gives: this frame is not shown. Only the time between its submit and its present's
+            // return skips a frame here.
+            if queued {
                 self.skipped += 1;
                 count_skip(SKIP_QUEUED, &what);
                 return Ok(());
             }
-            // The previous blit (and the frame before it on this queue) is done long since, as a
-            // rule; its semaphores and command buffer are free again after this.
-            if self.in_flight {
-                // Not done yet (it runs behind the frames before it on the queue): this frame is
-                // not shown rather than waited for. Waiting here held the renderer for up to 1.8 s
-                // behind a slow GPU frame (greenfield/main-cpu g26, latency trace).
-                if !d.dev.get_fence_status(self.fence).unwrap_or(true) {
-                    self.skipped += 1;
-                    count_skip(SKIP_FENCE, &what);
-                    return Ok(());
-                }
-                d.dev.reset_fences(&[self.fence]).map_err(|e| e.to_string())?;
-                self.in_flight = false;
-                if let Some(t) = self.pending.take() {
-                    shot::done(t);
-                }
-                if let Some(sc) = self.scale.as_mut() {
-                    sc.collect(log, "filter");
-                }
-            }
+            // A free blit slot (ring.rs): its command buffer, fence, semaphore and buffers are free again. None
+            // (every slot's blit still runs behind the frames before it on the queue): this frame is not
+            // shown rather than waited for. Waiting here held the renderer for up to 1.8 s behind a slow GPU
+            // frame (greenfield/main-cpu g26, latency trace). Checked before the acquire: an acquired image
+            // must be presented.
+            let Some(k) = self.ring.free() else {
+                self.skipped += 1;
+                count_skip(SKIP_FENCE, &what);
+                return Ok(());
+            };
             if src != vk::Image::null() && self.src_seen != Some((w, h, fmt)) {
                 self.src_seen = Some((w, h, fmt));
                 log(&format!(
@@ -810,7 +820,7 @@ impl Presenter {
             }
             // Never wait for the window: the title's fences are answered on this thread. No free
             // image now means this frame is not shown (live4-w2: up to 0.5 s per present waiting).
-            let idx = match self.swap_fn.acquire_next_image(self.swapchain, 0, self.acquire, vk::Fence::null()) {
+            let idx = match self.swap_fn.acquire_next_image(self.swapchain, 0, self.slots[k].acquire, vk::Fence::null()) {
                 Ok((i, _)) => i,
                 Err(vk::Result::TIMEOUT) | Err(vk::Result::NOT_READY) => {
                     self.skipped += 1;
@@ -825,20 +835,71 @@ impl Presenter {
                 }
                 Err(e) => return Err(Failed(format!("acquire: {e}"))),
             };
-            let dst = self.images[idx as usize];
-            let cb = self.cb;
+            // Image `idx` is ours and the slot's semaphore will be signalled: from here an error ends the
+            // presenter (`Ended`), and a shot already lent its buffers gives them back.
+            let mut taken = None;
+            if let Err(e) = self.record_blit(d, k, idx, &what, (src, w, h, fmt), &mut taken, log) {
+                if let Some(t) = taken {
+                    shot::give_up(t, "its present was not recorded");
+                }
+                return Err(Ended(format!("present recording: {e}")));
+            }
+            // On the submission thread, after the frame's work (`Queued::run`).
+            lock_out(&self.out.0).queued += 1;
+            self.present_id += 1;
+            let s = &self.slots[k];
+            let job = Queued {
+                id: d.present_wait.then_some(self.present_id),
+                shown: self.shown.clone(),
+                dev: d.dev.clone(),
+                swap_fn: self.swap_fn.clone(),
+                queue: d.queue,
+                cb: s.cb,
+                acquire: s.acquire,
+                done: self.done[idx as usize],
+                fence: s.fence,
+                swapchain: self.swapchain,
+                idx,
+                out: self.out.clone(),
+            };
+            run(Box::new(move || job.run()));
+            self.ring.submitted(k);
+            self.slots[k].pending = taken;
+            self.presented += 1;
+        }
+        Ok(())
+    }
+
+    /// Records blit slot `k`'s command buffer for swapchain image `idx`: the composed picture, the panel, the
+    /// look-back copy and this frame's screenshot copies (`taken`, set as soon as buffers are lent, so the
+    /// caller can give them back on an error).
+    ///
+    /// The title's present source (`src`) is read by this blit on the GPU later, behind the frame's work, with
+    /// up to [`ring::RING_ON`] blits in flight. Nothing here keeps it alive, and nothing needs to: the backend
+    /// frees an image only once its timeline passes the serial it was retired at (retire.rs `retire`, tag
+    /// `serial + 1`), and `src` is one the backend still holds now (`image_of`), so its tag is at least the
+    /// next submission's serial. The blit goes to the one queue before that submission (`queue_call` runs it
+    /// on the submission thread in order with the batches, after the ones sent so far), and a timeline signal
+    /// waits for all work submitted before it (Vulkan spec, "Semaphore Signaling": its first synchronization
+    /// scope holds every command earlier in submission order). So each blit in flight, however many, is done
+    /// before the image can go. The `.src` dump and the look-back copy read it in the same submission.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record_blit(&mut self, d: &Dev, k: usize, idx: u32, what: &Source, (src, w, h, fmt): (vk::Image, u32, u32, vk::Format), taken: &mut Option<shot::Taken>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let dst = self.images[idx as usize];
+        let cb = self.slots[k].cb;
+        let range = color_range();
+        unsafe {
             d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
-            let range = color_range();
-            self.compose(d, cb, idx as usize, dst, &what)?;
-            // The panel goes on top of the composed frame; its buffer is free (the fence check above).
-            self.overlay.record(d, cb, dst, self.extent, self.format, log);
+            self.compose(d, cb, k, idx as usize, dst, what)?;
+            // The panel goes on top of the composed frame; the slot's upload buffer is free (the slot is).
+            self.overlay.record(d, cb, k, dst, self.extent, self.format, log);
             if let Some(l) = self.lookback.as_mut() {
                 l.record(d, cb, src, w, h, fmt);
             }
             // Screenshots (shot.rs): this frame's copies ride in its own submission; timed for the shot's line.
             let t_shot = std::time::Instant::now();
-            let mut taken = self.take_shot(d, (src, w, h, fmt), log);
+            *taken = self.take_shot(d, (src, w, h, fmt), log);
             if let Some(sd) = taken.as_ref().and_then(|t| t.src.as_ref()) {
                 let region = vk::BufferImageCopy::default()
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
@@ -876,30 +937,9 @@ impl Presenter {
                 .subresource_range(range);
             d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[to_present]);
             d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
-            // On the submission thread, after the frame's work (`Queued::run`).
-            lock_out(&self.out.0).queued += 1;
-            self.present_id += 1;
-            let job = Queued {
-                id: d.present_wait.then_some(self.present_id),
-                shown: self.shown.clone(),
-                dev: d.dev.clone(),
-                swap_fn: self.swap_fn.clone(),
-                queue: d.queue,
-                cb,
-                acquire: self.acquire,
-                done: self.done[idx as usize],
-                fence: self.fence,
-                swapchain: self.swapchain,
-                idx,
-                out: self.out.clone(),
-            };
-            run(Box::new(move || job.run()));
-            self.in_flight = true;
             if let Some(t) = taken.as_mut() {
                 t.cost_us = t_shot.elapsed().as_secs_f64() * 1e6;
             }
-            self.pending = taken;
-            self.presented += 1;
         }
         Ok(())
     }
@@ -918,12 +958,10 @@ impl Drop for Presenter {
             }
             self.free_held();
             self.overlay.destroy(&self.dev);
-            // The device is idle: a recorded copy is done; the ring goes with the presenter (a buffer the
-            // writer threads still read is freed when they let go).
-            if let Some(t) = self.pending.take() {
-                shot::done(t);
-            }
-            self.ring.clear();
+            // The queue is idle: every slot's recorded copy is done (or its blit never ran); the ring goes
+            // with the presenter (a buffer the writer threads still read is freed when they let go).
+            self.retire_all();
+            self.shots.clear();
             self.blend = None;
             self.scale = None;
             if self.swapchain != vk::SwapchainKHR::null() {
@@ -932,21 +970,15 @@ impl Drop for Presenter {
             if self.surface != vk::SurfaceKHR::null() {
                 self.surface_fn.destroy_surface(self.surface, None);
             }
-            for s in std::iter::once(self.acquire).chain(self.done.drain(..)) {
-                if s != vk::Semaphore::null() {
-                    self.dev.destroy_semaphore(s, None);
-                }
+            for s in self.done.drain(..) {
+                self.dev.destroy_semaphore(s, None);
             }
-            if self.fence != vk::Fence::null() {
-                self.dev.destroy_fence(self.fence, None);
+            for mut s in std::mem::take(&mut self.slots) {
+                s.destroy(&self.dev);
             }
             if self.pool != vk::CommandPool::null() {
-                // Its command buffer with it.
+                // The slots' command buffers with it.
                 self.dev.destroy_command_pool(self.pool, None);
-            }
-            if let Some(b) = self.panel.take() {
-                self.dev.destroy_buffer(b.buf, None);
-                self.dev.free_memory(b.mem, None);
             }
             // Gone already if the game window was destroyed (an error event nobody reads then).
             (self.x.destroy_window)(self.conn, self.child);
@@ -970,8 +1002,9 @@ struct Out {
 /// One present for the submission thread: the blit's submission, then vkQueuePresent on the
 /// semaphore it signals, both under the queue lock, as `show` did on the renderer before. The
 /// renderer keeps acquire and recording: acquire never waits (timeout 0) and runs only once no
-/// `Queued` is left (`Out::queued`, as the swapchain needs external synchronization), and the
-/// command buffer, semaphores and fence are reused only once `fence` says the blit is done.
+/// `Queued` is left (`Out::queued`, as the swapchain needs external synchronization), and a blit
+/// slot's command buffer, acquire semaphore and fence are reused only once its `fence` says its blit
+/// is done (ring.rs; up to K slots are in flight, at most one of them still queued here).
 struct Queued {
     /// The present id (VK_KHR_present_id), when present waits are on.
     id: Option<u64>,
