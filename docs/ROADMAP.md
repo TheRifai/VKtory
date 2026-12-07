@@ -109,8 +109,10 @@ owner. Picture and stability bugs that block measurement still jump the queue.
 
 **Phase 0: one benchmark, run every night (first, days not weeks).**
 - Scripted routes, run by a plain script (no agent session per run): a city drive (city70), the prison, the camp
-  gunfight, a boat load. Per route: 1 % low fps, frames over 33.3 ms, hitches over 100 ms, then the mean. Finish
-  `tools/bench` for this.
+  gunfight, a boat load. Per route: 1 % low fps, frames over 33.3 ms, hitches over 100 ms, then the mean.
+- A plain-script A/B/B/A runner that reports made and shown fps and the spread between the two control runs (E_ctrl):
+  a difference no larger than E_ctrl is not a claim. This is the Phase 0 exit item; `tools/bench` comes after it.
+- Shader store clean-up (`vk-store gc`): the store grows with every translator version.
 - A nightly run of the latest build against the day before, with one results table. Speed claims still use A/B/B/A in
   the city and the prison (and the boat for streaming or memory changes), batched where possible.
 - A frame budget per heavy scene: one GPU profiler capture (RGP) and one CPU profiler capture (Tracy) each, split into
@@ -123,25 +125,30 @@ Exit: every change can be judged with one command, and the frame budget names th
 
 **Phase 1, M1 "no hitches": zero freezes over 100 ms on the benchmark routes with a warm cache; a first (cold) run is
 counted apart and has none over 250 ms after the warm-up.**
-1. Shader and pipeline compiles never happen during play: record every pipeline the title makes, build them ahead of
-   time at load or in a first-run warm-up (the vkd3d-proton / Fossilize way), and keep the cache across runs.
-2. Frame pacing: no frame is made that is not shown (14 % were dropped in the owner's session), then even delivery at
-   60 Hz without VRR. Presentwait stays parked unless the frame budget says otherwise.
-3. Streaming hitches: the always-bound memory window (gate in flight) and sparse-bind step 0, the texture refill loop,
-   then the memory model (M2 item 1).
+1. The always-bound memory window: finished and measured work, merged after its final review.
+2. Shader and pipeline compiles never happen during play, in stages: (A) start a low-priority build for every
+   pipeline the title creates; (B) hold at the menu until the builds are done; (C) translate every stored shader
+   offline; (D) prove it with the driver's own counter (no pipeline compiled after world entry). A pipeline-library
+   fallback only if (D) fails. The cache is kept across runs, with its size limit set and logged.
+3. Frame pacing: no frame is made that is not shown (5 % in scripted runs, 14 % in a recorded play session). Size it
+   first with a counter per skip reason, then a ring of blit resources; a present thread only if skips remain. Then
+   even delivery at 60 Hz without VRR. Presentwait stays parked unless the frame budget says otherwise.
+4. Streaming hitches: sparse-bind step 0, the texture refill loop, then the memory model (M2 item 1).
 
 M1 and M2 overlap: M2 item 1 starts as soon as its research is in. The exit bars are strict, the order is not.
 
 **Phase 2, M2 "steady 30" on every benchmark route (exit below).**
-1. The memory model: emulate less where the title does not depend on it. Adopt the proven fork ideas behind switches:
-   catching writes through physical-page views (also the lead for the Series S hang, #48), the title's own GPU-access
-   flags to skip watching CPU-only memory, and plain memory in place of the console's page swaps where it is safe.
+1. The memory model: emulate less where the title does not depend on it, behind switches: plain memory in place of
+   the console's page swaps where it is safe. For the Series S hang (#48): record the writes the watch may miss and
+   run it once on that console version, with a time limit.
 2. Cheaper descriptor-table mirroring (about 6.1 million heap writes a second now).
 3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (CNF's shader replacement shows
    the way; the asset-policy question is the owner's to decide first). Only if the frame budget shows GPU passes among
    the top three costs in the city or the prison.
 4. The frame chain in the city, the spikes in the prison, and the ranked GPU cuts (refills, native indirect count,
-   walker translation), as the frame budget ranks them.
+   walker translation), as the frame budget ranks them. The ray-tracing track runs in this order: counts, guards
+   on the acceleration structures, a guard on the ray walk that must never fire on good structures, then the hardware
+   box test.
 
 Exit: on every benchmark route (city drive and gunfight included), the 99th-percentile frame time at or under 35.7 ms
 (28 fps) and the mean at or under 33.3 ms. The project goal stays every frame at or under 33.3 ms.
