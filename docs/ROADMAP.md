@@ -102,38 +102,67 @@ makes speed numbers meaningless) or come after it.
 
 ## Order of work
 
-**Phase 0: a trustworthy baseline (now).**
-- Finish `tools/bench`.
-- City (scripted turns) and prison baselines on main: recorded 2026-12-04 (see above). The boat baseline is still due.
-- Rebase and re-gate the GTT age sweep.
+Set 2026-12-06 with the owner: fix first, measure only to decide. Work is ranked by what a player feels: hitches first,
+then frame pacing, then the average frame rate. A diagnostic runs only when it settles a named decision. Every change
+lands behind a switch (default off until its gate passes); a fresh build of main plus passed switches is kept for the
+owner. Picture and stability bugs that block measurement still jump the queue.
 
-Exit: every PR can be judged with one command, and the baseline numbers are recorded.
+**Phase 0: one benchmark, run every night (first, days not weeks).**
+- Scripted routes, run by a plain script (no person or agent watching each run): a city drive (city70), the prison, the camp
+  gunfight, a boat load. Per route: p99 frame time, frames over 33.3 ms, hitches over 100 ms, then the mean.
+- A plain-script A/B/B/A runner that reports made and shown fps and the spread between the two control runs (E_ctrl):
+  a difference no larger than E_ctrl is not a claim. This is the Phase 0 exit item; `tools/bench` comes after it.
+- Shader store clean-up (`vk-store gc`): the store grows with every translator version.
+- A nightly run of the latest build against the day before, with one results table. Speed claims still use A/B/B/A in
+  the city and the prison (and the boat for streaming or memory changes), batched where possible.
+- A frame budget per heavy scene: one GPU profiler capture (RGP) and one CPU profiler capture (Tracy) each, split into
+  title logic, our translation and submit, GPU passes and waiting. The three biggest costs are the work list.
+- Phase 0 does not hold up M1 item 2: the owner's play session (2026-12-05) already names pipeline builds as the cause
+  of every stall over 1 s. Gate shots are taken at the native 3840x2160 window (the 1280x720 window of 2026-12-06 made
+  picture checks blind).
 
-**Phase 1: the biggest frame-time wins.**
-One change per PR, each proven by A/B/B/A in the city (scripted turns), the prison and the boat. In order:
-1. Picture fixes in flight: texture pops (`VKB_HOLD_DIRECT`; hold-old is closed), LOD cross-fade mask.
-2. The frame chain in the city. Step 1: measure which link the frame waits for (three delay probes, the title's fence waits, list close times, queue ids). Step 2, if step 1 allows: send a big Execute to the GPU in pieces. Step 3, if step 1 allows: write index slots early; then translate lists before their Execute or on several threads, after a design review. Presentwait stays parked.
-3. Spikes (the prison and every p99): sparse-bind step 0, then the always-bound memory window, then a bounded bind wait if still needed.
-4. The texture refill loop: counts first (jobs 39, 40), then one exact bound.
-5. GPU time: measure again first (DIAG-0), then the ranked cuts of `research/gpu-overhead` (refills, native indirect count, walker translation). Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching alone.
-6. The title's side: guard lock D-a (gate queued), D-b on paper. They move up only if the title-thread probe says so.
-7. Later or parked: GTT age sweep (rebase first), Goal J count, owner-gated system tests (sched_ext, SMT, stock clocks).
+Exit: every change can be judged with one command, and the frame budget names the top three costs.
 
-Exit: the mean frame time in the city and the prison is under 33.3 ms.
+**Phase 1, M1 "no hitches": zero freezes over 100 ms on the benchmark routes with a warm cache; a first (cold) run is
+counted apart and has none over 250 ms after the warm-up.**
+1. The always-bound memory window: finished and measured work, merged after its final review.
+2. Shader and pipeline compiles never happen during play, in stages: (A) start a low-priority build for every
+   pipeline the title creates; (B) hold at the menu until the builds are done; (C) translate every stored shader
+   offline; (D) prove it with the driver's own counter (no pipeline compiled after world entry). A pipeline-library
+   fallback only if (D) fails. The cache is kept across runs, with its size limit set and logged.
+3. Frame pacing: no frame is made that is not shown (5 % in scripted runs, up to 14 % in a play session with a screen recorder on the same card). Size it
+   first with a counter per skip reason, then a ring of blit resources; a present thread only if skips remain. Then
+   even delivery at 60 Hz without VRR. Presentwait stays parked unless the frame budget says otherwise.
+4. Streaming hitches: sparse-bind step 0, the texture refill loop, then the memory model (M2 item 1).
 
-**Phase 2: every frame under the line.**
-- Track 3 (spikes, stalls, streaming, pacing), with walk scripts through crowds.
+M1 and M2 overlap: M2 item 1 starts as soon as its research is in. The exit bars are strict, the order is not.
 
-Exit: p99 under 33.3 ms in all reference scenes, warm caches.
+**Phase 2, M2 "steady 30" on every benchmark route (exit below).**
+1. The memory model: emulate less where the title does not depend on it, behind switches: plain memory in place of
+   the console's page swaps where it is safe. For the Series S hang (#48): record the writes the watch may miss and
+   run it once on that console version, with a time limit.
+2. Cheaper descriptor-table mirroring (the heap is rewritten heavily every frame).
+3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (written from our own understanding
+   of the pass; the asset-policy question is decided first). Only if the frame budget shows GPU passes among
+   the top three costs in the city or the prison.
+4. The frame chain in the city, the spikes in the prison, and the ranked GPU cuts (refills, native indirect count,
+   walker translation), as the frame budget ranks them. The ray-tracing track runs in this order: counts, guards
+   on the acceleration structures, a guard on the ray walk that must never fire on good structures, then the hardware
+   box test.
 
-**Phase 3: parity and long sessions.**
-- Tracks 4 and 5: picture issues and long-session stability, with 60-minute runs in the bench.
+Exit: on every benchmark route (city drive and gunfight included), the 99th-percentile frame time at or under 35.7 ms
+(28 fps) and the mean at or under 33.3 ms. The project goal stays every frame at or under 33.3 ms.
 
-**Phase 4: reach and structure.**
-- Track 7 (8 GB cards, Series S, other drivers) and track 6 (translator, cleanups). Some cleanups can land earlier when they make a speed change simpler.
+**Phase 3, M3: Series S stable, long sessions.** The Series S hang (#48) fix, 60-minute runs on the benchmark, picture
+issues (texture pops, LOD cross-fade, black characters under VRAM pressure).
 
-Picture and stability bugs that block measurement (wrong lighting, crashes in a reference scene) jump the queue in
-any phase.
+**Phase 4, M4: 60 fps on screen.** Frame generation on a steady base, then reach and structure: 8 GB cards, other
+drivers, translator cleanups.
+
+**Kept from the earlier order.** Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching
+alone. Parked until the frame budget calls for them: the memory-watch lock changes, the GTT age sweep (rebase first), the count of left-over code to remove, owner-gated system tests (sched_ext, SMT, stock clocks). Work already at its gate (the
+LOD mask, texture pops, open PRs) finishes where it stands. The hook engine stays a diagnostics tool, default off, built
+between test runs.
 
 ## How work is judged
 

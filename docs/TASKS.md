@@ -700,6 +700,7 @@ to translate or compile new shaders are exempt and reported separately.
   in 3 s while playing. In play on 2026-12-01, objects popped in or went black for what felt like one frame and
   were fine again; this is the candidate, not proven (the F9 mark came seconds later). First: F9 or a capture at
   the moment it happens, then match the null slots to the objects.
+  Seen on main and on bcpack-goldens in the same gate (2026-12-06, city: hotel, sign, flag, one frame each).
   **The other slots left null and retried (issue #122, Seen on: cab86d1, house walk):** "slot left null for a cause
   that can pass (written again later)" 1,634 and "slot written at a retry (what it lacked is there now)" 113 in one
   window. Their causes (`slotwrite::Exit::Retry`): a buffer view of a buffer whose creation vkback has not seen
