@@ -48,6 +48,7 @@ pub fn run(
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     victory_hle::env::validate_switches().map_err(anyhow::Error::msg)?;
+    victory_gpu::validate_view_threads().map_err(anyhow::Error::msg)?;
     if execute {
         check_cpu_features()?;
     }

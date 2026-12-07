@@ -1,5 +1,12 @@
 # Standalone heap sync (greenfield/heap-sync, 2026-11-27)
 
+## Worker count
+
+The descriptor heap-sync pool defaults to a thread count scaled to the machine's logical CPUs.
+Set `VICTORY_VIEW_THREADS` to an integer from 1 through 16 to select the total including the
+calling thread. An empty, malformed or out-of-range value stops startup before the title is
+loaded. The setting is read once by `view_threads` in `crates/victory-gpu/src/spread.rs`.
+
 ## Current state (2026-11-27)
 
 - Known: in standalone the HostHeap is never made (the standalone bind returns before asking
