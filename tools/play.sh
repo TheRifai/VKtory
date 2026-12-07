@@ -18,8 +18,8 @@
 #                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
-#                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
-#                   them by rising time (bad lists exit 2 before the run); leave a burst time to finish
+#                   shot numbers are logged in <run>/autopress.txt. Events at the same second run in the
+#                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to finish
 #                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
 #                   A shot while another is open is skipped with a warning.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
@@ -38,25 +38,29 @@ sleep_world_at() {
 }
 
 stop_world_at_timer() {
-    [ -n "$WORLD_AT_SLEEP_PID" ] || return 0
+    [ -n "${WORLD_AT_SLEEP_PID:-}" ] || return 0
     kill "$WORLD_AT_SLEEP_PID" 2>/dev/null || true
     wait "$WORLD_AT_SLEEP_PID" 2>/dev/null || true
     WORLD_AT_SLEEP_PID=
 }
 
-validate_world_at() {
-    local ev n rest kind arg has_arg n_value last=-1 frames
+world_at() {
+    local mode=${1:-run} ev n rest kind arg has_arg n_value last=-1 frames
+    local t0 left shots=0 event_count=0
     local -a events
+    case $mode in check|run) ;; *) echo "world_at: internal mode '$mode'" >&2; return 2 ;; esac
     [ -n "${WORLD_AT:-}" ] || return 0
     if [ "${AUTOPRESS:-1}" != 1 ]; then
         echo "world_at: WORLD_AT requires AUTOPRESS=1" >&2
         return 2
     fi
+    [ "$mode" = check ] || t0=$(date +%s)
     IFS=';' read -ra events <<< "$WORLD_AT"
     for ev in "${events[@]}"; do
         ev=${ev#"${ev%%[![:space:]]*}"}
         ev=${ev%"${ev##*[![:space:]]}"}
         [ -n "$ev" ] || continue
+        event_count=$((event_count + 1))
         if [[ $ev != *:* ]]; then
             echo "world_at: bad event '$ev' (want N:kind[:arg])" >&2
             return 2
@@ -77,16 +81,26 @@ validate_world_at() {
             return 2
         fi
         n_value=$((10#$n))
-        if (( n_value <= last )); then
-            echo "world_at: times must rise; '$ev' does not follow the previous event" >&2
+        if (( n_value < last )); then
+            echo "world_at: time went back at '$ev'; events at the same second run in the order given" >&2
             return 2
         fi
         last=$n_value
+        if [ "$mode" = run ]; then
+            left=$((t0 + n_value - $(date +%s)))
+            [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events at the same second run in the order given)"
+            [ "$left" -gt 0 ] && sleep_world_at "$left"
+            grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
+        fi
         case $kind in
             key)
                 if [ -z "$arg" ]; then
                     echo "world_at: '$ev' needs a non-empty key line" >&2
                     return 2
+                fi
+                if [ "$mode" = run ]; then
+                    printf '%s\n' "$arg" >> "$D/keys.txt"
+                    echo "world_at: +$n s key '$arg' at $(date +%T)"
                 fi
                 ;;
             burst)
@@ -99,11 +113,31 @@ validate_world_at() {
                     echo "world_at: '$ev' needs a positive frame count" >&2
                     return 2
                 fi
+                if [ "$mode" = run ]; then
+                    if [ -e "$D/shot.req" ]; then
+                        echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
+                        continue
+                    fi
+                    # Write whole, then rename: vkback reads a .req it finds empty as one frame.
+                    printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                    echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
+                    shots=$((shots + frames))
+                fi
                 ;;
             shot)
                 if (( has_arg )); then
                     echo "world_at: '$ev' does not take an argument" >&2
                     return 2
+                fi
+                if [ "$mode" = run ]; then
+                    frames=1
+                    if [ -e "$D/shot.req" ]; then
+                        echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
+                        continue
+                    fi
+                    printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                    echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
+                    shots=$((shots + frames))
                 fi
                 ;;
             *)
@@ -112,11 +146,15 @@ validate_world_at() {
                 ;;
         esac
     done
+    if (( event_count == 0 )); then
+        echo "world_at: WORLD_AT contains no events" >&2
+        return 2
+    fi
 }
 
 # WORLD_AT_FUNCTIONS_END
 
-validate_world_at
+world_at check
 B=$(realpath -m "${1:-$VKTORY_BIN}")
 need "$B/victory.exe" "victory.exe (tools/build.sh)"
 need "$B/libvkback_unix.so" "libvkback_unix.so (tools/build.sh)"
@@ -168,44 +206,6 @@ autopress() {
     done
 }
 
-# WORLD_AT's events (see the header), sent while the world shows.
-# WORLD_AT_DISPATCH_BEGIN
-world_at() {
-    validate_world_at || return $?
-    [ -n "${WORLD_AT:-}" ] || return 0
-    local t0 ev n n_value kind arg left shots=0 frames
-    local -a events
-    t0=$(date +%s)
-    IFS=';' read -ra events <<< "$WORLD_AT"
-    for ev in "${events[@]}"; do
-        ev=${ev#"${ev%%[![:space:]]*}"}
-        ev=${ev%"${ev##*[![:space:]]}"}
-        [ -n "$ev" ] || continue
-        n=${ev%%:*}
-        n_value=$((10#$n))
-        kind=${ev#*:} arg=
-        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
-        left=$((t0 + n_value - $(date +%s)))
-        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
-        [ "$left" -gt 0 ] && sleep_world_at "$left"
-        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
-        case $kind in
-            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
-            burst|shot)
-                frames=1
-                [ "$kind" = shot ] || frames=$((10#$arg))
-                if [ -e "$D/shot.req" ]; then
-                    echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
-                    continue
-                fi
-                # Write whole, then rename: vkback reads a .req it finds empty as one frame.
-                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
-                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
-                shots=$((shots + frames)) ;;
-        esac
-    done
-}
-# WORLD_AT_DISPATCH_END
 run() {
     local autopress_pid= rc=0
     if [ "${AUTOPRESS:-1}" = 1 ]; then
@@ -242,7 +242,7 @@ run_with_save() (
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress world_at validate_world_at sleep_world_at stop_world_at_timer
+    export -f run autopress world_at sleep_world_at stop_world_at_timer
     export -f run_with_save
     # The lock runs the exported functions in a fresh shell. Keep the resolved
     # launcher path and options even when they came from the sourced config.

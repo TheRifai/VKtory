@@ -10,21 +10,23 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLAY = ROOT / "tools" / "play.sh"
+INVALID_WORLD_AT = (
+    "not-a-time:shot", ";", "60", "1:", "1:unknown", "1:burst",
+    "1:burst:0", "1:shot:frames", "1:shot:", "1:key:", "2:shot;1:shot",
+)
 
 
 def shell_functions():
     text = PLAY.read_text()
     start = text.index("# WORLD_AT_FUNCTIONS_BEGIN") + len("# WORLD_AT_FUNCTIONS_BEGIN")
     end = text.index("# WORLD_AT_FUNCTIONS_END", start)
-    dispatch_start = text.index("# WORLD_AT_DISPATCH_BEGIN") + len("# WORLD_AT_DISPATCH_BEGIN")
-    dispatch_end = text.index("# WORLD_AT_DISPATCH_END", dispatch_start)
-    return text[start:end] + text[dispatch_start:dispatch_end]
+    return text[start:end]
 
 
 def locked_exports():
     lines = PLAY.read_text().splitlines()
     wanted = (
-        "export -f run autopress world_at validate_world_at sleep_world_at stop_world_at_timer",
+        "export -f run autopress world_at sleep_world_at stop_world_at_timer",
         "export -f run_with_save",
     )
     found = [line.strip() for line in lines if line.strip() in wanted]
@@ -58,31 +60,14 @@ class WorldAt(unittest.TestCase):
             self.assertFalse((pathlib.Path(temp) / "runs").exists())
 
     def test_bad_lists_stop_before_build_or_game_setup(self):
-        for value in (
-            "not-a-time:shot",
-            "60",
-            "1:",
-            "1:unknown",
-            "1:burst",
-            "1:burst:0",
-            "1:shot:frames",
-            "1:shot:",
-            "1:key:",
-            "2:shot;1:shot",
-            "60:key:x;60:shot",
-        ):
+        for value in INVALID_WORLD_AT:
             with self.subTest(value=value):
                 self.run_invalid_before_setup(value)
         self.run_invalid_before_setup("1:shot", autopress="0")
 
     def test_bad_lists_are_rejected_by_world_at_in_both_paths(self):
-        invalid = (
-            "not-a-time:shot", "60", "1:", "1:unknown", "1:burst",
-            "1:burst:0", "1:shot:frames", "1:shot:", "1:key:",
-            "2:shot;1:shot", "60:key:x;60:shot",
-        )
         for mode in (0, 1):
-            for value in invalid:
+            for value in INVALID_WORLD_AT:
                 with self.subTest(mode=mode, value=value), tempfile.TemporaryDirectory() as temp:
                     run_dir = pathlib.Path(temp) / "run"
                     run_dir.mkdir()
@@ -164,12 +149,37 @@ fi
         for mode in (0, 1):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 result, run_dir = self.run_world_at(
-                    mode, temp, "08:key:zero;10:key:ten"
+                    mode, temp, "08:key:zero;10:key:ten;10:burst:08"
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(
                     (run_dir / "keys.txt").read_text(), "zero\nten\n"
                 )
+                self.assertEqual((run_dir / "shot.req").read_text(), "8\n")
+                self.assertIn("burst of 8", result.stdout)
+
+    def test_equal_times_run_in_list_order_in_direct_and_locked_paths(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                result, run_dir = self.run_world_at(
+                    mode, temp, "40:key:first;40:key:second;40:shot"
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((run_dir / "keys.txt").read_text(), "first\nsecond\n")
+                self.assertEqual((run_dir / "shot.req").read_text(), "1\n")
+                self.assertLess(result.stdout.index("key 'first'"), result.stdout.index("key 'second'"))
+                self.assertLess(result.stdout.index("key 'second'"), result.stdout.index("burst of 1"))
+
+    def test_stop_timer_with_unset_pid_is_a_noop(self):
+        shell = f"""set -euo pipefail
+{shell_functions()}
+unset WORLD_AT_SLEEP_PID
+stop_world_at_timer
+"""
+        result = subprocess.run(
+            ["bash", "-c", shell], cwd=ROOT, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_real_locked_play_path_exports_autopress_and_stops_its_timer(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -209,10 +219,26 @@ fi
             fake_sleep = fakebin / "sleep"
             fake_sleep.write_text(
                 "#!/bin/bash\n"
-                "if [[ $1 == 3600 ]]; then printf '%s\\n' \"$$\" > \"$D/timer.pid\"; exec /bin/sleep 60; fi\n"
+                "printf '%s\\n' \"$1\" >> \"$D/sleep-args\"\n"
+                "if [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 3000 )); then printf '%s\\n' \"$$\" > \"$D/timer.pid.tmp\"; mv -f \"$D/timer.pid.tmp\" \"$D/timer.pid\"; exec /bin/sleep 60; fi\n"
                 "exit 0\n"
             )
             fake_sleep.chmod(0o755)
+            fake_date = fakebin / "date"
+            fake_date.write_text(
+                "#!/bin/bash\n"
+                "case ${1:-} in\n"
+                "  +%s)\n"
+                "    count=0; [[ -f $D/date-count ]] && count=$(cat \"$D/date-count\")\n"
+                "    next=$((count + 1)); printf '%s\\n' \"$next\" > \"$D/date-count.tmp\"; mv \"$D/date-count.tmp\" \"$D/date-count\"\n"
+                "    if [[ $count == 0 ]]; then printf '100\\n'; printf '100\\n' >> \"$D/date-values\"; else printf '101\\n'; printf '101\\n' >> \"$D/date-values\"; fi\n"
+                "    ;;\n"
+                "  +%Y%m%d-%H%M%S) printf '20261207-120000\\n' ;;\n"
+                "  +%T) printf '12:00:00\\n' ;;\n"
+                "  *) exec /bin/date \"$@\" ;;\n"
+                "esac\n"
+            )
+            fake_date.chmod(0o755)
             proton_run = tools / "proton-run.sh"
             proton_run.write_text(
                 "#!/bin/bash\n"
@@ -248,7 +274,8 @@ fi
                 runs = data / "runs"
                 snapshot = []
                 for run_dir in runs.iterdir() if runs.exists() else ():
-                    for name in ("log.txt", "autopress.txt", "timer.pid", "keys.txt"):
+                    for name in ("log.txt", "autopress.txt", "timer.pid", "keys.txt",
+                                 "date-values", "sleep-args"):
                         path = run_dir / name
                         if path.exists():
                             snapshot.append(f"{name}: {path.read_text(errors='replace')}")
@@ -257,8 +284,14 @@ fi
             runs = list((data / "runs").iterdir())
             self.assertEqual(len(runs), 1)
             run_dir = runs[0]
-            self.assertIn("autopress: in the world", (run_dir / "autopress.txt").read_text())
+            debug = (
+                f"date values: {(run_dir / 'date-values').read_text() if (run_dir / 'date-values').exists() else '<missing>'}; "
+                f"sleep args: {(run_dir / 'sleep-args').read_text() if (run_dir / 'sleep-args').exists() else '<missing>'}"
+            )
+            self.assertIn("autopress: in the world", (run_dir / "autopress.txt").read_text(), debug)
             self.assertTrue((run_dir / "timer.pid").exists())
+            self.assertEqual((run_dir / "date-values").read_text(), "100\n101\n")
+            self.assertIn("3599\n", (run_dir / "sleep-args").read_text())
             self.assertNotIn("late", (run_dir / "keys.txt").read_text())
             timer_pid = int((run_dir / "timer.pid").read_text())
             with self.assertRaises(ProcessLookupError, msg="run exit must stop the pending WORLD_AT timer"):
