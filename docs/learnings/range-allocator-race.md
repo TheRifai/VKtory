@@ -1,6 +1,6 @@
 # The title's range-allocator race (boat-load hang)
 
-Code: `crates/victory-loader/src/hooks.rs` (`alloc_lock`, switch `VICTORY_ALLOC_LOCK`). PRs #53 (fix, default
+Code: `crates/victory-loader/src/hooks.rs` (`alloc_lock`, switch `VICTORY_ALLOC_LOCK`). Issue #62. PRs #53 (fix, default
 off) and the default-on change after it.
 
 ## Current state (2026-12-07)

@@ -82,7 +82,7 @@ const ALLOC_DROP: usize = 0x4d9dab0;
 /// `VICTORY_ALLOC_LOCK`: on by default, `0` is the way back (`0` or `1`, anything else stops the
 /// start). Read in this one place, once per start (only the title's executable gets here).
 /// Owner: the boat-load hang (a worker spinning at title+0xad522d or +0x2626867 on a range list
-/// closed into a ring) and the -1 link crash (title+0x2626911); our issue for the race and
+/// closed into a ring) and the -1 link crash (title+0x2626911); issue #62 and
 /// VIctory-xmem issue #142. Gate: off 6 hangs in 200 boat loads, on 0 in 200 (PR #53).
 /// Reason: the way back while the fix is new. Removal: the switch goes (the fix stays as plain
 /// code) after two weeks of default-on runs with no allocator hang (a hang whose top frame is in
