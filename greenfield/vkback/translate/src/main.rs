@@ -5,6 +5,11 @@
 //! `--host LANES,RDNA` anywhere: vkback's device, its widest subgroup and 1 for AMD hardware (vkback
 //! `shader::Host`). Without it RADV on RDNA (victory-shader `VKBACK_HOST`).
 //!
+//! translate-dir --walks IN_DIR: one tab-separated line per ray-tracing walk (a loop around node tests,
+//! victory-shader `walk::census`) in every container in IN_DIR, to stdout; game-derived, so redirect it
+//! outside the repository. Columns: hash, file stage, program, wave64, loop offset, blocks,
+//! instructions, depth, node tests (64-bit), live-outs, exits, fingerprint, shape.
+//!
 //! translate-dir --fingerprint: victory-shader's `emit::translation_fingerprint()` in hex, with this
 //! tool's settings and the environment's switches applied, then a space and the hash of this tool's
 //! own source, Cargo.toml and Cargo.lock (build.rs): everything a translation made by this process
@@ -59,6 +64,37 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
     })
 }
 
+/// `--walks`: the walk census of every container in `inp` (see the file comment).
+fn walks(inp: &std::path::Path) {
+    let mut files: Vec<_> = fs::read_dir(inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
+    files.sort();
+    let rows: Vec<String> = files.par_iter().flat_map_iter(|p| {
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
+        let mut out = Vec::new();
+        let Ok(bytes) = fs::read(p) else { return out };
+        let Ok(c) = victory_shader::Container::parse(&bytes) else { return out };
+        let Some(part) = c.part(victory_shader::FourCC::DXIL).or(c.part(victory_shader::FourCC::ACCC)) else { return out };
+        let Ok(programs) = victory_shader::native_programs(part.data) else { return out };
+        for (k, n) in programs.iter().enumerate() {
+            let Ok(ir) = victory_shader::ir::build(&n.patched_code(), n.wave64, n.vgprs) else { continue };
+            for w in victory_shader::walk::census(&ir) {
+                out.push(format!(
+                    "{hash}\t{stage}\t{k}\t{}\t{:#x}\t{}\t{}\t{}\t{} ({})\t{}\t{}\t{:016x}\t{}",
+                    u8::from(n.wave64), w.offset, w.blocks, w.insts, w.depth, w.tests, w.tests64, w.live_out.len(), w.exits, w.fingerprint, w.shape()
+                ));
+            }
+        }
+        out
+    }).collect();
+    println!("hash\tstage\tprogram\twave64\toffset\tblocks\tinsts\tdepth\ttests (64-bit)\tlive_out\texits\tfingerprint\tshape");
+    for r in &rows {
+        println!("{r}");
+    }
+    let hashes: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.split('\t').next().unwrap()).collect();
+    eprintln!("walks {} in {} containers of {}", rows.len(), hashes.len(), files.len());
+}
+
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
     let (mut lanes, mut rdna) = emit::VKBACK_HOST;
@@ -82,6 +118,10 @@ fn main() {
                 println!("{hash}");
             }
         }
+        return;
+    }
+    if first == "--walks" {
+        walks(&PathBuf::from(a.next().unwrap()));
         return;
     }
     // vkback's host settings (one definition, shared with the PE side's translation).

@@ -7,6 +7,29 @@ use umem::*;
 
 fn cfg() -> Config { small_cfg() }
 
+#[test]
+fn window_low_reserves_aligned_disjoint_ranges() {
+    let page = 64 * KIB;
+    let mut ranges = std::thread::scope(|scope| {
+        let reservations = [page, MIB, 512 * MIB, GIB - page, GIB, GIB + page]
+            .map(|len| scope.spawn(move || (window_low(len) as u64, len)));
+        reservations.map(|r| r.join().unwrap())
+    });
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    for &(start, len) in &ranges {
+        assert_eq!(start % GIB, 0, "test window start {start:#x}");
+        assert!(start + len <= 1 << TITLE_ADDRESS_BITS, "{start:#x}+{len:#x}");
+    }
+    for pair in ranges.windows(2) {
+        let [(start, len), (next, _)] = pair else { unreachable!() };
+        assert!(start + len <= *next, "{start:#x}+{len:#x} overlaps {next:#x}");
+    }
+    for (start, len) in ranges {
+        // SAFETY: this test owns each of the disjoint ranges it reserved.
+        assert_eq!(unsafe { libc::munmap(start as *mut _, len as usize) }, 0);
+    }
+}
+
 /// The title window (flatimpl): one sparse buffer from title address 0 to `1 << TITLE_ADDRESS_BITS`
 /// whose byte `a` is title address `a`, where every mapping below that end lands; shaders read title
 /// memory through views of it (vkback `flatviews.rs`).
@@ -15,8 +38,7 @@ fn the_title_window_holds_every_title_address_at_its_own_offset() {
     let h = harness(cfg());
     let (buffer, da) = h.mem.title_window().expect("a title window in sparse mode");
     assert_eq!(h.mem.title_window(), Some((buffer, da)), "made once");
-    // (window_low may lie past 2^37: the pid spreads it over 4 TiB.)
-    let w = (0x18_0000_0000usize..1 << TITLE_ADDRESS_BITS).step_by(0x1000_0000).find_map(|a| reserve(Some(a), 64 * MIB).ok()).unwrap();
+    let w = window_low(64 * MIB);
     let a = h.mem.commit(Kind::GttCached, w, 4 * MIB).unwrap();
     let l = h.mem.locate(w + 4096).unwrap();
     assert_eq!(l.buffer, buffer, "a mapping below the window's end lands in the title window");

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 pub(super) const HOST: Host = Host { lanes: 64, rdna: true, min_lanes: 32, denorm: [true; 2] };
+const PROBE_BINDINGS: &str = "[ \"$1\" = --resource-bindings ] || exit 2\necho '0 0 0 1 1 1 1 1'";
 
 /// A folder of its own under the system's temporary folder.
 pub(super) fn scratch(name: &str) -> PathBuf {
@@ -43,7 +44,7 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     // Says what the file beside it holds: the tool's bytes stay the same while its answer changes,
     // as translate-dir's does when a switch is set in the environment.
     let tool = script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\n[ \"$2\" = --host ] || exit 2\ncat \"$0.says\"\necho \"$3\" | tr -d ,");
-    let probe = script(&d, "dxil-probe", "exit 0");
+    let probe = script(&d, "dxil-probe", PROBE_BINDINGS);
     let says = d.join("translate-dir.says");
     // Two words: victory-shader's fingerprint, translate-dir's own (the host follows in the script).
     std::fs::write(&says, "00aa 11").unwrap();
@@ -69,7 +70,7 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     // So is dxil-probe.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { denorm: [true, false], ..HOST })).unwrap().0, b);
     // Another build of dxil-probe, still keyed by its bytes: another name.
-    let probe2 = script(&d, "dxil-probe-2", "exit 0 # rebuilt");
+    let probe2 = script(&d, "dxil-probe-2", &format!("{PROBE_BINDINGS}\n# rebuilt"));
     assert_ne!(settled(|| cache_folder(&tool, &probe2, HOST)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
     assert_ne!(shaderdb::tr_path(&d, &a), shaderdb::tr_path(&d, &b));
@@ -323,7 +324,7 @@ fn spirv_that_is_not_whole_words_is_an_error() {
 #[test]
 fn no_fingerprint_no_cache_folder() {
     let d = scratch("nokey");
-    let probe = script(&d, "dxil-probe", "exit 0");
+    let probe = script(&d, "dxil-probe", PROBE_BINDINGS);
     // A translate-dir from before --fingerprint takes it for a folder and fails.
     let old = script(&d, "old", "echo 'thread main panicked' >&2\nexit 101");
     assert!(settled(|| cache_folder(&old, &probe, HOST)).unwrap_err().contains("--fingerprint"));
@@ -340,5 +341,23 @@ fn no_fingerprint_no_cache_folder() {
     let ok = script(&d, "ok", "echo 1f 2e");
     assert!(settled(|| cache_folder(&ok, &probe, HOST)).is_ok());
     assert!(cache_folder(&ok, &d.join("missing"), HOST).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn incompatible_probe_has_no_cache_folder() {
+    let d = scratch("old-probe");
+    let old = script(&d, "old-probe", "exit 2");
+    let wrong = script(&d, "wrong-bindings", "echo '0 0 1 2 3 4 5 6'");
+    let failed = script(&d, "failed-probe", &format!("{PROBE_BINDINGS}\nexit 2"));
+    // The guard runs before the translator and before either caller can open a database.
+    for probe in [&old, &wrong, &failed] {
+        let err = settled(|| cache_folder(&d.join("missing-translator"), probe, HOST)).unwrap_err();
+        assert!(err.contains("incompatible dxil-probe resource bindings"), "{err}");
+        assert!(err.contains("set VKB_DXIL_PROBE"), "{err}");
+        // The hint names no script that replaces the default probe other builds may still use.
+        assert!(!err.contains("build-dxil-probe.sh"), "{err}");
+        assert!(err.contains(probe.to_str().unwrap()), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -4,8 +4,8 @@
 //! default.
 
 use std::env::VarError;
-use std::fmt::Display;
 use std::sync::OnceLock;
+use victory_core::env::parse_var;
 
 /// One parsed `victory-hle` environment switch (AGENTS.md rule 2): holds the
 /// variable name, default, parser and cached value in one place.
@@ -85,24 +85,6 @@ impl<T: 'static> SwitchCheck for Switch<T> {
     }
 }
 
-/// Parses an already-read `std::env::var` result: `NotPresent` returns
-/// `Ok(default)`, while non-UTF-8 or an invalid trimmed value returns an `Err`
-/// naming `name` and the bad value.
-pub(crate) fn parse_var<T, E: Display>(
-    name: &str,
-    raw: Result<String, VarError>,
-    default: T,
-    parse: impl FnOnce(&str) -> Result<T, E>,
-) -> Result<T, String> {
-    match raw {
-        Err(VarError::NotPresent) => Ok(default),
-        Err(VarError::NotUnicode(value)) => Err(format!("{name}: invalid UTF-8 value {value:?}")),
-        Ok(value) => {
-            parse(value.trim()).map_err(|err| format!("{name}: invalid value {value:?}: {err}"))
-        }
-    }
-}
-
 /// Parses a `0..=2` trace-level switch (`VICTORY_WALLS_TRACE`,
 /// `VICTORY_DSTORAGE_TRACE`).
 #[cfg(windows)]
@@ -147,6 +129,7 @@ fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> 
     check(check_cached(&crate::image_watch::WATCH));
     #[cfg(windows)]
     {
+        check(victory_gpu::validate_view_threads(lookup));
         check(check_cached(&crate::modules::dstorage::IO));
         check(check_cached(&crate::modules::dstorage::WALLS_TRACE));
         check(check_cached(&crate::modules::dstorage::TRACE));
@@ -265,6 +248,7 @@ mod tests {
         ];
         #[cfg(windows)]
         cases.extend([
+            ("VICTORY_VIEW_THREADS", "17"),
             ("VICTORY_DSTORAGE_IO", "directt"),
             ("VICTORY_WALLS_TRACE", "3"),
             ("VICTORY_DSTORAGE_TRACE", "9"),

@@ -263,8 +263,8 @@ if [ "${VKTORY_LOCK:-0}" = 1 ]; then
 else
     run_with_save || rc=$?
 fi
-# Loud errors (AGENTS.md rule 9) of this run, each with its owner (a docs/TASKS.md item, or an open issue when
-# GH_TOKEN is set and LOUD_ISSUES=1): <run>/loud.txt. A kind printed as UNKNOWN has no owner: open an issue.
+# Loud errors (AGENTS.md rule 9) and their owners go in <run>/loud.txt.
+# LOUD_ISSUES=1 also checks open project issues on git.disroot.org.
 python3 -I "$VKTORY_ROOT/greenfield/tools/loud/loud-summary.py" "$D" ${LOUD_ISSUES:+--issues} || true
 # A cold run fails loudly (status 3) even when the title ran its time: its frame times are not a warm run's.
 if ! warm_key_check && { [ "$rc" = 0 ] || [ "$rc" = 124 ]; }; then rc=3; fi

@@ -84,6 +84,9 @@ Branch `greenfield/fix-bink-green` (worktree `<checkout>`), runs in
 - Plane refills: textures marked 1377 in the video (b7: 7). LIVE_ALIASES 81680 covers, 43699 not
   covered at once (the written view rests 3 ms, `VICTORY_GUARD_REST`, so that block is told as
   written with the next batch, as `cover()` leaves it not clean).
+  Do not lengthen the rest: a resting block is reported as written at every check, so a longer rest
+  repeats work. At 20 ms (2026-12-07, an A/B/B/A at 1280x720) texture refills rose 7-9x in the city
+  and on the boat, GPU time per frame rose by about 8 ms, and write faults fell only about 15 %.
 - World check (`<scratch>/bink/w1` fix vs `w0` greenfield/main c51a0cb4, 40 s in the world
   each, no shots, build lock held, `<scratch>/bink/wrun.sh`): median 15.9 vs 15.4 fps, p10 11.9
   vs 12.1 (37 one-second samples each, from 5 s after entering the world). No fps loss; the
