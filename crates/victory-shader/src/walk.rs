@@ -346,7 +346,7 @@ pub fn canonical(p: &Program, body: &[bool]) -> String {
     let mut vectors: BTreeMap<u8, usize> = BTreeMap::new();
     let mut out = String::new();
     for b in blocks {
-        out.push_str("|");
+        out.push('|');
         for inst in &p.blocks[b].insts {
             out.push_str(inst.name());
             // Fields' operands, renamed, in the order the fields print them.
@@ -361,7 +361,7 @@ pub fn canonical(p: &Program, body: &[bool]) -> String {
                     let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
                     let n: u8 = rest[..digits].parse().unwrap_or(0);
                     rest = &rest[digits..];
-                    let name = if key == 0 && n >= 106 && n < crate::ir::PARKED {
+                    let name = if key == 0 && (106..crate::ir::PARKED).contains(&n) {
                         format!("x{n}")
                     } else {
                         let map = if key == 0 { &mut scalars } else { &mut vectors };
@@ -396,13 +396,13 @@ mod tests {
     /// A loop is found, but it is not a walk: it holds no node test.
     #[test]
     fn a_loop_without_a_node_test_is_not_a_walk() {
-        // 0: s_nop 0; 4: s_cbranch_scc0 -2 (back to 0); 8: s_endpgm
-        let code: Vec<u8> = [0xbf80_0000u32, 0xbf84_fffe, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        // 0: s_nop 0; 4: s_nop 0; 8: s_cbranch_scc0 -2 (back to 4; the program entry cannot be a target); 12: s_endpgm
+        let code: Vec<u8> = [0xbf80_0000u32, 0xbf80_0000, 0xbf84_fffe, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 4).unwrap();
         let l = loops(&p);
         assert_eq!(l.len(), 1, "one back edge, one loop");
         let (h, body) = &l[0];
-        assert_eq!(p.blocks[*h].offset, 0, "the loop starts at the branch target");
+        assert_eq!(p.blocks[*h].offset, 4, "the loop starts at the branch target");
         assert!(body[*h]);
         assert!(census(&p).is_empty());
     }
@@ -410,14 +410,15 @@ mod tests {
     /// Two loops with the same code and other registers have the same canonical text.
     #[test]
     fn the_canonical_form_ignores_register_numbers() {
-        // s_mov_b32 sN, 0 (SOP1: 0xbe80_0380 | sdst << 16); then a self loop back to it.
+        // s_nop 0 (the program entry cannot be a branch target); s_mov_b32 sN, 0 (SOP1: 0xbe80_0380 | sdst << 16);
+        // then a loop back to the move.
         let prog = |sdst: u32| -> Vec<u8> {
-            [0xbe80_0380 | (sdst << 16), 0xbf84_fffe, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect()
+            [0xbf80_0000, 0xbe80_0380 | (sdst << 16), 0xbf84_fffe, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect()
         };
         let (a, b) = (crate::ir::build(&prog(4), false, 4).unwrap(), crate::ir::build(&prog(9), false, 4).unwrap());
         let (la, lb) = (loops(&a), loops(&b));
         assert_eq!(canonical(&a, &la[0].1), canonical(&b, &lb[0].1));
-        let c = crate::ir::build(&[0xbe80_0380u32 | (4 << 16), 0xbe80_0381 | (4 << 16), 0xbf84_fffd, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 4).unwrap();
+        let c = crate::ir::build(&[0xbf80_0000u32, 0xbe80_0380 | (4 << 16), 0xbe80_0381 | (4 << 16), 0xbf84_fffd, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 4).unwrap();
         assert_ne!(canonical(&a, &la[0].1), canonical(&c, &loops(&c)[0].1), "other code, other text");
     }
 }
