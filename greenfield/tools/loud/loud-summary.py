@@ -85,7 +85,8 @@ class Kind:
 def split_kind(rest, known):
     """`<kind>: <detail>` -> kind. Kinds may hold ': ' themselves ("address 0 handed to the GPU: root view ..."), so:
     the longest kind a stats line named that is followed by ':'; else the text before vkback's detail
-    prefix; else the text up to the first ': '."""
+    prefix; else, for a kind starting with a known prefix (`PREFIXED_KINDS`), the text up to the next ': ';
+    else the text up to the first ': '."""
     best = None
     for k in known:
         if rest.startswith(k + ":") and (best is None or len(k) > len(best)):
