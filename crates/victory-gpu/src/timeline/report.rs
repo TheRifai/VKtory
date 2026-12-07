@@ -891,12 +891,16 @@ mod tests {
                 (2, "std::sync::Mutex::lock".into()),
                 (3, "victory_gpu::queue::wait_for_work".into()),
                 (4, "victory_hle::worker::run".into()),
+                (5, "victory_gpu::queue::submit_work".into()),
             ]),
             symbols: None,
         };
         let mut stack = [0; DEPTH];
-        stack[..4].copy_from_slice(&[1, 2, 3, 4]);
-        assert_eq!(names.site(&stack), "queue::wait_for_work < hle::worker::run");
+        stack[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(
+            names.site(&stack),
+            "queue::wait_for_work < hle::worker::run < queue::submit_work"
+        );
     }
 
     /// Real threads, real waits: what the wrappers record names who ended
@@ -978,10 +982,24 @@ mod tests {
         });
         assert!(own_frame, "wait site {site:?} has no location from the test executable");
 
+        // Keep dbghelp's actual lookup under test on this exact contended
+        // wait stack. On some Proton builds it returns module offsets only;
+        // issue #47 tracks the missing function names on those builds.
+        let mut resolved_names = Names::new();
+        let resolved_site = resolved_names.site(stack);
+        assert!(
+            resolved_site.contains("real_waits_are_recorded"),
+            "issue #47: expected the contended wait site to name its test caller, got {resolved_site:?}"
+        );
+
         let mut json = Vec::new();
         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
-        assert!(String::from_utf8(json).unwrap().contains(&format!("\"at\":\"{site}\"")));
+        assert!(
+            String::from_utf8(json)
+                .unwrap()
+                .contains(&format!("\"at\":\"{}\"", escaped(&site)))
+        );
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
     }
