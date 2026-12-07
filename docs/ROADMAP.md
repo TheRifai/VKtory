@@ -108,8 +108,8 @@ lands behind a switch (default off until its gate passes); a fresh build of main
 owner. Picture and stability bugs that block measurement still jump the queue.
 
 **Phase 0: one benchmark, run every night (first, days not weeks).**
-- Scripted routes, run by a plain script (no agent session per run): a city drive (city70), the prison, the camp
-  gunfight, a boat load. Per route: 1 % low fps, frames over 33.3 ms, hitches over 100 ms, then the mean.
+- Scripted routes, run by a plain script (no person or agent watching each run): a city drive (city70), the prison, the camp
+  gunfight, a boat load. Per route: p99 frame time, frames over 33.3 ms, hitches over 100 ms, then the mean.
 - A plain-script A/B/B/A runner that reports made and shown fps and the spread between the two control runs (E_ctrl):
   a difference no larger than E_ctrl is not a claim. This is the Phase 0 exit item; `tools/bench` comes after it.
 - Shader store clean-up (`vk-store gc`): the store grows with every translator version.
@@ -117,7 +117,7 @@ owner. Picture and stability bugs that block measurement still jump the queue.
   the city and the prison (and the boat for streaming or memory changes), batched where possible.
 - A frame budget per heavy scene: one GPU profiler capture (RGP) and one CPU profiler capture (Tracy) each, split into
   title logic, our translation and submit, GPU passes and waiting. The three biggest costs are the work list.
-- Phase 0 does not hold up M1 item 1: the owner's play session (2026-12-05) already names pipeline builds as the cause
+- Phase 0 does not hold up M1 item 2: the owner's play session (2026-12-05) already names pipeline builds as the cause
   of every stall over 1 s. Gate shots are taken at the native 3840x2160 window (the 1280x720 window of 2026-12-06 made
   picture checks blind).
 
@@ -130,7 +130,7 @@ counted apart and has none over 250 ms after the warm-up.**
    pipeline the title creates; (B) hold at the menu until the builds are done; (C) translate every stored shader
    offline; (D) prove it with the driver's own counter (no pipeline compiled after world entry). A pipeline-library
    fallback only if (D) fails. The cache is kept across runs, with its size limit set and logged.
-3. Frame pacing: no frame is made that is not shown (5 % in scripted runs, 14 % in a recorded play session). Size it
+3. Frame pacing: no frame is made that is not shown (5 % in scripted runs, up to 14 % in a play session with a screen recorder on the same card). Size it
    first with a counter per skip reason, then a ring of blit resources; a present thread only if skips remain. Then
    even delivery at 60 Hz without VRR. Presentwait stays parked unless the frame budget says otherwise.
 4. Streaming hitches: sparse-bind step 0, the texture refill loop, then the memory model (M2 item 1).
@@ -141,9 +141,9 @@ M1 and M2 overlap: M2 item 1 starts as soon as its research is in. The exit bars
 1. The memory model: emulate less where the title does not depend on it, behind switches: plain memory in place of
    the console's page swaps where it is safe. For the Series S hang (#48): record the writes the watch may miss and
    run it once on that console version, with a time limit.
-2. Cheaper descriptor-table mirroring (about 6.1 million heap writes a second now).
-3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (CNF's shader replacement shows
-   the way; the asset-policy question is the owner's to decide first). Only if the frame budget shows GPU passes among
+2. Cheaper descriptor-table mirroring (the heap is rewritten heavily every frame).
+3. The hottest shaders: replace the top 20 by GPU time with hand-written versions (written from our own understanding
+   of the pass; the asset-policy question is decided first). Only if the frame budget shows GPU passes among
    the top three costs in the city or the prison.
 4. The frame chain in the city, the spikes in the prison, and the ranked GPU cuts (refills, native indirect count,
    walker translation), as the frame budget ranks them. The ray-tracing track runs in this order: counts, guards
@@ -160,10 +160,9 @@ issues (texture pops, LOD cross-fade, black characters under VRAM pressure).
 drivers, translator cleanups.
 
 **Kept from the earlier order.** Closed and not to be redone: barriers, DCC/L2, compute wave size, clamp batching
-alone. Parked until the frame budget calls for them: guard lock D-a/D-b, the GTT age sweep (rebase first), the Goal J
-count, owner-gated system tests (sched_ext, SMT, stock clocks). Work already at its gate (the always-bound window, the
+alone. Parked until the frame budget calls for them: the memory-watch lock changes, the GTT age sweep (rebase first), the count of left-over code to remove, owner-gated system tests (sched_ext, SMT, stock clocks). Work already at its gate (the
 LOD mask, texture pops, open PRs) finishes where it stands. The hook engine stays a diagnostics tool, default off, built
-in queue gaps.
+between test runs.
 
 ## How work is judged
 
