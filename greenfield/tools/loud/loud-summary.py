@@ -61,7 +61,7 @@ STAMP = re.compile(r"\b(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d(?:\.\d+)?)Z\b")
 PRESENT = re.compile(r"\bpresent (\d+)\b")
 QUOTE = re.compile(r'"([^"]{3,300})"|“([^”]{3,300})”|`([^`]{3,300})`')
 VKB_PREFIX = re.compile(r": vkback(?: live)?: ")
-PREFIXED_KINDS = ("vkback live: ", "umem: ")
+PREFIXED_KINDS = ("vkback live: ", "umem: ", "audio DSP: ")
 
 
 def norm(s):
@@ -92,13 +92,13 @@ def split_kind(rest, known):
             best = k
     if best:
         return best
+    parts = VKB_PREFIX.split(rest, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0]
     for prefix in PREFIXED_KINDS:
         if rest.startswith(prefix):
             end = rest.find(": ", len(prefix))
             return rest[:end] if end >= 0 else rest.rstrip(":")
-    parts = VKB_PREFIX.split(rest, maxsplit=1)
-    if len(parts) == 2:
-        return parts[0]
     return rest.split(": ", 1)[0].rstrip(":")
 
 
