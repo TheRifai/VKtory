@@ -40,6 +40,8 @@ fxceless (BC7 rotation in BCPack).
 - In-game performance panel (`greenfield/vkback/src/overlay.rs`): the idea and what it shows, and the font
   `overlay/font.rs` (the ASCII part of its `font.rs`, unchanged), from larp ("CNF", gamingwithhomie/larp,
   018661f), GPL-3.0-or-later.
+- Ray-tracing walk census (`crates/victory-shader/src/walk.rs`, `translate-dir --walks`): copied from
+  takeone/VIctory-Native (ed85f16e), which ported it from notquiteog/VIctory c37fd00 + 0404f9d, GPL-3.0.
 - BCPack synthetic test cases (`crates/victory-formats/tests/bcpack_goldens/`, 1,076 cases): from
   Mandy PR #2567 (GPL-3.0-or-later) by way of Darner 150de10 and Valhalla-xmem fd91917 (GPL-3.0);
   expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.
