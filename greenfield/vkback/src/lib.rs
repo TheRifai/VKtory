@@ -32,6 +32,7 @@ mod remade; mod heldread; mod descstage;
 mod selfread;
 pub mod present;
 pub mod hotkey;
+mod overlay;
 pub mod texwatch;
 pub mod backoff;
 pub mod pipejob;
@@ -1515,6 +1516,11 @@ impl VulkanBackend {
 
     pub fn pipelines_built(&self) -> usize {
         self.built.len()
+    }
+
+    /// Pipeline jobs no worker has taken yet (urgent, warm-up).
+    pub(crate) fn pipeline_jobs_waiting(&self) -> (usize, usize) {
+        self.workers.as_ref().map_or((0, 0), |w| w.queued())
     }
 
     /// Live standalone: the timeline serial of the last submit (what a queue signal waits for).

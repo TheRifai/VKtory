@@ -65,6 +65,12 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - vk.log, after each `vkback live:` line: `present skips so far: previous present queued N, previous blit not done N,
   no free image N, minimised N, swapchain out of date N` (title frames, counted since the start).
 
+### Performance panel in the game (overlay.rs)
+- Press **F8** in the game window to show or hide it, or start with `VKB_OVERLAY=1`. Scripted: `echo F8 >> <run>/keys.txt`.
+- Top left: frames made and shown in the last second, a bar per recent frame (line at 33.3 ms), the 99 % and 99.9 %
+  frame times and the longest of the last minute, why frames were not shown, card load and memory (sysfs of the card
+  with the most video memory), textures refused, pipelines built and waiting.
+
 ### F9 mark while playing (hotkey.rs, f9cap)
 - **Answers:** "when exactly did I see that glitch, and what did the frame look like?" One key, in every play run,
   no aiming: a log line with the wall clock and the title present number, the frame as shown, and a RenderDoc
