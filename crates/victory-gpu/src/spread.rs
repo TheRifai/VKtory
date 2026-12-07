@@ -2,6 +2,7 @@
 
 use std::env::VarError;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use victory_core::env::parse_var;
 
 // Owner: victory-gpu descriptor heap sync. An override makes worker-count comparisons
 // reproducible. Remove it when heap mirroring no longer uses this worker pool.
@@ -9,20 +10,13 @@ const VIEW_THREADS_ENV: &str = "VICTORY_VIEW_THREADS";
 const MAX_VIEW_THREADS: usize = 16;
 
 fn parse_view_threads(raw: Result<String, VarError>) -> Result<usize, String> {
-    match raw {
-        Err(VarError::NotPresent) => Ok(crate::cores::scaled(6, 1)),
-        Err(VarError::NotUnicode(value)) => {
-            Err(format!("{VIEW_THREADS_ENV}: invalid UTF-8 value {value:?}"))
-        }
-        Ok(value) => value
-            .trim()
+    parse_var(VIEW_THREADS_ENV, raw, crate::cores::scaled(6, 1), |value| {
+        value
             .parse::<usize>()
             .ok()
             .filter(|count| (1..=MAX_VIEW_THREADS).contains(count))
-            .ok_or_else(|| {
-                format!("{VIEW_THREADS_ENV}: invalid value {value:?}, expected an integer from 1 to {MAX_VIEW_THREADS}")
-            }),
-    }
+            .ok_or_else(|| format!("expected an integer from 1 to {MAX_VIEW_THREADS}"))
+    })
 }
 
 fn view_threads() -> Result<usize, String> {
@@ -33,8 +27,15 @@ fn view_threads() -> Result<usize, String> {
 }
 
 /// Validate and cache the descriptor worker count before the title is loaded (AGENTS.md rule 2).
-pub fn validate_view_threads() -> Result<(), String> {
-    view_threads().map(|_| ())
+/// An injected lookup checks a value without changing the startup cache.
+pub fn validate_view_threads(
+    lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>,
+) -> Result<(), String> {
+    match lookup {
+        Some(lookup) => parse_view_threads(lookup(VIEW_THREADS_ENV)),
+        None => view_threads(),
+    }
+    .map(|_| ())
 }
 
 /// Threads kept for a kind of work, and the work they are at.
@@ -209,4 +210,3 @@ mod tests {
         assert!(err.contains("invalid UTF-8"), "{err}");
     }
 }
-
