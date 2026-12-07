@@ -33,6 +33,7 @@ impl Live {
             // The job panicked (counted and said by the pool): no warm-up in this run.
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.be.sstore.start = None;
+                self.be.ahead_no_marks();
                 (self.log)("vkback live: shader store: the start read did not finish (no warm-up; shaders are looked up one by one)");
                 return;
             }

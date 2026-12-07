@@ -108,7 +108,7 @@ pub fn init(driver: Option<String>) -> Option<Ahead> {
     if !s.hold {
         HOLD_OVER.store(true, Relaxed);
     }
-    s.on.then(|| Ahead { driver, ..Ahead::new(s) })
+    s.on.then(|| Ahead { marks_pending: driver.is_some(), driver, ..Ahead::new(s) })
 }
 
 // ---- the book: jobs on the workers, and the choice to let one go (larp `release_if_unasked`) ----
@@ -382,6 +382,12 @@ pub struct Ahead {
     /// Created again with a key built ahead already, and given up (parked too often or failed to start).
     pub skipped_built: u64,
     pub skipped: u64,
+    /// Left to someone else: a draw or the warm-up had the object (made, being made or failed)
+    /// by the time its turn came. Done, as far as the counts go.
+    taken: u64,
+    /// The store's marks are not read yet: nothing starts and the hold does not step, so that no
+    /// pipeline an earlier run built is started (or parked) before its mark is known.
+    marks_pending: bool,
     began: Option<Instant>,
     last_draws: u64,
 }
@@ -400,6 +406,8 @@ impl Ahead {
             listed: 0,
             skipped_built: 0,
             skipped: 0,
+            taken: 0,
+            marks_pending: false,
             began: None,
             last_draws: 0,
         }
@@ -417,19 +425,28 @@ impl Ahead {
         self.listed += 1;
     }
 
-    /// Keys earlier runs built (the store's start read): objects queued meanwhile with one of
-    /// them leave the line. How many keys were read.
+    /// Keys earlier runs built (the store's start read): objects queued or parked meanwhile with
+    /// one of them leave the line. How many keys were read.
     pub fn loaded(&mut self, keys: Vec<[u8; 16]>) -> usize {
         let n = keys.len();
+        self.marks_pending = false;
         self.built.extend(keys);
-        let (built, keys_of) = (&self.built, &mut self.keys);
+        let (built, keys_of) = (&self.built, &self.keys);
+        let marked = |id: &u64| keys_of.get(id).is_some_and(|k| built.contains(k));
         let mut dropped = vec![];
         self.todo.retain(|(id, _)| {
-            let marked = keys_of.get(id).is_some_and(|k| built.contains(k));
-            if marked {
+            let m = marked(id);
+            if m {
                 dropped.push(*id);
             }
-            !marked
+            !m
+        });
+        self.parked.retain(|(id, ..)| {
+            let m = marked(id);
+            if m {
+                dropped.push(*id);
+            }
+            !m
         });
         for id in &dropped {
             self.keys.remove(id);
@@ -438,6 +455,13 @@ impl Ahead {
         self.skipped_built += dropped.len() as u64;
         self.listed -= dropped.len() as u64;
         n
+    }
+
+    /// `id`'s turn came and it is not ours to build (`made_elsewhere`: a draw or the warm-up has
+    /// it): counted as done, its description is not needed any more.
+    fn take(&mut self, id: u64) {
+        self.infos.remove(&id);
+        self.taken += 1;
     }
 
     /// The title released object `id`.
@@ -476,10 +500,10 @@ impl Ahead {
 
     pub fn report(&self) -> String {
         let c = self.book.counts();
-        let done = c.released + c.kept + c.failed + self.skipped;
+        let done = c.released + c.kept + c.failed + self.skipped + self.taken;
         let elapsed = self.began.map_or(Duration::ZERO, |b| b.elapsed());
         format!(
-            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked",
+            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked, {} taken by draws or the warm-up",
             progress_line(done, self.listed.saturating_sub(c.gone), elapsed, self.hold.holding()),
             c.released,
             c.kept,
@@ -487,7 +511,8 @@ impl Ahead {
             self.skipped,
             c.gone,
             self.skipped_built,
-            self.parked.len()
+            self.parked.len(),
+            self.taken
         )
     }
 }
@@ -499,10 +524,13 @@ impl crate::VulkanBackend {
         let Some(a) = self.ahead.as_mut() else { return false };
         let at_menu = self.draws.saturating_sub(a.last_draws) < MENU_DRAWS;
         a.last_draws = self.draws;
+        if a.marks_pending {
+            return false;
+        }
         a.unpark(self.frame_no);
         let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
         let mut todo = std::mem::take(&mut a.todo);
-        let (mut parked, mut skipped) = (vec![], 0);
+        let (mut parked, mut skipped, mut taken) = (vec![], 0, vec![]);
         let began = crate::tick::Tick::now();
         while let Some((id, tries)) = todo.pop_front() {
             if began.elapsed() > budget {
@@ -511,13 +539,17 @@ impl crate::VulkanBackend {
             }
             // Started by the warm-up, drawn already or failed: not ours to build.
             if self.built.contains_key(&id) || self.making.contains_key(&id) || self.pipe_failed.contains_key(&id) {
+                taken.push(id);
                 continue;
             }
             if !self.pipelines.contains_key(&id) {
                 // Not used yet: in as the warm-up puts its pipelines in, so that the object's
                 // making at the first use keeps what is built or being made (`create_object`).
-                let Some(info) = self.ahead.as_mut().and_then(|a| a.infos.remove(&id)) else { continue };
-                let Some(k) = self.ahead.as_ref().and_then(|a| a.keys.get(&id).copied()) else { continue };
+                let found = self.ahead.as_mut().and_then(|a| Some((*a.keys.get(&id)?, a.infos.remove(&id)?)));
+                let Some((k, info)) = found else {
+                    skipped += 1;
+                    continue;
+                };
                 self.warm_infos.insert(id, (k, info.clone()));
                 self.pipelines.insert(id, info);
                 self.warm_inserted.insert(id);
@@ -533,6 +565,9 @@ impl crate::VulkanBackend {
         a.todo = todo;
         a.parked.extend(parked);
         a.skipped += skipped;
+        for id in taken {
+            a.take(id);
+        }
         let left = a.left();
         let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
         match a.hold.step(Instant::now(), at_menu, left, urgent) {
@@ -582,6 +617,13 @@ impl crate::VulkanBackend {
     /// The start read's marks (`Ahead::loaded`); `None` when not building ahead.
     pub fn ahead_built(&mut self, keys: Vec<[u8; 16]>) -> Option<usize> {
         self.ahead.as_mut().map(|a| a.loaded(keys))
+    }
+
+    /// The start read did not finish: no marks in this run, builds start without them.
+    pub fn ahead_no_marks(&mut self) {
+        if let Some(a) = self.ahead.as_mut() {
+            a.marks_pending = false;
+        }
     }
 
     /// The 5-second report's build-ahead line, when on.
@@ -806,5 +848,33 @@ mod tests {
         assert_eq!(a.released(2), Some([2; 16]), "a new mark");
         a.created(4, [2; 16], info());
         assert_eq!(a.released(4), None, "not queued: nothing to mark");
+    }
+
+    /// Marks that arrive late also take out what is parked (waiting on translation): rebuilding
+    /// those was thousands of builds a run (gate B arms, 2026-12-07).
+    #[test]
+    fn late_marks_take_parked_entries_out_too() {
+        let mut a = Ahead::new(Switches { on: true, hold: false, hold_limit: Duration::ZERO });
+        for (id, k) in [(1, 1u8), (2, 2), (3, 3)] {
+            a.created(id, [k; 16], info());
+        }
+        let first = a.todo.pop_front().unwrap();
+        a.parked.push((first.0, 1, 30));
+        a.marks_pending = true;
+        a.loaded(vec![[1; 16], [2; 16]]);
+        assert!(!a.marks_pending && a.parked.is_empty());
+        assert_eq!(a.todo, [(3, 0)]);
+        assert_eq!((a.listed, a.skipped_built, a.left()), (1, 2, 1));
+    }
+
+    /// An entry a draw or the warm-up got to first counts as done, not as left for ever.
+    #[test]
+    fn entries_taken_elsewhere_count_as_done() {
+        let mut a = Ahead::new(Switches { on: true, hold: false, hold_limit: Duration::ZERO });
+        a.created(1, [1; 16], info());
+        a.todo.pop_front();
+        a.take(1);
+        assert!(a.report().starts_with("build ahead 1 / 1 (100 %)"), "{}", a.report());
+        assert!(a.report().ends_with("1 taken by draws or the warm-up"), "{}", a.report());
     }
 }
