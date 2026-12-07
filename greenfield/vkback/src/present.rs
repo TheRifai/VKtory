@@ -745,6 +745,22 @@ impl Presenter {
         Some(shot::Taken { buf, w: ew, h: eh, bgra, outs, src, req: req.then(|| base.with_extension("req")), shown: self.presented + 1, cost_us: 0.0 })
     }
 
+    /// A finished present's outcome: a failed submission's fence never signals and its acquire semaphore
+    /// keeps its signal, so the presenter ends (`Ended`); out of date or suboptimal makes the swapchain again.
+    fn outcome(&mut self, d: &Dev, submitted: Option<vk::Result>, presented: Option<vk::Result>) -> Result<(), ShowError> {
+        if let Some(e) = submitted {
+            return Err(Ended(format!("present submit: {e}")));
+        }
+        match presented {
+            Some(vk::Result::ERROR_OUT_OF_DATE_KHR) | Some(vk::Result::SUBOPTIMAL_KHR) => {
+                self.recreate(d)?;
+                Ok(())
+            }
+            Some(e) => Err(Failed(format!("present: {e}"))),
+            None => Ok(()),
+        }
+    }
+
     fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
         // The title frame's source (for a source dump); none for the overlay.
         let (src, w, h, fmt) = match what {
@@ -753,22 +769,15 @@ impl Presenter {
         };
         // The last present's outcome (it ran on the submission thread since). A failed submission's fence
         // never signals and its acquire semaphore keeps its signal: the presenter ends (`Ended`).
-        let (submitted, presented) = {
-            let mut g = lock_out(&self.out.0);
-            (g.submitted.take(), g.presented.take())
-        };
-        if let Some(e) = submitted {
-            return Err(Ended(format!("present submit: {e}")));
-        }
-        match presented {
-            Some(vk::Result::ERROR_OUT_OF_DATE_KHR) | Some(vk::Result::SUBOPTIMAL_KHR) => self.recreate(d)?,
-            Some(e) => return Err(Failed(format!("present: {e}"))),
-            None => {}
-        }
+        let (_, submitted, presented) = lock_out(&self.out.0).take();
+        self.outcome(d, submitted, presented)?;
         self.follow(d, log)?;
         // Slots whose blit is done come free (ring.rs), minimised or not, so shots are handed on at once.
-        // The newest is left alone while its present is still queued (see the check below).
-        let queued = lock_out(&self.out.0).queued > 0;
+        // The newest is left alone while its present is still queued (see the check below). Read with the
+        // outcome under one lock: a present that ends between two locks would leave its error unseen, its
+        // slot's fence unsignalled and, with more slots, the ring filling for good (Fable point 2, 12-07).
+        let (queued, submitted, presented) = lock_out(&self.out.0).take();
+        self.outcome(d, submitted, presented)?;
         self.retire(queued, log).map_err(Ended)?;
         if !self.mapped {
             self.skipped += 1;
@@ -999,6 +1008,13 @@ struct Out {
     presented: Option<vk::Result>,
 }
 
+impl Out {
+    /// Whether a present is still queued, and the outcome of the last one that ended, in one read.
+    fn take(&mut self) -> (bool, Option<vk::Result>, Option<vk::Result>) {
+        (self.queued > 0, self.submitted.take(), self.presented.take())
+    }
+}
+
 /// One present for the submission thread: the blit's submission, then vkQueuePresent on the
 /// semaphore it signals, both under the queue lock, as `show` did on the renderer before. The
 /// renderer keeps acquire and recording: acquire never waits (timeout 0) and runs only once no
@@ -1141,4 +1157,21 @@ fn shown(pw: ash::khr::present_wait::Device, out: Arc<(Mutex<Out>, Condvar)>) ->
         })
         .ok()?;
     Some(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A present that ended (queued back to 0) with an error: the error comes back in the same read as
+    /// "nothing queued", once.
+    #[test]
+    fn an_ended_present_hands_its_error_back_with_the_queue_count() {
+        let mut o = Out { queued: 0, waiting: 0, submitted: Some(vk::Result::ERROR_DEVICE_LOST), presented: None };
+        assert_eq!(o.take(), (false, Some(vk::Result::ERROR_DEVICE_LOST), None));
+        assert_eq!(o.take(), (false, None, None));
+        o.queued = 1;
+        o.presented = Some(vk::Result::ERROR_OUT_OF_DATE_KHR);
+        assert_eq!(o.take(), (true, None, Some(vk::Result::ERROR_OUT_OF_DATE_KHR)));
+    }
 }
