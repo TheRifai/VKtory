@@ -1,4 +1,5 @@
-//! Opt-in compatibility hooks for known title builds.
+//! Compatibility hooks for known title builds, applied by default: the watchdog hooks always,
+//! the range allocator fixes unless `VICTORY_ALLOC_LOCK=0`.
 //!
 //! Only per-build offsets and short byte signatures live here (asset policy:
 //! nothing of the title itself). Every hook checks the build's hash and the
