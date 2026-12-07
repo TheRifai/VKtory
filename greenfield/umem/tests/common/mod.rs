@@ -100,12 +100,25 @@ pub fn readable(a: usize) -> bool {
     }
 }
 
-/// Like `window`, but below 2^40 (title-like addresses for the sparse-window mode).
+/// Reserve a GiB-aligned range in the upper half of the title window.
 pub fn window_low(len: u64) -> usize {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let mut at = 0x10_0000_0000usize + (n % 32) * 0x4_0000_0000 + (std::process::id() as usize % 16) * 0x40_0000_0000;
-    loop {
-        if let Ok(a) = reserve(Some(at), len) { return a; }
-        at += 0x1_0000_0000;
+    const END: usize = 1 << TITLE_ADDRESS_BITS;
+    const START: usize = END / 2;
+    const STEP: usize = GIB as usize;
+    assert!((1..=(END - START) as u64).contains(&len), "invalid test window length {len:#x}");
+
+    // Include only starts with room for the entire range. MAP_FIXED_NOREPLACE
+    // prevents collisions even when another caller is reserving a range.
+    let slots = (END - START - len as usize) / STEP + 1;
+    let first = NEXT.fetch_add(1, Ordering::Relaxed) % slots;
+    for offset in 0..slots {
+        let at = START + ((first + offset) % slots) * STEP;
+        match reserve(Some(at), len) {
+            Ok(addr) => return addr,
+            Err(Error::Overlap) => {}
+            Err(Error::Os(err)) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) => panic!("cannot reserve test window at {at:#x} with length {len:#x}: {err}"),
+        }
     }
+    panic!("no free title test range for {len:#x} bytes below {END:#x}");
 }
