@@ -1,14 +1,13 @@
-//! The `VICTORY_*` on/off switches (`toggled!`).
+//! Parsed `VICTORY_*` switches and the `toggled!` convenience macro.
 
 use std::env::VarError;
 #[cfg(windows)]
 use victory_core::env::{Switch, SwitchCheck, validate_switches as validate_switch_list};
 
-#[cfg(windows)]
+const VIEW_THREADS_ENV: &str = "VICTORY_VIEW_THREADS";
 // 16 is the earlier clamp's limit; nothing above it has been measured, so raise it only with a measurement.
 const MAX_VIEW_THREADS: usize = 16;
 
-#[cfg(windows)]
 fn parse_view_threads(s: &str) -> Result<usize, String> {
     s.parse::<usize>()
         .ok()
@@ -25,7 +24,7 @@ fn default_view_threads() -> usize {
 // comparisons reproducible. Remove it when heap mirroring no longer uses this pool.
 #[cfg(windows)]
 pub(crate) static VIEW_THREADS: Switch<usize> = Switch::new(
-    "VICTORY_VIEW_THREADS",
+    VIEW_THREADS_ENV,
     default_view_threads,
     parse_view_threads,
 );
@@ -57,10 +56,12 @@ macro_rules! toggled {
     }};
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use victory_core::env::parse_var;
 
+    #[cfg(windows)]
     #[test]
     fn unset_preserves_the_scaled_default() {
         assert_eq!(
@@ -73,7 +74,7 @@ mod tests {
     fn accepts_the_explicit_range() {
         for count in 1..=16 {
             assert_eq!(
-                VIEW_THREADS.parse_raw(Ok(format!("  {count}  "))),
+                parse_var(VIEW_THREADS_ENV, Ok(format!("  {count}  ")), 6, parse_view_threads),
                 Ok(count)
             );
         }
@@ -91,13 +92,14 @@ mod tests {
             "64",
             "18446744073709551616",
         ] {
-            let err = VIEW_THREADS.parse_raw(Ok(value.into())).unwrap_err();
+            let err = parse_var(VIEW_THREADS_ENV, Ok(value.into()), 6, parse_view_threads).unwrap_err();
             assert!(err.contains("VICTORY_VIEW_THREADS"), "{err}");
             assert!(err.contains(&format!("{value:?}")), "{err}");
             assert!(err.contains("from 1 to 16"), "{err}");
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_non_unicode_values() {
         use std::ffi::OsString;

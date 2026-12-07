@@ -153,7 +153,8 @@ mod tests {
 
     #[test]
     fn empty_value_returns_error() {
-        assert!(parse_var("TEST", Ok("   ".into()), 12u32, str::parse).is_err());
+        let err = parse_var("TEST", Ok("   ".into()), 12u32, str::parse).unwrap_err();
+        assert!(err.contains("TEST"), "{err}");
     }
 
     #[cfg(windows)]
