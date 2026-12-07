@@ -52,10 +52,20 @@ const WATCHDOG: &[Patch<'static>] = &[
 /// 1. `+0xbc0380` checks a slot's sizes without the allocator's lock and then frees and allocates
 ///    its ranges, each step taking and dropping the lock. Two workers on one slot both allocate,
 ///    and the second overwrites the first's live node. Its only caller (`call` at `+0x82cd41`)
-///    now goes to a stub that holds the lock (recursive: `+0x4b40` takes `[+0x76b8e70]`,
-///    `+0x4d9dab0` drops it) across the whole function.
+///    now goes to a stub that holds the lock (recursive: `+0x4b40` takes the lock object at
+///    `+0x76b8e70`, `+0x4d9dab0` drops it; the stub passes the object's address in rcx, not its
+///    contents) across the whole function.
 /// 2. `is_free_node` (`+0xad52d0`) takes index 0xffff for a free node: its `je` after the
-///    sentinel test becomes `jbe`, so no index from the sentinel up is free.
+///    sentinel test becomes `jbe`, so no index from the sentinel up is free. It only acts on a
+///    list that is already damaged, so it can hide damage the lock did not prevent; it is kept
+///    because every gate run (200 loads, the soak, the A/B/B/A) had both fixes, and dropping it
+///    needs its own off/on loads.
+///
+/// ABI facts the stub relies on (checked byte by byte on 2026-12-06,
+/// docs/learnings/range-allocator-race.md): `+0xbc0380` takes three register arguments
+/// (rcx, rdx, r8) and none on the stack, and returns its result in rax; `+0x4b40` and `+0x4d9dab0`
+/// take the lock object's address in rcx and are recursive, so `+0xbc0380` taking the same lock
+/// inside is safe and no new lock order appears.
 const ALLOC_FREE_TEST: Patch<'static> = Patch {
     what: "range allocator: is_free_node takes no index from the sentinel up",
     rva: 0xad52e2,
@@ -69,15 +79,18 @@ const ALLOC_LOCK: usize = 0x76b8e70;
 const ALLOC_TAKE: usize = 0x4b40;
 const ALLOC_DROP: usize = 0x4d9dab0;
 
-/// `VICTORY_ALLOC_LOCK=1` (A/B, default off until the boat-load and soak gates pass; read once;
-/// `0` or `1`, anything else stops the start).
-/// Owner: the boat-load hang (a worker stuck at title+0xad522d) and the -1 link crash
-/// (title+0x2626911); VIctory-xmem issue #142.
-/// Reason: off/on runs measure the fix. Default on, then remove the switch, once the gates pass.
+/// `VICTORY_ALLOC_LOCK`: on by default, `0` is the way back (`0` or `1`, anything else stops the
+/// start). Read in this one place, once per start (only the title's executable gets here).
+/// Owner: the boat-load hang (a worker spinning at title+0xad522d or +0x2626867 on a range list
+/// closed into a ring) and the -1 link crash (title+0x2626911); our issue for the race and
+/// VIctory-xmem issue #142. Gate: off 6 hangs in 200 boat loads, on 0 in 200 (PR #53).
+/// Reason: the way back while the fix is new. Removal: the switch goes (the fix stays as plain
+/// code) after two weeks of default-on runs with no allocator hang (a hang whose top frame is in
+/// +0xad5200..+0xad524f or +0x2626860..+0x2626980).
 fn alloc_lock_wanted() -> bool {
     match std::env::var("VICTORY_ALLOC_LOCK").as_deref() {
-        Err(_) | Ok("0") => false,
-        Ok("1") => true,
+        Ok("0") => false,
+        Err(_) | Ok("1") => true,
         Ok(v) => panic!("VICTORY_ALLOC_LOCK={v}: 0 or 1"),
     }
 }
@@ -135,42 +148,125 @@ fn call_rel(at: usize, to: usize) -> Option<[u8; 5]> {
     Some([0xe8, a, b, c, d])
 }
 
-/// Applies the range-allocator fixes when `VICTORY_ALLOC_LOCK=1`. Returns how many applied (0-2).
+/// Unwind information for the stub (`UNWIND_INFO`, version 1): a 7-byte prologue that is one
+/// `sub rsp, 0x88` (`UWOP_ALLOC_LARGE`, size / 8 in the next slot, as 0x88 is over 128). Without
+/// it a stack walk from inside `+0xbc0380` stops at the stub and every caller above is lost.
+const STUB_UNWIND: [u8; 8] = [
+    0x01, // version 1, no flags
+    0x07, // prologue size
+    0x02, // two code slots
+    0x00, // no frame register
+    0x07, // the slot applies after the prologue's 7 bytes
+    0x01, // UWOP_ALLOC_LARGE, op info 0: size / 8 in the next slot
+    0x11, 0x00, // 0x88 / 8
+];
+
+/// Where the stub, its unwind information and its function-table entry sit in the stub block.
+#[derive(Debug, PartialEq)]
+struct StubLayout {
+    unwind: usize,
+    table: usize,
+    len: usize,
+}
+
+fn stub_layout(code_len: usize) -> StubLayout {
+    let unwind = code_len.next_multiple_of(16);
+    let table = unwind + STUB_UNWIND.len().next_multiple_of(16);
+    StubLayout { unwind, table, len: table + 12 }
+}
+
+/// The `RUNTIME_FUNCTION` entry (begin, end, unwind, each relative to the block) for a stub of
+/// `code_len` bytes at the block's start.
+fn stub_table(code_len: usize) -> [u8; 12] {
+    let l = stub_layout(code_len);
+    let mut t = [0u8; 12];
+    t[4..8].copy_from_slice(&(code_len as u32).to_le_bytes());
+    t[8..].copy_from_slice(&(l.unwind as u32).to_le_bytes());
+    t
+}
+
+/// Writes `code` at the start of the block `m`, with its unwind information and table entry
+/// (`stub_layout`), and registers the entry: whether the registration took.
 ///
 /// # Safety
-/// As `disarm_watchdog`.
+/// `m` is writable memory of ours, at least `stub_layout(code.len()).len` bytes, that stays mapped
+/// for the rest of the process and that nothing runs yet.
+unsafe fn install_stub(m: *mut u8, code: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable};
+    let l = stub_layout(code.len());
+    let table = stub_table(code.len());
+    // SAFETY: from the contract; the three pieces do not overlap (`stub_layout`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), m, code.len());
+        std::ptr::copy_nonoverlapping(STUB_UNWIND.as_ptr(), m.add(l.unwind), STUB_UNWIND.len());
+        std::ptr::copy_nonoverlapping(table.as_ptr(), m.add(l.table), table.len());
+        RtlAddFunctionTable(m.add(l.table) as *const IMAGE_RUNTIME_FUNCTION_ENTRY, 1, m as u64)
+    }
+}
+
+/// Both fixes or neither: the call bytes for the lock fix, or why none is applied. `free_now` and
+/// `call_now` are the bytes at the two patch sites, `stub_at` the stub memory, if any was found.
+fn both_or_neither(free_now: &[u8], call_now: &[u8], stub_at: Option<usize>, at: usize) -> Result<[u8; 5], &'static str> {
+    if free_now != ALLOC_FREE_TEST.expect {
+        return Err("the free-node test's bytes are not the expected ones");
+    }
+    if call_now != ALLOC_CALL_BYTES {
+        return Err("the allocator call's bytes are not the expected ones");
+    }
+    let stub_at = stub_at.ok_or("no memory near the image for the lock stub")?;
+    call_rel(at, stub_at).ok_or("the lock stub is out of reach")
+}
+
+/// Applies the two range-allocator fixes, both or neither, unless `VICTORY_ALLOC_LOCK=0`.
+/// Returns how many applied (0 or 2; 1 only if a page protection change fails half way).
+///
+/// # Safety
+/// As `disarm_watchdog`, and `base` is the title's executable (not a DLL).
 pub(crate) unsafe fn alloc_lock(base: usize, hash: &blake3::Hash) -> usize {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree};
     if !alloc_lock_wanted() {
         return 0;
     }
     if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("VICTORY_ALLOC_LOCK=1 is set but this is another build: the allocator is left as it is");
+        tracing::warn!("this title build is not 1.0.2.1: the range allocator fixes are left out");
         return 0;
     }
-    // SAFETY: forwarded from this function's contract.
-    let mut n = usize::from(unsafe { apply(base, &ALLOC_FREE_TEST) });
     let at = base + ALLOC_CALL;
-    let Some(stub_at) = crate::console_insn::near(at) else {
-        tracing::warn!("range allocator: no memory near the image for the lock stub; the lock fix is left out");
-        return n;
+    // SAFETY: both offsets are inside the mapped .text of this exact build.
+    let (free_now, call_now) = unsafe {
+        (
+            std::slice::from_raw_parts((base + ALLOC_FREE_TEST.rva) as *const u8, ALLOC_FREE_TEST.expect.len()),
+            std::slice::from_raw_parts(at as *const u8, ALLOC_CALL_BYTES.len()),
+        )
     };
-    let Some(call) = call_rel(at, stub_at) else {
-        tracing::warn!("range allocator: the lock stub is out of reach; the lock fix is left out");
-        return n;
+    let stub_at = crate::console_insn::near(at);
+    let call = match both_or_neither(free_now, call_now, stub_at, at) {
+        Ok(call) => call,
+        Err(why) => {
+            if let Some(m) = stub_at {
+                // SAFETY: our own block from `near`, never used.
+                unsafe { VirtualFree(m as _, 0, MEM_RELEASE) };
+            }
+            tracing::warn!("range allocator fixes left out (both): {why}");
+            return 0;
+        }
     };
+    let stub_at = stub_at.expect("both_or_neither checked it");
     let code = alloc_stub(base);
-    // SAFETY: fresh memory of ours (`near`, 64 KiB, read-write-execute), written, then made
-    // execute-read; no title code runs yet.
+    // SAFETY: fresh memory of ours (`near`, STUBS_LEN bytes, read-write-execute) that nothing runs
+    // yet; then the whole block is made execute-read. No title code runs yet.
     unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub_at as *mut u8, code.len());
+        if !install_stub(stub_at as *mut u8, &code) {
+            tracing::warn!("range allocator: no unwind information for the lock stub; stack walks stop there");
+        }
         let mut old = 0;
-        VirtualProtect(stub_at as _, code.len(), PAGE_EXECUTE_READ, &mut old);
+        if VirtualProtect(stub_at as _, crate::console_insn::STUBS_LEN, PAGE_EXECUTE_READ, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "range allocator: the lock stub stays read-write-execute");
+        }
     }
     let p = Patch { what: "range allocator: +0xbc0380 runs under the allocator's lock", rva: ALLOC_CALL, expect: &ALLOC_CALL_BYTES, new: &call };
-    // SAFETY: forwarded from this function's contract; `apply` compares the bytes first.
-    n += usize::from(unsafe { apply(base, &p) });
-    n
+    // SAFETY: forwarded from this function's contract; `apply` compares the bytes again first.
+    unsafe { usize::from(apply(base, &ALLOC_FREE_TEST)) + usize::from(apply(base, &p)) }
 }
 
 /// Applies the watchdog patches whose bytes match. Returns how many applied.
@@ -241,6 +337,59 @@ mod tests {
         // The arguments come back from where they were saved.
         assert!(c.windows(5).any(|w| w == [0x4c, 0x8b, 0x44, 0x24, 0x30]), "mov r8, [rsp+0x30]");
         assert!(c.windows(5).any(|w| w == [0x0f, 0x10, 0x5c, 0x24, 0x78]), "movups xmm3, [rsp+0x78]");
+    }
+
+    #[test]
+    fn the_stub_unwind_information_matches_its_prologue() {
+        let c = alloc_stub(0x1_4000_0000);
+        // The prologue is exactly the 7-byte `sub rsp, 0x88` the unwind codes describe.
+        assert_eq!(STUB_UNWIND[1], 7);
+        assert_eq!(&c[..7], &[0x48, 0x81, 0xec, 0x88, 0, 0, 0]);
+        assert_eq!(u16::from_le_bytes([STUB_UNWIND[6], STUB_UNWIND[7]]) as usize * 8, 0x88);
+        assert_eq!(STUB_UNWIND[2] as usize * 2 + 4, STUB_UNWIND.len(), "slot count");
+        let l = stub_layout(c.len());
+        assert_eq!(l.unwind % 4, 0, "UNWIND_INFO is 4-aligned");
+        assert_eq!(l.table % 4, 0);
+        assert!(l.unwind >= c.len() && l.table >= l.unwind + STUB_UNWIND.len());
+        assert!(l.len <= crate::console_insn::STUBS_LEN);
+        let t = stub_table(c.len());
+        let word = |i: usize| u32::from_le_bytes(t[i..i + 4].try_into().unwrap()) as usize;
+        assert_eq!((word(0), word(4), word(8)), (0, c.len(), l.unwind));
+    }
+
+    /// Windows accepts the table: a lookup inside the stub finds it, with the stub's bounds.
+    #[test]
+    fn windows_finds_the_stub_unwind_information() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{RtlDeleteFunctionTable, RtlLookupFunctionEntry};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let code = alloc_stub(0x1_4000_0000);
+        // SAFETY: a fresh block of ours, freed at the end; the stub is never run.
+        unsafe {
+            let m = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!m.is_null());
+            assert!(install_stub(m, &code));
+            let mut image = 0u64;
+            let f = RtlLookupFunctionEntry(m as u64 + 0x30, &mut image, std::ptr::null_mut());
+            assert!(!f.is_null(), "no entry found inside the stub");
+            assert_eq!(image, m as u64);
+            assert_eq!(((*f).BeginAddress, (*f).EndAddress), (0, code.len() as u32));
+            assert!(RtlLookupFunctionEntry(m as u64 + code.len() as u64, &mut image, std::ptr::null_mut()).is_null());
+            assert!(RtlDeleteFunctionTable(f));
+            VirtualFree(m as _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn the_alloc_fixes_apply_both_or_neither() {
+        let base = 0x1_4000_0000usize;
+        let at = base + ALLOC_CALL;
+        let near = Some(base + 0x0910_0000);
+        let (free, call) = (ALLOC_FREE_TEST.expect, &ALLOC_CALL_BYTES[..]);
+        assert!(both_or_neither(free, call, near, at).is_ok());
+        assert!(both_or_neither(ALLOC_FREE_TEST.new, call, near, at).is_err(), "free test changed");
+        assert!(both_or_neither(free, &[0x90; 5], near, at).is_err(), "call changed");
+        assert!(both_or_neither(free, call, None, at).is_err(), "no stub memory");
+        assert!(both_or_neither(free, call, Some(at + (3usize << 31)), at).is_err(), "out of reach");
     }
 
     #[test]
