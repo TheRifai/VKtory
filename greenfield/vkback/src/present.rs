@@ -31,6 +31,26 @@ pub enum Source<'a> {
 /// The X window of the title's HWND (0: none known yet), from the PE side.
 static GAME_WINDOW: AtomicU64 = AtomicU64::new(0);
 
+/// Why a finished title frame was not shown, counted since the start (a report only, never read back):
+/// window minimised, the last present still queued on the submission thread, the last blit's fence not
+/// signaled, no swapchain image free at once, swapchain out of date at the acquire.
+static SKIPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SKIP_MINIMISED: usize = 0;
+const SKIP_QUEUED: usize = 1;
+const SKIP_FENCE: usize = 2;
+const SKIP_ACQUIRE: usize = 3;
+const SKIP_OUT_OF_DATE: usize = 4;
+
+fn count_skip(reason: usize) {
+    SKIPS[reason].fetch_add(1, Relaxed);
+}
+
+/// The skip counts as a log line.
+pub fn skip_report() -> String {
+    let [minimised, queued, fence, acquire, out_of_date] = std::array::from_fn(|i| SKIPS[i].load(Relaxed));
+    format!("present skips so far: previous present queued {queued}, previous blit not done {fence}, no free image {acquire}, minimised {minimised}, swapchain out of date {out_of_date}")
+}
+
 /// The PE side's `OP_LIVE_WINDOW`: the title's window is now X window `window`.
 pub fn set_game_window(window: u64) {
     GAME_WINDOW.store(window, Relaxed);
@@ -712,6 +732,7 @@ impl Presenter {
         self.follow(d, log)?;
         if !self.mapped {
             self.skipped += 1;
+            count_skip(SKIP_MINIMISED);
             return Ok(());
         }
         unsafe {
@@ -728,6 +749,7 @@ impl Presenter {
             // frame that the fence check alone would have shown.
             if lock_out(&self.out.0).queued > 0 {
                 self.skipped += 1;
+                count_skip(SKIP_QUEUED);
                 return Ok(());
             }
             // The previous blit (and the frame before it on this queue) is done long since, as a
@@ -738,6 +760,7 @@ impl Presenter {
                 // behind a slow GPU frame (greenfield/main-cpu g26, latency trace).
                 if !d.dev.get_fence_status(self.fence).unwrap_or(true) {
                     self.skipped += 1;
+                    count_skip(SKIP_FENCE);
                     return Ok(());
                 }
                 d.dev.reset_fences(&[self.fence]).map_err(|e| e.to_string())?;
@@ -772,9 +795,11 @@ impl Presenter {
                 Ok((i, _)) => i,
                 Err(vk::Result::TIMEOUT) | Err(vk::Result::NOT_READY) => {
                     self.skipped += 1;
+                    count_skip(SKIP_ACQUIRE);
                     return Ok(());
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                    count_skip(SKIP_OUT_OF_DATE);
                     self.recreate(d)?;
                     return Ok(());
                 }

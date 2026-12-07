@@ -47,6 +47,7 @@ impl Live {
                 s.slots_retried, crate::heldread::report(), self.be.stage_report(), self.be.remade.report()
             );
             (self.log)(&line);
+            (self.log)(&format!("  {}", crate::present::skip_report()));
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
             self.frec.prof_cleared();
             for line in crate::lat::thread_lines() {
