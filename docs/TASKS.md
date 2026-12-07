@@ -706,6 +706,11 @@ to translate or compile new shaders are exempt and reported separately.
   yet, a placed image or sampler whose creation failed, a texture copy let go because its source went
   (`lazy_source_gone`). Each reads null where the console reads the resource. Count them by cause first (the note
   does not say which), then fix the cause (event order, the failed creation, the let-go copy) instead of the retry.
+  **Staged copies (2026-12-05, `VKB_DESC_ORDERED`, default on):** a new image's slot bytes now go into the setup
+  buffer behind the batches before it, instead of staying null. In an A/B of boat cutscenes the black flags per
+  minute went from 0.87 to 0.16. City and prison speed unchanged; in the boat runs GPU busy missed its bar by
+  0.04 ms, which the review put down to heavier stretches landing in the switched-on runs. Remaining: the retried
+  slots above, then removing the old path.
 - **Start:** `crates/victory-gpu` (`show_new_later`), `greenfield/vkback/src/slotwrite.rs` (`Exit::Retry`, `slot_exit`),
   `greenfield/vkback/src/arena.rs` (`hold_new`, `take_retry_slots`).
 

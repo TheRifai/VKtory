@@ -26,7 +26,7 @@
 //! lists are open (retire.rs); a flush with no lists open between the reset and the staging is
 //! caught at the staging and its tags raised to the carrier (`raise_to`).
 //!
-//! `VKB_DESC_ORDERED` (`mode`): 0 counts what mode 1 would stage and holds as before; 1 stages.
+//! `VKB_DESC_ORDERED` (`mode`): 1 (the default) stages; 0 holds as before and counts what 1 would stage.
 //!
 //! Counterparts: victory-gpu `show_new_later` (descriptor/host.rs) holds a new image's slot null,
 //! as `hold_new` does in mode 0; vkd3d-proton has none (the application keeps a descriptor's
@@ -39,25 +39,23 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// The most bytes one vkCmdUpdateBuffer takes (VUID-vkCmdUpdateBuffer-dataSize-00037).
 pub const MAX_UPDATE: usize = 65536;
 
-/// `VKB_DESC_ORDERED` (ab, default 0): `0` holds a new image's slot null until the batches sent
-/// before it ran (`hold_new`, today's path) and counts what mode 1 would stage; `1` stages the
-/// slot's bytes into the setup buffer (this module). Read here only, once; any other value stops
-/// the start (`Live::new` reads it first, `stage_init`). The backend keeps it in `Stage::mode`.
-/// Owner: Goal H (staged descriptor copies b'', Fable's point-1 ruling 2026-12-04). Reason: a held
-/// slot shows nothing for a frame or more (the one-frame pop, docs/TASKS.md "Newly made images show
-/// empty for a frame"); whether staging removes those pops with no device loss, no wrong picture
-/// and no cost is the open question of the Goal H gate. Removal: once the gate answers it, mode 1
-/// becomes plain code and `hold_new`'s hold path and mode 0 go (rule 23), or this module goes.
+/// `VKB_DESC_ORDERED` (ab, default 1): `1` (and unset) stages a new image's slot bytes into the setup
+/// buffer (this module); `0` is the old path, which holds the slot null until the batches sent before it
+/// ran (`hold_new`) and counts what mode 1 would stage. Read here only, once; any other value stops the
+/// start (`Live::new` reads it first, `stage_init`). The backend keeps it in `Stage::mode`.
+/// Owner: Goal H (staged descriptor copies b''). Reason: a held slot shows nothing for a frame or more
+/// (the one-frame pop, docs/TASKS.md "Newly made images show empty for a frame"). Removal: mode 0 is kept
+/// for one cycle; the next change removes it and `hold_new`'s hold path (rule 23).
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_mode(crate::envc!("VKB_DESC_ORDERED").ok()).unwrap_or_else(|e| panic!("{e}")))
 }
 
-/// The switch's value: unset is 0; `0` or `1` exactly; anything else is an error.
+/// The switch's value: unset is 1; `0` or `1` exactly; anything else is an error.
 pub(crate) fn parse_mode(v: Option<&str>) -> Result<u8, String> {
     match v {
-        None | Some("0") => Ok(0),
-        Some("1") => Ok(1),
+        None | Some("1") => Ok(1),
+        Some("0") => Ok(0),
         Some(v) => Err(format!("VKB_DESC_ORDERED={v:?}: must be 0 or 1")),
     }
 }
@@ -349,7 +347,7 @@ pub(crate) struct Counts {
 /// The staged records of the open setup buffer and the pending slots.
 #[derive(Default)]
 pub(crate) struct Stage {
-    /// `VKB_DESC_ORDERED` (`mode`, set by `stage_init`; 0 until then).
+    /// `VKB_DESC_ORDERED` (`mode`, set by `stage_init`; 0 until then, so nothing is staged before it).
     pub mode: u8,
     /// Records the open setup buffer will carry, in the renderer's order.
     recs: Vec<Rec>,

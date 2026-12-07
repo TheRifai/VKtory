@@ -261,7 +261,7 @@ fn report_names_every_count() {
 
 #[test]
 fn switch_parsing_is_strict() {
-    assert_eq!(parse_mode(None), Ok(0));
+    assert_eq!(parse_mode(None), Ok(1));
     assert_eq!(parse_mode(Some("0")), Ok(0));
     assert_eq!(parse_mode(Some("1")), Ok(1));
     for bad in ["", "2", " 1", "1 ", "on", "true", "01"] {
