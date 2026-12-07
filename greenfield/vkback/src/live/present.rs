@@ -13,6 +13,10 @@ impl Live {
         self.store_poll();
         self.be.tlcap_present(self.stats.presents);
         let mark_rdc = self.mark();
+        if crate::overlay::visible() {
+            let (urgent, warm) = self.be.pipeline_jobs_waiting();
+            crate::overlay::set_counts(self.be.pipelines_built() as u64, (urgent + warm) as u64, self.be.let_go.1);
+        }
         let now = std::time::Instant::now();
         if matches!(self.stats.presents, 1..=3) {
             let gap = now.duration_since(self.frame_started).as_secs_f64() * 1e3;

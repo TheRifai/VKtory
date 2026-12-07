@@ -23,19 +23,22 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Mark,
+    /// Show or hide the performance panel (overlay.rs); done at the key press, nothing to take.
+    Overlay,
 }
-const ACTIONS: usize = 1;
+const ACTIONS: usize = 2;
 
 /// Key (Windows virtual-key code) -> action, with the key's name for the log.
-pub const BINDINGS: &[(u32, Action, &str)] = &[(0x78, Action::Mark, "F9")];
+pub const BINDINGS: &[(u32, Action, &str)] = &[(0x78, Action::Mark, "F9"), (0x77, Action::Overlay, "F8")];
 
 /// Requests per action not taken yet, and keys that came with no binding.
-static PENDING: [AtomicU32; ACTIONS] = [AtomicU32::new(0)];
+static PENDING: [AtomicU32; ACTIONS] = [const { AtomicU32::new(0) }; ACTIONS];
 static UNBOUND: AtomicU64 = AtomicU64::new(0);
 
 /// A key went down (PE side, `OP_LIVE_HOTKEY`). Any thread; never waits.
 pub fn key(vk: u32) {
     match BINDINGS.iter().find(|b| b.0 == vk) {
+        Some(&(_, Action::Overlay, _)) => crate::overlay::toggle(),
         Some(&(_, a, _)) => {
             PENDING[a as usize].fetch_add(1, Relaxed);
         }
@@ -118,7 +121,7 @@ mod tests {
         take(Action::Mark);
         key(0x78);
         key(0x78);
-        key(0x77);
+        key(0x76);
         assert_eq!(take(Action::Mark), 2);
         assert_eq!(take(Action::Mark), 0);
         assert_eq!(unbound(), before + 1);

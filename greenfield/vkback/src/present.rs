@@ -48,9 +48,14 @@ fn count_skip(reason: usize, what: &Source) {
     }
 }
 
+/// The skip counts: minimised, queued, blit not done, no image, out of date.
+pub(crate) fn skip_counts() -> [u64; 5] {
+    std::array::from_fn(|i| SKIPS[i].load(Relaxed))
+}
+
 /// The skip counts as a log line.
 pub fn skip_report() -> String {
-    let [minimised, queued, fence, acquire, out_of_date] = std::array::from_fn(|i| SKIPS[i].load(Relaxed));
+    let [minimised, queued, fence, acquire, out_of_date] = skip_counts();
     format!("present skips so far: previous present queued {queued}, previous blit not done {fence}, no free image {acquire}, minimised {minimised}, swapchain out of date {out_of_date}")
 }
 
@@ -118,8 +123,16 @@ impl Window {
             }
         }
         let skipped = p.skipped;
+        // The compile-wait line's ticks are not title frames: they stay out of the counts and the panel.
+        let title = matches!(what, Source::Title { .. });
         match p.show(d, run, what, log) {
-            Ok(()) => p.skipped == skipped,
+            Ok(()) => {
+                let shown = p.skipped == skipped;
+                if title {
+                    p.overlay.frame(shown);
+                }
+                shown
+            }
             Err(Gone) => {
                 log(&format!("vkback live: the game window {want:#x} is gone; frames are not shown until the PE side names another"));
                 self.failed_for = want;
@@ -184,6 +197,8 @@ struct Presenter {
     /// Presents skipped: the window minimised, the last present still queued, the last blit not done, no
     /// swapchain image free at once, or the swapchain out of date (`skip_counts` splits them for title frames).
     skipped: u64,
+    /// The performance panel (overlay.rs).
+    overlay: crate::overlay::Panel,
     cb: vk::CommandBuffer,
     presented: u64,
     /// The present id of the last present handed over (VK_KHR_present_id; 0: none yet). Ids rise
@@ -281,6 +296,7 @@ impl Presenter {
                 in_flight: false,
                 out: Default::default(),
                 skipped: 0,
+                overlay: Default::default(),
                 cb: vk::CommandBuffer::null(),
                 presented: 0,
                 present_id: 0,
@@ -815,6 +831,8 @@ impl Presenter {
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             let range = color_range();
             self.compose(d, cb, idx as usize, dst, &what)?;
+            // The panel goes on top of the composed frame; its buffer is free (the fence check above).
+            self.overlay.record(d, cb, dst, self.extent, self.format, log);
             if let Some(l) = self.lookback.as_mut() {
                 l.record(d, cb, src, w, h, fmt);
             }
@@ -899,6 +917,7 @@ impl Drop for Presenter {
                 let _ = self.dev.queue_wait_idle(self.queue);
             }
             self.free_held();
+            self.overlay.destroy(&self.dev);
             // The device is idle: a recorded copy is done; the ring goes with the presenter (a buffer the
             // writer threads still read is freed when they let go).
             if let Some(t) = self.pending.take() {
