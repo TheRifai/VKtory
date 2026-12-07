@@ -9,7 +9,7 @@ fn us(t: Instant, n: u32) -> f64 { t.elapsed().as_secs_f64() * 1e6 / n as f64 }
 #[test]
 fn timings() {
     let h = harness(Config { chunk_size: 64 * MIB, ..small_cfg() });
-    let w = window(1024 * MIB);
+    let w = window_low(1024 * MIB);
     for kind in Kind::ALL {
         println!("== {kind:?}");
         // commit cost: small (suballocated; first one also creates a chunk), medium, dedicated
