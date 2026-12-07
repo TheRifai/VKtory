@@ -142,6 +142,20 @@ An image is let go only when `naming` (slot_set's per-index count) is 0 and the 
   GTT 13,517 of 15,662 MB, 48 MB past its line before that free space comes off).
 - **Not shown:** whether this is the whole "Black world after long sessions" (TASKS.md); it is one way to it.
 
+## Refused slots retried only when the card's line had room: black for the session on a crowded desktop (2026-12-07)
+
+- **Cause (code read, solid).** A slot whose texture is refused (past both lines) is written null and keeps its
+  words in Live's slot cache, so no later read of the same words writes it again; only a retry does. Refused slots
+  were retried only on the edge where the card's line regained room. On a desktop whose other programs keep the card
+  past its line, that edge never comes: textures refused during a short GTT peak stayed black for the session while
+  GTT had room again.
+- **Measured (RX 9070 XT 16 GB, Ryzen 7 9800X3D, Mesa 26.3, prison save, VKB_GTT_BUDGET_GB=14.0 to force the GTT
+  peak, 140 s, old/new/new/old in one binary):** old drain: 1,183 and 1,820 slots still pending at the end with GTT
+  ~900 MB under its line, the window frame, bunk and walls black; new retry (either line more than 2 % under, 32 a
+  present): pending 0 in both runs, 0 refused again, the same surfaces textured; frame times within run-to-run spread.
+- **How to spot it:** the texture life line's "refused slots pending N" stays flat above 0 while the memory line
+  shows a line under; "refused again" climbing means the retries find no room and pause.
+
 ## The sweep's own cost: scanning every unnamed texture to let go two (2026-12-01)
 
 - **Measured (one player run, RX 9070 XT 16 GB, Ryzen 7 9800X3D, 32 GB, Mesa 26.3.1, Series X, build c94bfd0 =

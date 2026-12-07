@@ -410,7 +410,7 @@ pub struct VulkanBackend {
     pub superseded: Vec<u64>,
     /// Slot rewrites vkback started itself, and those with a submission in flight (remade.rs).
     pub remade: remade::Remade,
-    refused_slots: HashSet<u64>,
+    refused_slots: crate::residency::refused::Refused,
     img_slots: HashMap<u64, Vec<u32>>,
     pub placed_gone: u64,
     /// Placed textures filled again from a lower level for a view that starts lower (`hold_from`).
@@ -798,7 +798,7 @@ impl VulkanBackend {
                 slot_retry: Default::default(),
                 superseded: vec![],
                 remade: Default::default(),
-                refused_slots: HashSet::new(),
+                refused_slots: Default::default(),
                 img_slots: HashMap::new(),
                 held_refills: 0,
                 base_images: 0,
