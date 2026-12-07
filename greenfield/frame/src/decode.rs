@@ -547,7 +547,8 @@ mod pipeline_builder_tests {
         assert_eq!((r.call, r.leftover), (Call::CopyResourceX { dst: 0x11, src: 0x22, flags: 0 }, 0));
         // Issue #77's case: a resource onto itself with the console's 0x10.
         let same: Vec<u8> = [0x5705_31a0u64.to_le_bytes(), 0x5705_31a0u64.to_le_bytes()].concat();
-        let r = decode_call(Entry::CopyResourceX as u16, 0, &[same, le32(0x10)].concat()).unwrap();
+        let rec = [same, le32(0x10)].concat();
+        let r = decode_call(Entry::CopyResourceX as u16, 0, &rec).unwrap();
         assert_eq!((r.call, r.leftover), (Call::CopyResourceX { dst: 0x5705_31a0, src: 0x5705_31a0, flags: 0x10 }, 0));
         // Pointer arguments: a length, then the bytes (`Bytes::of`).
         let loc = [le32(4), vec![0; 4]].concat();
