@@ -72,6 +72,9 @@ VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle
 VKB_OVERLAY            option 1 = the performance panel is shown from the start (default 0; F8 shows or hides it at any time) (overlay.rs); strict 0|1
 VKB_DESC_ORDERED       ab     1 (default) = a new image's slot bytes are staged into the setup buffer behind the batches before it; 0 = the old path, held null until they ran (kept one cycle, then removed) (descstage.rs, Goal H b''); strict 0|1
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
+VKB_BUILD_AHEAD        ab     1 = build every pipeline the title creates ahead of its first draw, on an idle worker queue (premake.rs, M1 stage A)
+VKB_BUILD_AHEAD_HOLD   ab     1 = hold the menu until the builds ahead are done (premake.rs, M1 stage B; needs VKB_BUILD_AHEAD=1)
+VKB_BUILD_AHEAD_HOLD_S tune   longest menu hold in seconds (default 1800, premake.rs)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
 VKB_TLCAP              debug  any value: look-back ring of the last 60 shown frames, dumped by F9 (present/lookback.rs); 1 = also the last 60 presents' target-less images, and an F9 mark records the next 3 frames' target-less draws, the reads of their UAV images, null slots, and copies of those images (log = no copies; tlcap.rs, flickercap)

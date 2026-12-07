@@ -1,0 +1,695 @@
+//! Build ahead: pipelines the title creates are built before a draw asks for them (ROADMAP M1
+//! item 2, stage A), and the menu is held until they are (stage B). Off unless `VKB_BUILD_AHEAD=1`.
+//!
+//! Ported pieces (GPL-3.0-or-later, both projects' workspace `Cargo.toml` and GPL-3 text; see CREDITS.md):
+//! - [`Book::finish`] is larp's `release_if_unasked` (gamingwithhomie/larp 19aaf0c by rtho782, larp
+//!   #915; read at bf53ca5, `crates/larp-gpu/src/pipeline/make.rs:208-221`): a pipeline built ahead
+//!   that no draw asked for while it was made is let go at once, and the choice is made under the
+//!   lock a draw's ask takes, so an ask before the choice keeps it and an ask after finds it let go.
+//!   Adapted: larp decides per shared pipeline under its queue lock; here per title object and
+//!   request (`id`, `n`), under the book's own lock, and the let-go result is handed to the renderer
+//!   while that lock is held, so a draw that finds it let go can take it at once ([`Ask::Released`]).
+//! - [`Hold`] and [`progress_line`] adapt takeone's start-screen hold and its counts (takeone
+//!   VIctory-Native e36fd84 by takeone; read at 432032f, `crates/victory-gpu/src/pipeline/premake.rs`:
+//!   `hold`, `held_for`, `progress`, `notice_lines`, `HOLD_EMPTY`, `hold_limit`). Not taken: its
+//!   book file, its own makers and its kept-for-the-world map (our store, workers and warm-up list
+//!   do those jobs: shaderstore.rs, pipejob.rs, warm.rs).
+//!
+//! What it does here: each pipeline the title creates whose key was not built ahead in this run is
+//! queued ([`Ahead::created`]); at each present the renderer starts some of them on a third
+//! worker queue, behind draws and the warm-up (`pipejob::Workers::send_idle`), with no
+//! `VkPipelineCache` (RADV's own device and disk caches keep the result; our cache file only
+//! grows). Up to [`MENU_BUDGET`] of renderer time a present while a frame has under [`MENU_DRAWS`]
+//! draws (menu, loading screens), [`WORLD_BUDGET`] in the world. Entries whose shaders are still
+//! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present.
+//!
+//! Not here yet (next steps of the plan, `research/builds-deep-synthesis-20261207.md` d.2): the
+//! store's record of every created pipeline with a built mark across runs (today the mark lives
+//! for one run: [`Ahead::built`]), and the input hold itself: [`holding_input`] is the flag
+//! the title's input (victory-hle `gameinput`, PE side) is to read through a unix call.
+//!
+//! Owner: pipelines build-ahead (M1 item 2). Reason: stages A and B behind a switch until their
+//! gate (cold first run, second run into the boat, stall counts, A/B/B/A city70 + prison + boat).
+//! Removal: the switch goes (on for good, or the code goes) when that gate is ruled on.
+use crate::fx::{FxMap, FxSet};
+use crate::pipejob::Done;
+use ash::vk;
+use frame::objects::PipelineInfo;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A frame with fewer draws is the menu or a loading screen (play.sh counts the world from 1,000).
+pub const MENU_DRAWS: u64 = 1000;
+/// Renderer time a present for starting builds: at the menu and loading screens, and in the world.
+pub const MENU_BUDGET: Duration = Duration::from_millis(25);
+pub const WORLD_BUDGET: Duration = Duration::from_millis(1);
+/// Presents a parked entry (shaders still translating) waits before it is tried again, and tries.
+pub const PARK_FRAMES: u64 = 30;
+pub const PARK_TRIES: u16 = 40;
+/// The hold ends this long after the last build ahead and the last draw's job are done
+/// (takeone `HOLD_EMPTY`).
+pub const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// The switches, read once at the live start (`init`); a value that does not parse stops the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Switches {
+    pub on: bool,
+    pub hold: bool,
+    pub hold_limit: Duration,
+}
+
+/// `VKB_BUILD_AHEAD` (`0`/`1`, default 0), `VKB_BUILD_AHEAD_HOLD` (`0`/`1`, default 0: hold the
+/// menu, only with the first) and `VKB_BUILD_AHEAD_HOLD_S` (whole seconds, default 1800: the
+/// longest hold, as takeone's `VICTORY_PIPELINE_PREMAKE_HOLD_S`).
+pub fn parse(on: Option<&str>, hold: Option<&str>, limit: Option<&str>) -> Result<Switches, String> {
+    let flag = |name: &str, v: Option<&str>| match v {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => Err(format!("{name}={v:?}: must be 0 or 1")),
+    };
+    let on = flag("VKB_BUILD_AHEAD", on)?;
+    let hold = flag("VKB_BUILD_AHEAD_HOLD", hold)?;
+    if hold && !on {
+        return Err("VKB_BUILD_AHEAD_HOLD=1 needs VKB_BUILD_AHEAD=1".into());
+    }
+    let secs = match limit {
+        None => 1800,
+        Some(v) => v.parse::<u64>().map_err(|_| format!("VKB_BUILD_AHEAD_HOLD_S={v:?}: must be whole seconds"))?,
+    };
+    Ok(Switches { on, hold, hold_limit: Duration::from_secs(secs) })
+}
+
+/// The live start: the build-ahead state if `VKB_BUILD_AHEAD=1` (a bad value stops the start).
+pub fn init() -> Option<Ahead> {
+    let s = parse(crate::envc!("VKB_BUILD_AHEAD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD_S").ok()).unwrap_or_else(|e| panic!("{e}"));
+    s.on.then(|| Ahead::new(s))
+}
+
+// ---- the book: jobs on the workers, and the choice to let one go (larp `release_if_unasked`) ----
+
+/// What a draw (or the warm-up) that wants a pipeline being made learns from the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// Not a build ahead (or no longer one): as before.
+    NotAhead,
+    /// Built ahead and not done: kept for the asker, who waits for it as for any job.
+    InFlight,
+    /// Built and let go already; its result is in the workers' done list: taken, then made again.
+    Released,
+}
+
+struct Entry {
+    n: u64,
+    asked: bool,
+    released: bool,
+}
+
+/// Counts since the start: `started == released + kept + failed + gone + in flight`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub started: u64,
+    pub released: u64,
+    pub kept: u64,
+    pub failed: u64,
+    pub gone: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    jobs: FxMap<u64, Entry>,
+    counts: Counts,
+}
+
+/// Build-ahead jobs on the workers, shared by the renderer (start, ask) and the workers (finish).
+#[derive(Default)]
+pub struct Book {
+    inner: Mutex<Inner>,
+}
+
+impl Book {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Request `n` for object `id` goes to the workers as a build ahead (before it is sent).
+    pub fn start(&self, id: u64, n: u64) {
+        let mut b = self.lock();
+        if b.jobs.insert(id, Entry { n, asked: false, released: false }).is_some() {
+            // An older request for the same object (made again by the title): its result is stale.
+            b.counts.gone += 1;
+        }
+        b.counts.started += 1;
+    }
+
+    /// The renderer wants object `id`, whose request `n` is being made: kept if it is a build
+    /// ahead still on the workers.
+    pub fn ask(&self, id: u64, n: u64) -> Ask {
+        let mut b = self.lock();
+        let Some(e) = b.jobs.get_mut(&id) else { return Ask::NotAhead };
+        if e.n != n {
+            b.jobs.remove(&id);
+            b.counts.gone += 1;
+            return Ask::NotAhead;
+        }
+        if e.released {
+            b.jobs.remove(&id);
+            return Ask::Released;
+        }
+        e.asked = true;
+        Ask::InFlight
+    }
+
+    /// A worker made request `n` for `id` (`r`). Unasked and made: let go now (`destroy`), and the
+    /// renderer gets a null pipeline ([`released`]); asked, failed or not in the book: the result as
+    /// it is. `push` hands the result over while the book is locked, so it is in the done list
+    /// before an ask can see the choice.
+    pub fn finish(&self, id: u64, n: u64, r: Result<vk::Pipeline, String>, destroy: impl FnOnce(vk::Pipeline), push: impl FnOnce(Done)) {
+        let mut b = self.lock();
+        let (asked, ours) = match b.jobs.get(&id) {
+            Some(e) if e.n == n && !e.released => (e.asked, true),
+            _ => (false, false),
+        };
+        match r {
+            Ok(p) if ours && !asked && p != vk::Pipeline::null() => {
+                destroy(p);
+                b.jobs.get_mut(&id).unwrap().released = true;
+                b.counts.released += 1;
+                push((id, n, Ok(vk::Pipeline::null())));
+            }
+            r => {
+                if ours {
+                    b.jobs.remove(&id);
+                    if r.is_ok() { b.counts.kept += 1 } else { b.counts.failed += 1 }
+                }
+                push((id, n, r));
+            }
+        }
+    }
+
+    /// The renderer took the let-go result of request `n` for `id`.
+    pub fn collected(&self, id: u64, n: u64) {
+        let mut b = self.lock();
+        if b.jobs.get(&id).is_some_and(|e| e.n == n && e.released) {
+            b.jobs.remove(&id);
+        }
+    }
+
+    /// The title released object `id`.
+    pub fn gone(&self, id: u64) {
+        let mut b = self.lock();
+        if let Some(e) = b.jobs.remove(&id)
+            && !e.released
+        {
+            b.counts.gone += 1;
+        }
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.lock().counts
+    }
+
+    /// Jobs on the workers (queued or being made), not counting let-go results not taken yet.
+    pub fn in_flight(&self) -> usize {
+        self.lock().jobs.values().filter(|e| !e.released).count()
+    }
+}
+
+/// Whether a worker's result is a pipeline built ahead and let go ([`Book::finish`]).
+pub fn released(r: &Result<vk::Pipeline, String>) -> bool {
+    matches!(r, Ok(p) if *p == vk::Pipeline::null())
+}
+
+// ---- the hold and its counts (takeone `premake.rs`) ----
+
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's input is to be held now (stage B): set while the menu waits for the builds.
+pub fn holding_input() -> bool {
+    HOLDING.load(Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldEnd {
+    /// Nothing left to build and no draw's job queued for [`HOLD_EMPTY`].
+    Done,
+    /// Held as long as allowed (`VKB_BUILD_AHEAD_HOLD_S`): the rest go on being built.
+    TimedOut,
+    /// The world showed meanwhile (no hold in the world).
+    World,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HoldStep {
+    Nothing,
+    Began,
+    Ended { end: HoldEnd, held: Duration },
+}
+
+/// The menu hold: once per run, only before the world shows.
+#[derive(Debug)]
+pub struct Hold {
+    on: bool,
+    limit: Duration,
+    began: Option<Instant>,
+    empty_since: Option<Instant>,
+    over: bool,
+    pub held: Duration,
+}
+
+impl Hold {
+    pub fn new(on: bool, limit: Duration) -> Hold {
+        Hold { on, limit, began: None, empty_since: None, over: false, held: Duration::ZERO }
+    }
+
+    pub fn holding(&self) -> bool {
+        self.began.is_some() && !self.over
+    }
+
+    /// At a present: `at_menu` (a frame under [`MENU_DRAWS`]), `left` builds not done (queued,
+    /// parked or on the workers), `urgent` draw jobs queued.
+    pub fn step(&mut self, now: Instant, at_menu: bool, left: usize, urgent: usize) -> HoldStep {
+        if !self.on || self.over {
+            return HoldStep::Nothing;
+        }
+        let Some(began) = self.began else {
+            if !at_menu {
+                self.over = true;
+            } else if left > 0 {
+                self.began = Some(now);
+                return HoldStep::Began;
+            }
+            return HoldStep::Nothing;
+        };
+        let end = if !at_menu {
+            Some(HoldEnd::World)
+        } else if left == 0 && urgent == 0 {
+            (now.duration_since(*self.empty_since.get_or_insert(now)) >= HOLD_EMPTY).then_some(HoldEnd::Done)
+        } else {
+            self.empty_since = None;
+            None
+        };
+        let end = end.or_else(|| (now.duration_since(began) >= self.limit).then_some(HoldEnd::TimedOut));
+        match end {
+            Some(end) => {
+                self.over = true;
+                self.held = now.duration_since(began);
+                HoldStep::Ended { end, held: self.held }
+            }
+            None => HoldStep::Nothing,
+        }
+    }
+}
+
+/// The counts line (takeone `notice_lines`, one line for the log and the panel): done of total,
+/// the share, and once 50 are done the time left at the pace so far.
+pub fn progress_line(done: u64, total: u64, elapsed: Duration, holding: bool) -> String {
+    let percent = (done.min(total) * 100).checked_div(total).unwrap_or(100);
+    let mut s = format!("build ahead {done} / {total} ({percent} %)");
+    if done >= 50 && done < total {
+        let left = elapsed.as_secs_f64() / done as f64 * (total - done) as f64;
+        s += &if left >= 60.0 { format!(", about {} min left", (left / 60.0).ceil() as u64) } else { format!(", about {} s left", left.ceil() as u64) };
+    }
+    if holding {
+        s += ", menu held";
+    }
+    s
+}
+
+// ---- the renderer's part ----
+
+/// The renderer's build-ahead state (live, `VKB_BUILD_AHEAD=1`).
+pub struct Ahead {
+    pub book: Arc<Book>,
+    /// Objects to start, with how often each was parked.
+    todo: VecDeque<(u64, u16)>,
+    /// Shaders still translating: (object, tries, present to try again at).
+    parked: Vec<(u64, u16, u64)>,
+    keys: FxMap<u64, [u8; 16]>,
+    /// What the title created, until the build is started (the backend's object is made at the
+    /// first use: the start puts it in as the warm-up does, `warm_inserted`).
+    infos: FxMap<u64, PipelineInfo>,
+    /// Keys built ahead in this run (the built mark; across runs it is to live in the store).
+    built: FxSet<[u8; 16]>,
+    pub hold: Hold,
+    listed: u64,
+    /// Created again with a key built ahead already, and given up (parked too often or failed to start).
+    pub skipped_built: u64,
+    pub skipped: u64,
+    began: Option<Instant>,
+    last_draws: u64,
+}
+
+impl Ahead {
+    pub fn new(s: Switches) -> Ahead {
+        Ahead {
+            book: Arc::default(),
+            todo: VecDeque::new(),
+            parked: vec![],
+            keys: FxMap::default(),
+            infos: FxMap::default(),
+            built: FxSet::default(),
+            hold: Hold::new(s.hold, s.hold_limit),
+            listed: 0,
+            skipped_built: 0,
+            skipped: 0,
+            began: None,
+            last_draws: 0,
+        }
+    }
+
+    /// The title created pipeline object `id` with `key` (a key the warm-up's list does not have).
+    pub fn created(&mut self, id: u64, key: [u8; 16], info: PipelineInfo) {
+        if self.built.contains(&key) {
+            self.skipped_built += 1;
+            return;
+        }
+        self.keys.insert(id, key);
+        self.infos.insert(id, info);
+        self.todo.push_back((id, 0));
+        self.listed += 1;
+    }
+
+    /// The title released object `id`.
+    pub fn gone(&mut self, id: u64) {
+        self.infos.remove(&id);
+        if self.keys.remove(&id).is_some() {
+            self.todo.retain(|(t, _)| *t != id);
+            self.parked.retain(|(t, ..)| *t != id);
+        }
+        self.book.gone(id);
+    }
+
+    /// `id`'s build ahead was let go: its key is built.
+    pub fn released(&mut self, id: u64) {
+        if let Some(k) = self.keys.remove(&id) {
+            self.built.insert(k);
+        }
+    }
+
+    /// Parked entries whose present has come go back in line (front).
+    fn unpark(&mut self, frame: u64) {
+        let mut i = 0;
+        while i < self.parked.len() {
+            if self.parked[i].2 <= frame {
+                let (id, tries, _) = self.parked.swap_remove(i);
+                self.todo.push_front((id, tries));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Builds not done: to start, parked, on the workers.
+    pub fn left(&self) -> usize {
+        self.todo.len() + self.parked.len() + self.book.in_flight()
+    }
+
+    pub fn report(&self) -> String {
+        let c = self.book.counts();
+        let done = c.released + c.kept + c.failed + self.skipped;
+        let elapsed = self.began.map_or(Duration::ZERO, |b| b.elapsed());
+        format!(
+            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked",
+            progress_line(done, self.listed.saturating_sub(c.gone), elapsed, self.hold.holding()),
+            c.released,
+            c.kept,
+            c.failed,
+            self.skipped,
+            c.gone,
+            self.skipped_built,
+            self.parked.len()
+        )
+    }
+}
+
+impl crate::VulkanBackend {
+    /// Live, at each present, after the warm-ups: starts builds ahead for up to the present's
+    /// budget and steps the hold. Whether every worker should work (the menu has builds left).
+    pub(crate) fn ahead_step(&mut self, log: &mut dyn FnMut(&str)) -> bool {
+        let Some(a) = self.ahead.as_mut() else { return false };
+        let at_menu = self.draws.saturating_sub(a.last_draws) < MENU_DRAWS;
+        a.last_draws = self.draws;
+        a.unpark(self.frame_no);
+        let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
+        let mut todo = std::mem::take(&mut a.todo);
+        let (mut parked, mut skipped) = (vec![], 0);
+        let began = crate::tick::Tick::now();
+        while let Some((id, tries)) = todo.pop_front() {
+            if began.elapsed() > budget {
+                todo.push_front((id, tries));
+                break;
+            }
+            // Started by the warm-up, drawn already or failed: not ours to build.
+            if self.built.contains_key(&id) || self.making.contains_key(&id) || self.pipe_failed.contains_key(&id) {
+                continue;
+            }
+            if !self.pipelines.contains_key(&id) {
+                // Not used yet: in as the warm-up puts its pipelines in, so that the object's
+                // making at the first use keeps what is built or being made (`create_object`).
+                let Some(info) = self.ahead.as_mut().and_then(|a| a.infos.remove(&id)) else { continue };
+                let Some(k) = self.ahead.as_ref().and_then(|a| a.keys.get(&id).copied()) else { continue };
+                self.warm_infos.insert(id, (k, info.clone()));
+                self.pipelines.insert(id, info);
+                self.warm_inserted.insert(id);
+            }
+            match self.build_pipeline_lane(id, false, true) {
+                Ok(()) => {}
+                Err(crate::pipewait::NotMade::Being(b)) if b != crate::pipewait::Being::Stuck && tries < PARK_TRIES => parked.push((id, tries + 1, self.frame_no + PARK_FRAMES)),
+                Err(_) => skipped += 1,
+            }
+        }
+        let a = self.ahead.as_mut().unwrap();
+        a.began.get_or_insert_with(Instant::now);
+        a.todo = todo;
+        a.parked.extend(parked);
+        a.skipped += skipped;
+        let left = a.left();
+        let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
+        match a.hold.step(Instant::now(), at_menu, left, urgent) {
+            HoldStep::Began => {
+                HOLDING.store(true, Relaxed);
+                log(&format!("vkback live: build ahead: menu held ({left} to build)"));
+            }
+            HoldStep::Ended { end, held } => {
+                HOLDING.store(false, Relaxed);
+                log(&format!("vkback live: build ahead: hold over ({end:?}) after {:.1} s; {}", held.as_secs_f64(), a.report()));
+            }
+            HoldStep::Nothing => {}
+        }
+        at_menu && left > 0
+    }
+
+    /// A build ahead was let go by its worker (`Book::finish`): its layouts go, its key is built.
+    pub(crate) fn ahead_released(&mut self, id: u64, n: u64, part: crate::PartPipe) {
+        unsafe {
+            self.d.dev.destroy_pipeline_layout(part.layout, None);
+            self.d.dev.destroy_descriptor_set_layout(part.set2_layout, None);
+        }
+        if let Some(a) = self.ahead.as_mut() {
+            a.book.collected(id, n);
+            a.released(id);
+        }
+        // Not used yet: out again, so that 84,000 descriptions do not stay (made at the first use).
+        if self.warm_inserted.remove(&id) {
+            self.pipelines.remove(&id);
+            self.warm_infos.remove(&id);
+        }
+    }
+
+    /// The 5-second report's build-ahead line, when on.
+    pub fn ahead_report(&self) -> Option<String> {
+        self.ahead.as_ref().map(Ahead::report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+    use std::sync::atomic::AtomicU64;
+
+    fn info() -> PipelineInfo {
+        PipelineInfo { shaders: vec![], graphics: None, graphics_bad: false }
+    }
+
+    fn pipe(n: u64) -> vk::Pipeline {
+        vk::Pipeline::from_raw(n)
+    }
+
+    fn finish(b: &Book, id: u64, n: u64, r: Result<vk::Pipeline, String>) -> (Vec<Done>, bool) {
+        let (mut out, mut destroyed) = (vec![], false);
+        b.finish(id, n, r, |_| destroyed = true, |d| out.push(d));
+        (out, destroyed)
+    }
+
+    /// larp's test `only_disk_warmed_unasked_pipelines_become_eligible_for_recreation`, in our terms.
+    #[test]
+    fn only_unasked_builds_are_let_go() {
+        let b = Book::default();
+        b.start(1, 10);
+        let (out, destroyed) = finish(&b, 1, 10, Ok(pipe(5)));
+        assert!(destroyed && released(&out[0].2), "unasked: let go, the renderer gets a null pipeline");
+        assert_eq!(b.ask(1, 10), Ask::Released, "an ask after the choice finds it let go");
+        assert_eq!(b.ask(1, 10), Ask::NotAhead, "and then it is an ordinary pipeline");
+
+        b.start(2, 11);
+        assert_eq!(b.ask(2, 11), Ask::InFlight);
+        let (out, destroyed) = finish(&b, 2, 11, Ok(pipe(6)));
+        assert!(!destroyed && out == [(2, 11, Ok(pipe(6)))], "asked: kept for the draw");
+
+        b.start(3, 12);
+        let (out, destroyed) = finish(&b, 3, 12, Err("no".into()));
+        assert!(!destroyed && out == [(3, 12, Err("no".into()))], "a failure is reported as before");
+
+        // A result of an older request (the object was made again) is handed on untouched.
+        b.start(4, 13);
+        b.start(4, 14);
+        let (out, destroyed) = finish(&b, 4, 13, Ok(pipe(7)));
+        assert!(!destroyed && out == [(4, 13, Ok(pipe(7)))]);
+        b.gone(4);
+        // Not a build ahead at all.
+        let (out, destroyed) = finish(&b, 9, 1, Ok(pipe(8)));
+        assert!(!destroyed && out == [(9, 1, Ok(pipe(8)))]);
+        assert_eq!(b.ask(9, 1), Ask::NotAhead);
+        let c = b.counts();
+        assert_eq!(c, Counts { started: 5, released: 1, kept: 1, failed: 1, gone: 2 });
+        assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64, "every start is accounted for");
+    }
+
+    /// An ask for a stale request (the title made the object again) is not a build ahead and
+    /// does not keep the old job.
+    #[test]
+    fn a_stale_ask_is_not_ahead() {
+        let b = Book::default();
+        b.start(1, 1);
+        assert_eq!(b.ask(1, 2), Ask::NotAhead);
+        let (out, destroyed) = finish(&b, 1, 1, Ok(pipe(3)));
+        assert!(!destroyed && out == [(1, 1, Ok(pipe(3)))], "its result goes on as a stale one (the renderer destroys it)");
+    }
+
+    /// The race larp's lock settles (risk named in the port table): a draw asks for a pipeline
+    /// while its worker decides whether to let it go. Either the draw keeps it (the worker hands
+    /// it over, nothing destroyed), or it was let go and its result is in the done list before
+    /// the draw can see that, so the draw never waits for a result that will not come and never
+    /// gets a destroyed pipeline. Both orders must turn up over the rounds.
+    #[test]
+    fn a_draw_racing_the_release_keeps_it_or_finds_it_let_go() {
+        let (mut kept, mut let_go) = (0, 0);
+        for round in 0..4000u64 {
+            let b = Arc::new(Book::default());
+            let done: Arc<Mutex<Vec<Done>>> = Arc::default();
+            let destroyed = Arc::new(AtomicU64::new(0));
+            b.start(round, 1);
+            let go = Arc::new(std::sync::Barrier::new(2));
+            let worker = {
+                let (b, done, destroyed, go) = (b.clone(), done.clone(), destroyed.clone(), go.clone());
+                std::thread::spawn(move || {
+                    go.wait();
+                    b.finish(round, 1, Ok(pipe(round + 1)), |p| destroyed.store(p.as_raw(), Relaxed), |d| done.lock().unwrap().push(d));
+                })
+            };
+            go.wait();
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            let ask = b.ask(round, 1);
+            let seen_at_ask = done.lock().unwrap().clone();
+            worker.join().unwrap();
+            let after = done.lock().unwrap().clone();
+            match ask {
+                Ask::InFlight => {
+                    kept += 1;
+                    assert_eq!(destroyed.load(Relaxed), 0, "round {round}: asked, then destroyed");
+                    assert_eq!(after, [(round, 1, Ok(pipe(round + 1)))], "round {round}: the draw gets the pipeline");
+                }
+                Ask::Released => {
+                    let_go += 1;
+                    assert_eq!(destroyed.load(Relaxed), round + 1);
+                    assert_eq!(seen_at_ask, [(round, 1, Ok(vk::Pipeline::null()))], "round {round}: let go, but its result was not in yet");
+                }
+                Ask::NotAhead => panic!("round {round}: a build ahead in flight was not in the book"),
+            }
+            let c = b.counts();
+            assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64);
+        }
+        assert!(kept > 0 && let_go > 0, "both orders seen ({kept} kept, {let_go} let go)");
+    }
+
+    #[test]
+    fn switches_parse_or_stop_the_start() {
+        assert_eq!(parse(None, None, None), Ok(Switches { on: false, hold: false, hold_limit: Duration::from_secs(1800) }));
+        assert_eq!(parse(Some("1"), Some("1"), Some("60")), Ok(Switches { on: true, hold: true, hold_limit: Duration::from_secs(60) }));
+        assert!(parse(Some("yes"), None, None).is_err());
+        assert!(parse(None, Some("1"), None).is_err(), "a hold without the builds");
+        assert!(parse(Some("1"), None, Some("1.5")).is_err());
+    }
+
+    /// takeone's hold: from the first build at the menu until nothing is left for HOLD_EMPTY, or
+    /// the limit, or the world shows; once per run; never begun in the world.
+    #[test]
+    fn the_hold_ends_when_done_timed_out_or_in_the_world() {
+        let t = Instant::now();
+        let s = |x: u64| t + Duration::from_millis(x);
+        let mut h = Hold::new(true, Duration::from_secs(60));
+        assert_eq!(h.step(s(0), true, 0, 0), HoldStep::Nothing, "nothing to build: no hold");
+        assert_eq!(h.step(s(10), true, 5, 0), HoldStep::Began);
+        assert!(h.holding());
+        assert_eq!(h.step(s(1000), true, 0, 1), HoldStep::Nothing, "a draw's job still queued");
+        assert_eq!(h.step(s(2000), true, 0, 0), HoldStep::Nothing);
+        assert_eq!(h.step(s(4000), true, 2, 0), HoldStep::Nothing, "more created: the empty clock starts again");
+        assert_eq!(h.step(s(5000), true, 0, 0), HoldStep::Nothing);
+        assert_eq!(h.step(s(8000), true, 0, 0), HoldStep::Ended { end: HoldEnd::Done, held: Duration::from_millis(7990) });
+        assert!(!h.holding());
+        assert_eq!(h.step(s(9000), true, 9, 0), HoldStep::Nothing, "once per run");
+
+        let mut h = Hold::new(true, Duration::from_secs(60));
+        assert_eq!(h.step(s(0), true, 9, 0), HoldStep::Began);
+        assert_eq!(h.step(s(60_000), true, 9, 0), HoldStep::Ended { end: HoldEnd::TimedOut, held: Duration::from_secs(60) });
+
+        let mut h = Hold::new(true, Duration::from_secs(60));
+        assert_eq!(h.step(s(0), true, 9, 0), HoldStep::Began);
+        assert_eq!(h.step(s(500), false, 9, 0), HoldStep::Ended { end: HoldEnd::World, held: Duration::from_millis(500) });
+
+        let mut h = Hold::new(true, Duration::from_secs(60));
+        assert_eq!(h.step(s(0), false, 9, 0), HoldStep::Nothing, "the world first: never held");
+        assert_eq!(h.step(s(10), true, 9, 0), HoldStep::Nothing);
+
+        let mut h = Hold::new(false, Duration::from_secs(60));
+        assert_eq!(h.step(s(0), true, 9, 0), HoldStep::Nothing, "VKB_BUILD_AHEAD_HOLD=0");
+    }
+
+    #[test]
+    fn the_counts_line() {
+        assert_eq!(progress_line(0, 0, Duration::ZERO, false), "build ahead 0 / 0 (100 %)");
+        assert_eq!(progress_line(10, 100, Duration::from_secs(1), true), "build ahead 10 / 100 (10 %), menu held");
+        assert_eq!(progress_line(100, 1000, Duration::from_secs(10), false), "build ahead 100 / 1000 (10 %), about 2 min left");
+        assert_eq!(progress_line(500, 1000, Duration::from_secs(10), false), "build ahead 500 / 1000 (50 %), about 10 s left");
+        assert_eq!(progress_line(1000, 1000, Duration::from_secs(10), false), "build ahead 1000 / 1000 (100 %)");
+    }
+
+    /// Keys built ahead are not queued again when the title creates them again; released or
+    /// parked objects leave the line when the title lets them go.
+    #[test]
+    fn the_line_of_builds() {
+        let mut a = Ahead::new(parse(Some("1"), None, None).unwrap());
+        a.created(1, [1; 16], info());
+        a.created(2, [2; 16], info());
+        a.parked.push((3, 1, 40));
+        a.keys.insert(3, [3; 16]);
+        assert_eq!(a.left(), 3);
+        a.released(1);
+        a.created(4, [1; 16], info());
+        assert_eq!((a.skipped_built, a.listed), (1, 2));
+        a.gone(2);
+        a.gone(3);
+        assert_eq!(a.todo, [(1, 0)]);
+        assert!(a.parked.is_empty());
+        a.parked.push((5, 2, 40));
+        a.unpark(39);
+        assert_eq!(a.todo.len(), 1);
+        a.unpark(40);
+        assert_eq!(a.todo.front(), Some(&(5, 2)), "a parked entry goes back in front");
+    }
+}

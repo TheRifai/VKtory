@@ -317,6 +317,11 @@ impl VulkanBackend {
                         self.store_warm_made(id, r, part);
                         continue;
                     }
+                    if crate::premake::released(&r) {
+                        // Built ahead, unasked, let go by its worker (premake.rs).
+                        self.ahead_released(id, n, part);
+                        continue;
+                    }
                     let _ = self.pipe_made(id, r, part);
                 }
                 // The object went (or was made again) meanwhile.
@@ -394,8 +399,11 @@ impl VulkanBackend {
             self.pf("warm: store step (starting recorded pipelines)", t0);
             let t0 = crate::tick::Tick::now();
             self.warm_step();
-            self.workers_busy(store_busy);
             self.pf("warm: step (starting listed pipelines)", t0);
+            let t0 = crate::tick::Tick::now();
+            let ahead_busy = self.ahead_step(log);
+            self.workers_busy(store_busy || ahead_busy);
+            self.pf("warm: build ahead step (premake)", t0);
         }
         let n = self.built.len() + self.sstore.made as usize;
         if n > self.pcache_saved.1 && self.pcache_saved.0.elapsed().as_secs() >= 30 {

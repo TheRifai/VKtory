@@ -44,6 +44,7 @@ mod texback;
 pub mod arena;
 pub mod fx;
 pub mod warm;
+pub mod premake;
 pub mod lat;
 pub mod frec;
 pub mod slotcache;
@@ -594,6 +595,8 @@ pub struct VulkanBackend {
     /// Pipeline objects put into `pipelines` by the warm-up (kept at the first use if the key
     /// matches).
     warm_inserted: HashSet<u64>,
+    /// Live: pipelines built ahead (`premake`, `VKB_BUILD_AHEAD=1`).
+    ahead: Option<premake::Ahead>,
     /// Latency trace (`lat`): timestamp queries around each merged submission, (serial, first
     /// query) not read yet, and the two command buffers of each, freed once done.
     lat_pool: vk::QueryPool,
@@ -912,6 +915,7 @@ impl VulkanBackend {
                 warm_started: HashSet::new(),
                 warm_infos: HashMap::new(),
                 warm_inserted: HashSet::new(),
+                ahead: None,
                 lat_pool: vk::QueryPool::null(),
                 lat_next: Default::default(),
                 lat_pending: Default::default(),
@@ -2112,41 +2116,6 @@ impl VulkanBackend {
         r
     }
 
-    /// Live: the warm-up list (`warm`), empty until the start read brings the store's pipelines
-    /// (`warm_loaded`). Independent of the Vulkan pipeline cache file (`pcache_path`, off under
-    /// `VKB_NO_PIPELINE_CACHE`): the list is the shader store's record (warm.rs), so a run without
-    /// the file still starts the pipelines earlier runs drew with.
-    pub fn warm_init(&mut self) {
-        self.warm = Some(warm::Warm::default());
-    }
-
-    /// Live: the title created pipeline `id` (at the event, before its first use): started early
-    /// if a draw used it in an earlier run.
-    pub fn warm_title_created(&mut self, id: u64, info: &PipelineInfo) {
-        let Some(w) = self.warm.as_mut() else { return };
-        let Some(k) = warm::key(info, &self.cfg.shaders) else { return };
-        if w.created(id, k, info) == Some(true) {
-            self.warm_infos.insert(id, (k, info.clone()));
-            w.pending.push(id);
-        }
-    }
-
-    /// Live: the title released object `id`: a pipeline the warm-up started for it is let go.
-    pub fn warm_gone(&mut self, id: u64) {
-        let listed = self.warm_infos.remove(&id).is_some();
-        if let Some(w) = self.warm.as_mut() {
-            w.gone(id, listed);
-        }
-        if self.warm_inserted.remove(&id) {
-            self.pipelines.remove(&id);
-            self.making.remove(&id);
-            self.warm_started.remove(&id);
-            // (As create_object does with a replaced pipeline: the entry goes, the Vulkan pipeline
-            // is not destroyed, recorded work may still use it.)
-            self.built.remove(&id);
-        }
-    }
-
     /// Live, at each present: starts the pipelines the title created whose keys draws used in
     /// earlier runs, for up to 4 ms a present (starting one reads its translation's interface and
     /// makes its layout: 256 at once held a present for 150-410 ms, g31/g32), without waiting
@@ -2186,8 +2155,20 @@ impl VulkanBackend {
     }
 
     fn build_pipeline_inner(&mut self, id: u64, wait: bool) -> Result<(), pipewait::NotMade> {
+        self.build_pipeline_lane(id, wait, false)
+    }
+
+    /// [`build_pipeline_inner`], `ahead`: a build ahead on the workers' idle queue (premake.rs).
+    fn build_pipeline_lane(&mut self, id: u64, wait: bool, ahead: bool) -> Result<(), pipewait::NotMade> {
         if let Some(e) = self.pipe_failed.get(&id) {
             return Err(pipewait::NotMade::Failed(e.clone()));
+        }
+        // Built ahead and let go a moment ago: its result is in already (`Book::finish`); taken,
+        // then made again below (from the driver's caches). Still on the workers: kept for us.
+        if let (Some(a), Some((n, _))) = (self.ahead.as_ref(), self.making.get(&id))
+            && a.book.ask(id, *n) == premake::Ask::Released
+        {
+            self.collect_made(std::time::Duration::ZERO);
         }
         if self.making.contains_key(&id) {
             if !wait {
@@ -2271,7 +2252,8 @@ impl VulkanBackend {
         });
         let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout };
         self.making_n += 1;
-        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx };
+        let book = self.ahead.as_ref().filter(|_| ahead && self.live).map(|a| a.book.clone());
+        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx, ahead: book.clone() };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
             if self.workers.is_none() {
@@ -2279,13 +2261,20 @@ impl VulkanBackend {
                 self.workers = Some(pipejob::Workers::new(&self.d.dev, self.pcache, pipejob::busy_threads(), pipejob::play_threads()));
                 self.hold_workers_made();
             }
-            match self.workers.as_ref().unwrap().send(job, wait) {
+            if let Some(b) = &book {
+                b.start(id, self.making_n);
+            }
+            let w = self.workers.as_ref().unwrap();
+            match if book.is_some() { w.send_idle(job) } else { w.send(job, wait) } {
                 Ok(()) => {
                     self.pipe_stats.0 += 1;
                     self.making.insert(id, (self.making_n, part));
                     return if wait { self.wait_made(id) } else { Ok(()) };
                 }
                 Err(job) => {
+                    if let Some(b) = &book {
+                        b.gone(id);
+                    }
                     // Made here, on the renderer: a stall like the waits (`overlay_tick`).
                     self.overlay_tick();
                     return self.pipe_made(id, pipejob::make(&self.d.dev, self.pcache, &job), part);

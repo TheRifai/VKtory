@@ -121,7 +121,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
             d.dev.destroy_descriptor_set_layout(set2, None);
         }
     };
-    let job = Job { id: 0, n: 0, stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Words(words), waves)], layout, gfx: None };
+    let job = Job { id: 0, n: 0, stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Words(words), waves)], layout, gfx: None, ahead: None };
     let flags = vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR;
     let pipe = match pipejob::make_with(&d.dev, vk::PipelineCache::null(), &job, flags) {
         Ok(p) => p,

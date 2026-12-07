@@ -79,6 +79,50 @@ impl Warm {
 }
 
 impl crate::VulkanBackend {
+    /// Live: the warm-up list (`warm`), empty until the start read brings the store's pipelines
+    /// (`warm_loaded`). Independent of the Vulkan pipeline cache file (`pcache_path`, off under
+    /// `VKB_NO_PIPELINE_CACHE`): the list is the shader store's record (warm.rs), so a run without
+    /// the file still starts the pipelines earlier runs drew with.
+    pub fn warm_init(&mut self) {
+        self.warm = Some(Warm::default());
+        self.ahead = crate::premake::init();
+    }
+
+    /// Live: the title created pipeline `id` (at the event, before its first use): started early
+    /// if a draw used it in an earlier run; else built ahead when that is on (premake.rs).
+    pub fn warm_title_created(&mut self, id: u64, info: &PipelineInfo) {
+        if self.warm.is_none() && self.ahead.is_none() {
+            return;
+        }
+        let Some(k) = key(info, &self.cfg.shaders) else { return };
+        let known = self.warm.as_mut().and_then(|w| w.created(id, k, info));
+        if known == Some(true) {
+            self.warm_infos.insert(id, (k, info.clone()));
+            self.warm.as_mut().unwrap().pending.push(id);
+        } else if let Some(a) = self.ahead.as_mut() {
+            a.created(id, k, info.clone());
+        }
+    }
+
+    /// Live: the title released object `id`: a pipeline the warm-up started for it is let go.
+    pub fn warm_gone(&mut self, id: u64) {
+        if let Some(a) = self.ahead.as_mut() {
+            a.gone(id);
+        }
+        let listed = self.warm_infos.remove(&id).is_some();
+        if let Some(w) = self.warm.as_mut() {
+            w.gone(id, listed);
+        }
+        if self.warm_inserted.remove(&id) {
+            self.pipelines.remove(&id);
+            self.making.remove(&id);
+            self.warm_started.remove(&id);
+            // (As create_object does with a replaced pipeline: the entry goes, the Vulkan pipeline
+            // is not destroyed, recorded work may still use it.)
+            self.built.remove(&id);
+        }
+    }
+
     /// A draw wanted the pipeline with `key`: known for the rest of this run (the next run has
     /// it from the store's record of the pipeline, `store_used`).
     pub(crate) fn warm_used(&mut self, key: [u8; 16]) {

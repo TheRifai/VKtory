@@ -30,6 +30,9 @@ pub struct Job {
     pub stages: Vec<(vk::ShaderStageFlags, Code, Option<crate::shader::Waves>)>,
     pub layout: vk::PipelineLayout,
     pub gfx: Option<Gfx>,
+    /// A build ahead (premake.rs): made with no `VkPipelineCache` on the idle queue, and let go
+    /// by its worker unless a draw asked for it meanwhile (`Book::finish`).
+    pub ahead: Option<Arc<crate::premake::Book>>,
 }
 
 /// Pipelines made whose shaders use fragment shader interlock, and those whose alpha to coverage
@@ -469,15 +472,42 @@ pub fn busy_threads() -> usize {
     cores.saturating_sub(2).max(play_threads())
 }
 
-/// Jobs not taken yet: those a draw waits for go first, the warm-up's after them (a draw that
-/// wants a pipeline still queued for the warm-up moves it forward, `promote`).
+/// Jobs not taken yet: those a draw waits for go first, the warm-up's after them, builds ahead
+/// last (a draw that wants a pipeline still queued for the warm-up or ahead moves it forward,
+/// `promote`).
 #[derive(Default)]
 struct Queues {
     urgent: std::collections::VecDeque<Job>,
     warm: std::collections::VecDeque<Job>,
+    idle: std::collections::VecDeque<Job>,
     closed: bool,
     /// Workers with an index below this take jobs; the others wait ([`Workers::set_active`]).
     active: usize,
+}
+
+impl Queues {
+    /// The next job for worker `i`, if it is active: urgent, then warm-up, then ahead.
+    fn next(&mut self, i: usize) -> Option<Job> {
+        if i >= self.active {
+            return None;
+        }
+        self.urgent.pop_front().or_else(|| self.warm.pop_front()).or_else(|| self.idle.pop_front())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.warm.is_empty() && self.idle.is_empty()
+    }
+
+    /// `id` waited for: from the warm-up's or the idle queue to the end of the urgent one.
+    fn promote(&mut self, id: u64) {
+        for q in [&mut self.warm, &mut self.idle] {
+            if let Some(at) = q.iter().position(|j| j.id == id) {
+                let job = q.remove(at).unwrap();
+                self.urgent.push_back(job);
+                return;
+            }
+        }
+    }
 }
 
 impl Workers {
@@ -493,20 +523,26 @@ impl Workers {
                     let job = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if q.closed && q.urgent.is_empty() && q.warm.is_empty() {
+                            if q.closed && q.is_empty() {
                                 return;
                             }
-                            if i < q.active
-                                && let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front())
-                            {
+                            if let Some(j) = q.next(i) {
                                 break j;
                             }
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
-                    umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
-                    done.1.notify_all();
+                    // A build ahead goes into the driver's caches only, never our growing file.
+                    let with = if job.ahead.is_some() { vk::PipelineCache::null() } else { cache };
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, with, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let push = |d: Done| {
+                        umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push(d);
+                        done.1.notify_all();
+                    };
+                    match &job.ahead {
+                        Some(book) => book.finish(job.id, job.n, r, |p| unsafe { dev.destroy_pipeline(p, None) }, push),
+                        None => push((job.id, job.n, r)),
+                    }
                 }
             });
         }
@@ -544,14 +580,23 @@ impl Workers {
         Ok(())
     }
 
-    /// A draw waits for pipeline `id`: if the warm-up queued it and no worker took it yet, it
-    /// goes first.
-    pub fn promote(&self, id: u64) {
+    /// Queues a build ahead (premake.rs) behind every other job.
+    #[allow(clippy::result_large_err)] // as `send`
+    pub fn send_idle(&self, job: Job) -> Result<(), Job> {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = q.warm.iter().position(|j| j.id == id) {
-            let job = q.warm.remove(at).unwrap();
-            q.urgent.push_back(job);
+        if q.closed {
+            return Err(job);
         }
+        q.idle.push_back(job);
+        drop(q);
+        self.queue.1.notify_all();
+        Ok(())
+    }
+
+    /// A draw waits for pipeline `id`: if the warm-up or a build ahead queued it and no worker
+    /// took it yet, it goes first.
+    pub fn promote(&self, id: u64) {
+        umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner()).promote(id);
     }
 
     /// Takes the finished results; waits up to `timeout` for one if there is none.
@@ -672,6 +717,23 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
 
 #[cfg(test)]
 mod tests {
+    /// Draws first, the warm-up next, builds ahead last; a waited-for build ahead jumps the line;
+    /// inactive workers take nothing.
+    #[test]
+    fn builds_ahead_go_last_unless_a_draw_waits() {
+        let job = |id| super::Job { id, n: id, stages: vec![], layout: ash::vk::PipelineLayout::null(), gfx: None, ahead: None };
+        let mut q = super::Queues { active: 1, ..Default::default() };
+        q.idle.push_back(job(1));
+        q.idle.push_back(job(2));
+        q.warm.push_back(job(3));
+        q.urgent.push_back(job(4));
+        assert!(q.next(1).is_none(), "worker 1 is not active");
+        q.promote(2);
+        let order: Vec<u64> = std::iter::from_fn(|| q.next(0)).map(|j| j.id).collect();
+        assert_eq!(order, [4, 2, 3, 1]);
+        assert!(q.is_empty());
+    }
+
     #[test]
     fn the_cache_lives_under_victory_vkback_and_names_the_device() {
         let mut p = ash::vk::PhysicalDeviceProperties { vendor_id: 0x1002, device_id: 0x7550, ..Default::default() };

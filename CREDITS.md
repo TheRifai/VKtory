@@ -45,6 +45,12 @@ fxceless (BC7 rotation in BCPack).
   expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.
   The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
   case set.
+- Pipeline build ahead (`VKB_BUILD_AHEAD`, `greenfield/vkback/src/premake.rs`): the choice to let a
+  pipeline built ahead go unless a draw asked for it while it was made, taken under the lock the ask
+  takes (`Book::finish`), adapted from larp's `release_if_unasked` (gamingwithhomie/larp 19aaf0c by
+  rtho782, larp #915, read at bf53ca5); the menu hold and its counts (`Hold`, `progress_line`),
+  adapted from takeone's `premake.rs` (VIctory-Native e36fd84 by takeone, read at 432032f). Both
+  GPL-3.0-or-later.
 
 ## Prior art read
 
