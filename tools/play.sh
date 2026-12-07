@@ -3,7 +3,12 @@
 # Each start gets a fresh run folder under VKTORY_RUNS with log.txt (the PE side) and vk.log (vkback).
 #
 # Env:
-#   RUN_SECS=N      end the run after N seconds (default: no limit, quit the title to end)
+#   RUN_SECS=N      end the run N seconds after the world shows (default: no limit, quit the title to end).
+#                   Counted from world entry, so a slow (cold) start does not eat the time in the world; the
+#                   status is 124 as from `timeout`. <run>/run-secs.txt says when the world showed and what ended
+#                   the run. The world is seen as autopress sees it (also with AUTOPRESS=0)
+#   RUN_WAIT_SECS=N with RUN_SECS: end the run (status 124) if the world has not shown N seconds after launch
+#                   (default 600: a cold first run's loading and shader work fit; a load hang does not run on)
 #   AUTOPRESS=0     do not press Enter (pad A) at start-up; by default it is pressed every 2 s until the
 #                   world shows (>= 1000 draws a frame three samples in a row), then you drive
 #   STORE_WARM=0    skip the shader store's warm step (tools/store-warm.sh)
@@ -41,6 +46,9 @@ case "$VKTORY_CONSOLE" in
     *) echo "VKTORY_CONSOLE=$VKTORY_CONSOLE (want series-x or series-s)" >&2; exit 2 ;;
 esac
 export VKTORY_CONSOLE
+RUN_WAIT_SECS=${RUN_WAIT_SECS:-600}
+[[ ${RUN_SECS:-0} =~ ^[0-9]+$ ]] || { echo "RUN_SECS=$RUN_SECS (want whole seconds after world entry, 0 = no limit)" >&2; exit 2; }
+[[ $RUN_WAIT_SECS =~ ^[1-9][0-9]*$ ]] || { echo "RUN_WAIT_SECS=$RUN_WAIT_SECS (want whole seconds, > 0)" >&2; exit 2; }
 
 mkdir -p -- "$VKTORY_RUNS"
 # Concurrent launches must never share logs, input commands, or a save backup name.
@@ -107,12 +115,17 @@ warm_key_check() {
     cat "$f"
 }
 
+# The world shows: >= 1000 draws a frame in the last three stats lines of log.txt.
+in_world() {
+    [ "$(sed 's/\x1b\[[0-9;]*m//g' "$D/log.txt" 2>/dev/null | grep -aoE ' [0-9]+ draws/frame' | tail -3 | awk '$1>=1000' | wc -l)" -ge 3 ]
+}
+
 autopress() {
     local L=$D/log.txt K=$D/keys.txt
     sleep 5
     until grep -aq 'EXIT [0-9]' "$L" 2>/dev/null; do
         echo Enter >> "$K"
-        if [ "$(sed 's/\x1b\[[0-9;]*m//g' "$L" 2>/dev/null | grep -aoE ' [0-9]+ draws/frame' | tail -3 | awk '$1>=1000' | wc -l)" -ge 3 ]; then
+        if in_world; then
             echo "autopress: in the world at $(date +%T)"
             world_at
             return 0
@@ -155,13 +168,49 @@ world_at() {
     done
 }
 
+# RUN_SECS's clock (see the top of this file), beside the title: waits for the world (at most RUN_WAIT_SECS after
+# launch), then RUN_SECS more, then ends the run through `timeout` (process $1), which passes the TERM on to the
+# title's process group as its own timeout would. Writes "ended: ..." before it ends the run; run() reads it.
+run_limit() {
+    local pid=$1 t0 tw now
+    t0=$(date +%s)
+    while kill -0 "$pid" 2>/dev/null; do
+        now=$(date +%s)
+        if [ -z "${tw:-}" ]; then
+            if in_world; then
+                tw=$now
+                echo "world at $(date -d "@$tw" +%T) (+$((tw - t0)) s after launch); the run ends at +$RUN_SECS s from there"
+            elif [ $((now - t0)) -ge "$RUN_WAIT_SECS" ]; then
+                echo "ended: no world $RUN_WAIT_SECS s after launch (RUN_WAIT_SECS)"
+                kill -TERM "$pid" 2>/dev/null
+                return 0
+            fi
+        elif [ $((now - tw)) -ge "$RUN_SECS" ]; then
+            echo "ended: $RUN_SECS s after world entry (RUN_SECS) at $(date +%T)"
+            kill -TERM "$pid" 2>/dev/null
+            return 0
+        fi
+        sleep 2
+    done
+}
+
 run() {
     [ "${AUTOPRESS:-1}" = 1 ] && { autopress > "$D/autopress.txt" 2>&1 & }
-    local rc=0
+    local rc=0 pid lim
+    local -a title=("$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE")
     if [ -n "${RUN_SECS:-}" ] && [ "$RUN_SECS" != 0 ]; then
-        timeout "$RUN_SECS" "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" > "$D/log.txt" 2>&1 || rc=$?
+        # `timeout` with a ceiling well past both limits: run_limit ends the run; the ceiling only guards a
+        # run_limit that died.
+        timeout "$((RUN_WAIT_SECS + RUN_SECS + 120))" "${title[@]}" > "$D/log.txt" 2>&1 &
+        pid=$!
+        run_limit "$pid" > "$D/run-secs.txt" 2>&1 &
+        lim=$!
+        wait "$pid" || rc=$?
+        kill "$lim" 2>/dev/null || true
+        wait "$lim" 2>/dev/null || true
+        grep -q '^ended:' "$D/run-secs.txt" && rc=124
     else
-        "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" > "$D/log.txt" 2>&1 || rc=$?
+        "${title[@]}" > "$D/log.txt" 2>&1 || rc=$?
     fi
     # On a line of its own: a killed run leaves the last log line cut.
     printf '\nEXIT %s\n' "$rc" >> "$D/log.txt"
@@ -184,11 +233,11 @@ run_with_save() (
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress world_at
+    export -f run autopress world_at in_world run_limit
     export -f run_with_save
     # The lock runs the exported functions in a fresh shell. Keep the resolved
     # launcher path and options even when they came from the sourced config.
-    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS WORLD_AT
+    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS RUN_WAIT_SECS AUTOPRESS WORLD_AT
     "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run_with_save || rc=$?
 else
     run_with_save || rc=$?

@@ -160,7 +160,7 @@ camera into newly streamed content can end the run. Supplying a tables file fixe
 
 ```sh
 tools/play.sh            # store warm-up, then the title; press-A is automatic until the world shows
-RUN_SECS=300 tools/play.sh
+RUN_SECS=300 tools/play.sh  # ends the run 300 s after the world shows
 ```
 
 Each start gets a run folder under `VKTORY_RUNS` with `log.txt` (PE side) and `vk.log` (vkback). F9

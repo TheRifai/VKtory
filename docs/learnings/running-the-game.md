@@ -70,6 +70,12 @@
   every 4 s until the log shows at least 1000 draws per frame three times in a
   row, lets the world run, then ends the run by killing its own `timeout`
   process.
+- **A run length counted from launch measures the start as much as the world** (2026-12-07, builds-deep ruling):
+  the loading time before the world varies with the caches (a cold first run of a new translator or driver
+  spends minutes translating and compiling before the world), so a fixed launch-relative `RUN_SECS` left cold
+  runs with less world time than warm ones, or none, and a menu hold for pipeline builds would outlast it.
+  play.sh's `RUN_SECS` counts from world entry (the same ">= 1000 draws a frame three times" rule as autopress);
+  `RUN_WAIT_SECS` bounds the wait for the world. `<run>/run-secs.txt` gives the world time after launch.
 - Run-folder template: `inner.sh` from a recent live run, for example
   `<tmp>/live-play/inner.sh` (env switches, Proton prefix
   `$VKTORY_DATA/proton-capture`, keys file).

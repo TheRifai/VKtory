@@ -449,7 +449,9 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 
 - Run `tools/measure.sh <save> [bin dir] [world seconds]` to record one named save with both
   locks held. The default report window is the first 140 seconds after the world marker.
-  `RUN_SECS` bounds the whole launch, including loading, and defaults to 360 seconds.
+  `RUN_SECS` is the time in the world, counted from world entry by play.sh (default: the window + 20 s);
+  `RUN_WAIT_SECS` (play.sh, default 600) ends a run whose world has not shown by then. `<run>/run-secs.txt` says
+  when the world showed and what ended the run.
 - The run folder contains `lat.txt` and `report.txt`. A missing world marker or a trace
   that ends before the requested window is an error. For an A/B comparison, use the same
   save and window for all runs and check the report for any fresh shader translation, then

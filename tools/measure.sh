@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # measure.sh <save> [bin dir] [world seconds]: record one locked, scene-relative run.
-# RUN_SECS bounds the whole launch (default 360); the report requires the full world window.
+# RUN_SECS: seconds in the world before the run ends (play.sh counts them from world entry; default the window
+# + 20 s); RUN_WAIT_SECS bounds the wait for the world (play.sh). The report requires the full world window.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 save=${1:?usage: measure.sh <save> [bin dir] [world seconds]}
@@ -16,9 +17,9 @@ mkdir -p -- "$run_root"
 export VKTORY_RUNS
 VKTORY_RUNS=$(mktemp -d -- "$run_root/measure-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 export VKTORY_ROOT VKTORY_CONFIG
-export VKTORY_SAVE="$save" VKTORY_LOCK=1 MEASURE=1 AUTOPRESS=1 RUN_SECS=${RUN_SECS:-360}
-[[ $RUN_SECS =~ ^[1-9][0-9]*$ ]] || {
-    echo "measure.sh: RUN_SECS must be a positive launch timeout" >&2
+export VKTORY_SAVE="$save" VKTORY_LOCK=1 MEASURE=1 AUTOPRESS=1 RUN_SECS=${RUN_SECS:-$((seconds + 20))}
+[[ $RUN_SECS =~ ^[1-9][0-9]*$ ]] && (( RUN_SECS >= seconds )) || {
+    echo "measure.sh: RUN_SECS must be whole seconds after world entry, at least the window ($seconds)" >&2
     exit 2
 }
 export VKB_LAT="$VKTORY_RUNS/lat.txt"
