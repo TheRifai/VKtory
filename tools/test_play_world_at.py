@@ -69,6 +69,7 @@ class WorldAt(unittest.TestCase):
             "1:shot:",
             "1:key:",
             "2:shot;1:shot",
+            "60:key:x;60:shot",
         ):
             with self.subTest(value=value):
                 self.run_invalid_before_setup(value)
@@ -78,7 +79,7 @@ class WorldAt(unittest.TestCase):
         invalid = (
             "not-a-time:shot", "60", "1:", "1:unknown", "1:burst",
             "1:burst:0", "1:shot:frames", "1:shot:", "1:key:",
-            "2:shot;1:shot",
+            "2:shot;1:shot", "60:key:x;60:shot",
         )
         for mode in (0, 1):
             for value in invalid:
@@ -110,7 +111,6 @@ fi
     def run_world_at(self, mode, temp, value):
         run_dir = pathlib.Path(temp) / f"run-{mode}"
         run_dir.mkdir()
-        (run_dir / "keys.txt").write_text("")
         shell = f"""set -euo pipefail
 {shell_functions()}
 run() {{ :; }}

@@ -20,7 +20,7 @@
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
 #                   them by rising time (bad lists exit 2 before the run); leave a burst time to finish
-#                   (frames divided by the run's frame rate: about 25 fps normally, about 10 under validation).
+#                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
 #                   A shot while another is open is skipped with a warning.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
@@ -167,7 +167,6 @@ autopress() {
         sleep_world_at 2
     done
 }
-
 
 # WORLD_AT's events (see the header), sent while the world shows.
 # WORLD_AT_DISPATCH_BEGIN
