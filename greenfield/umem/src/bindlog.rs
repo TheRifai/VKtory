@@ -11,8 +11,10 @@
 //! `ns va bind|unbind base len <object type> <handle>` for every object of the device (vkback's
 //! images and buffers too), and umem's chunks are named (`ns chunk new|dead id n mem buf da size kind`).
 //! A kernel fault address is a 48-bit VA: compare it with `base & 0xffff_ffff_ffff`. The sparse
-//! windows sit at title address + `device_bias` (0xffff_e000_0000_0000 on RADV with
-//! `BIAS_REQUEST`), so a fault at 0x8xxx_xxxx_xxxx is not a title page (devlost-3, 2026-11-27).
+//! windows sit at title address + `device_bias`: `BIAS_REQUEST` itself, 0xffff_a000_0000_0000, with
+//! always-bound windows (`UMEM_SPARSE_DUMMY=1`, the default), and 0xffff_e000_0000_0000 with residency
+//! windows (`=0`: RADV ORs its PRT bit in), so a fault at 0x8xxx_xxxx_xxxx is not a title page
+//! (devlost-3, 2026-11-27). Always-bound windows log their zero fill (`window fill`).
 //!
 //! Owner: the gpu-perf agent (device losses 2026-11-27: TCP read permission faults at title
 //! addresses in the sparse windows, <scratch>/devlost). Reason: match a fault address and its

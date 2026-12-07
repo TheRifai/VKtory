@@ -447,11 +447,8 @@ pub struct VulkanBackend {
     clamp: (vk::Pipeline, vk::PipelineLayout),
     /// The clamp's report of records it changed (clampreport.rs) and the ops' tags.
     clamp_rep: Option<dev::Buf>,
-    /// The past-the-window count shaders write and its value at the last report (`flatviews.rs`).
-    flat_past: Option<dev::Buf>,
-    flat_past_seen: u32,
-    /// Per entry of the count's per-shader table: its count at the last report.
-    flat_past_counts: Vec<u32>,
+    /// The past-the-window count and the zero-check (`flatviews.rs`).
+    flat: flatviews::Flat,
     clamp_tags: clampreport::Tags,
     /// The live present count (set by live.rs at each present): the frame in reports.
     pub(crate) present_no: u64,
@@ -828,9 +825,7 @@ impl VulkanBackend {
                 scratch_next: 0,
                 clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 clamp_rep: None,
-                flat_past: None,
-                flat_past_seen: 0,
-                flat_past_counts: Vec::new(),
+                flat: Default::default(),
                 clamp_tags: clampreport::Tags::default(),
                 present_no: 0,
                 detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
@@ -3952,6 +3947,7 @@ impl Drop for VulkanBackend {
                 let _q = crate::dev::queue_lock();
                 let _ = self.d.dev.queue_wait_idle(self.d.queue);
             }
+            self.zero_check_final();
             self.vk.shutdown();
             for (_, p) in self.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
@@ -4012,9 +4008,7 @@ impl Drop for VulkanBackend {
             if let Some(b) = self.clamp_rep.take() {
                 self.d.free_buf(b);
             }
-            if let Some(b) = self.flat_past.take() {
-                self.d.free_buf(b);
-            }
+            self.flat_free();
             if let Some(b) = self.scratch.take() {
                 self.d.free_buf(b);
             }

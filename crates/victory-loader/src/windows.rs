@@ -90,6 +90,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks");
+        // SAFETY: as above.
+        let applied = unsafe { crate::hooks::alloc_lock(loaded.base(), &prepared.original_hash) };
+        if applied > 0 {
+            tracing::info!(applied, "range allocator fixes (VICTORY_ALLOC_LOCK=1)");
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),

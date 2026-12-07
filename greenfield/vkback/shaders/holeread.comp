@@ -1,0 +1,18 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+// tests/scalar_hole_read.rs (test 3 of the always-bound windows): loads at constant offsets, which RADV
+// makes scalar (SMEM): a uniform buffer, a read-only storage buffer, and an address in push constants.
+// A scalar load from a sparse page left on PRT hangs the GPU; through umem's always-bound windows every
+// hole is bound to the zero dummy, so these read 0 there. o[3] says the program ran.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform U { uvec4 u[16]; };
+layout(set = 0, binding = 1) readonly restrict buffer S { uint s[]; };
+layout(set = 0, binding = 2) buffer O { uint o[4]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(push_constant) uniform P { W addr; } p;
+void main() {
+    o[0] = u[3].x | u[15].w;
+    o[1] = s[7] | s[1000];
+    o[2] = p.addr.w[5] | p.addr.w[900];
+    o[3] = 0x600DF00Du;
+}

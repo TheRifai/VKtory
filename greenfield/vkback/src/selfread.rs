@@ -151,7 +151,7 @@ mod tests {
     fn gpu_only_wait_value_is_read_through_umem() {
         let cfg = umem::Config { chunk_size: 16 << 20, ..Default::default() };
         let mem = std::sync::Arc::new(umem::Memory::new(cfg).expect("umem"));
-        let w = umem::reserve(Some(0x2a00_0000_0000), 256 << 20).expect("reserve");
+        let w = umem::reserve(Some(0x1a00_0000_0000), 256 << 20).expect("reserve");
         let pool = mem.create_pool(umem::Kind::GttCached, 64 << 20, 4 << 20).unwrap();
         let (cpu, gpu) = (w, w + (128 << 20));
         mem.pool_view(pool, 0, 64 << 10, cpu).unwrap();

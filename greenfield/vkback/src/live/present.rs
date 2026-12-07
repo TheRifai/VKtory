@@ -62,7 +62,7 @@ impl Live {
             }
             if let Some(t) = self.be.tm.as_ref() {
                 let u = t.m.stats();
-                (self.log)(&format!("  umem so far: {} mappings entered, {} runs of earlier mappings rewritten (span_of upkeep), {} sparse bind flushes ({} binds queued, {} sent after merging); lookups answered 'not mapped' for a mapping caught in a change {}; unviews left bound (UMEM_LAZY_UNBIND) {}, replaced by a bind {}, unbound later {}; stray-write detector checks {} (failed {}), changed while shown elsewhere {}, changed while shown nowhere {}; bind log lines dropped {}", u.maps_entered, u.run_updates, u.bind_flushes, u.binds_queued, u.binds_sent, u.lookup_busy, u.unbinds_left, u.unbinds_saved, u.unbinds_late, u.stale_checks, u.stale_checks_failed, u.stale_changed_viewed, u.stale_strays, umem::bindlog_dropped()));
+                (self.log)(&format!("  umem so far: {} mappings entered, {} runs of earlier mappings rewritten (span_of upkeep), {} sparse bind flushes ({} binds queued, {} sent after merging); lookups answered 'not mapped' for a mapping caught in a change {}; unviews left bound (UMEM_LAZY_UNBIND) {}, replaced by a bind {}, unbound later {}; stray-write detector checks {} (failed {}), changed while shown elsewhere {}, changed while shown nowhere {}; bind log lines dropped {}; {}", u.maps_entered, u.run_updates, u.bind_flushes, u.binds_queued, u.binds_sent, u.lookup_busy, u.unbinds_left, u.unbinds_saved, u.unbinds_late, u.stale_checks, u.stale_checks_failed, u.stale_changed_viewed, u.stale_strays, umem::bindlog_dropped(), self.be.zero_check_report()));
             }
             (self.log)(&format!("  {}", crate::maporder::report()));
             if self.dedupe_check[0] > 0 {
@@ -209,6 +209,10 @@ impl Live {
         }
         // Title memory reached by address past the title window, per shader (rule 32).
         if let Some(l) = self.be.past_report(self.stats.presents) {
+            (self.log)(&l);
+        }
+        // umem's zero dummy (the holes of the always-bound title windows) still all zeros (rule 32).
+        if let Some(l) = self.be.zero_check(self.stats.presents) {
             (self.log)(&l);
         }
         // `<shot>.probe`: one frame's pixel history (pixprobe.rs), in per-op mode.

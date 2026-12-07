@@ -492,6 +492,11 @@ to translate or compile new shaders are exempt and reported separately.
     validation run **when `dxil-probe` is rebuilt from that PR's `probe.cpp`** (with the stale shared
     probe it reports a false `07988` and faults). Only `06409` remains; the PR needs a rebase onto
     current main after PR #1 and the picture gate / A-B-B-A are still outstanding.
+  - Environment, not ours (the gamescope WSI layer and the instance made outside vkback; seen on main too,
+    2026-12-07): `VkDeviceCreateInfo` `vkCreateDevice-ppEnabledExtensionNames-01387` (swapchain_maintenance1 forced
+    on without surface_maintenance1) and `vkCreateInstance-ppEnabledExtensionNames-01388` (issue #58). The validation
+    log file is shared by several processes that overwrite each other, so a run may show only one of them; a tool
+    fix (one log per process) is still to do.
   - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`). Splitting the window into
     2 GiB sparse buffers at contiguous capture addresses works mechanically (one bias), but a title storage view of
     2 GiB + 64 KiB starts at a segment boundary and crosses the seam (`VkDescriptorAddressInfoEXT-range-08045`,

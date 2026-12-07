@@ -33,6 +33,10 @@ fxceless (BC7 rotation in BCPack).
 - Console-instruction race (two threads faulting on one console-only instruction):
   `crates/victory-loader/src/console_insn.rs` `replaced_already`, idea and test cases from
   ReVIctory 35c87fc by SovietBearz0r (GPL-3.0).
+- Title range-allocator race fixes (`VICTORY_ALLOC_LOCK`, `crates/victory-loader/src/hooks.rs`):
+  found by Lightje and DecayingEagle (VIctory-xmem issue #142); adapted from VIctory-xmem
+  `range_allocator.rs` by vMohammad24 (a8df01c) and VIctory-xmem-bazzite `alloc_race.rs` by
+  HioShan (d5d4534), GPL-3.0.
 - BCPack synthetic test cases (`crates/victory-formats/tests/bcpack_goldens/`, 1,076 cases): from
   Mandy PR #2567 (GPL-3.0-or-later) by way of Darner 150de10 and Valhalla-xmem fd91917 (GPL-3.0);
   expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.

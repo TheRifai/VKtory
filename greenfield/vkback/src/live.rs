@@ -30,7 +30,7 @@ use vicrec::event::{Entry, Event, Parsed};
 mod liststage;
 mod slots;
 #[cfg(test)]
-mod twinslots;
+pub(crate) mod twinslots;
 mod storestart;
 mod present;
 pub use liststage::{Decoded, Decoder};

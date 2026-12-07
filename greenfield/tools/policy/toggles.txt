@@ -29,6 +29,7 @@
 LOCALAPPDATA path
 RUST_LOG external
 TARGET path
+VICTORY_ALLOC_LOCK ab
 VICTORY_BCPACK_TABLES path
 VICTORY_CACHE_DIR path
 VICTORY_CLZERO_ASK debug
@@ -103,6 +104,7 @@ VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (stream
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
 UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
+UMEM_SPARSE_DUMMY      ab     1 = title windows always bound (SPARSE_ALIASED, holes bound to a 32 MiB zero dummy, unbind = bind the dummy); 0 = residency windows with null unbinds; any other value stops the start; removed with the residency path once the gate passes (umem dummy.rs, fable-residency-plan-20261204)
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
 VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
 VKB_TRACE              debug

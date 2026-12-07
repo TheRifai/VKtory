@@ -150,6 +150,9 @@ pub(crate) struct Batch {
     after: u64,
     queued: usize,
     sent: usize,
+    /// A window's zero fill (`Memory::window`, always-bound windows): its index, for the log line
+    /// with the call's time.
+    fill: Option<u64>,
 }
 
 // SAFETY: plain Vulkan handles and values, used by one thread at a time (`sending`).
@@ -516,7 +519,23 @@ impl Memory {
         for (b, bind) in pending {
             match groups.iter_mut().find(|g| g.0 == b) { Some(g) => g.1.push(bind), None => groups.push((b, vec![bind])) }
         }
+        // Always-bound windows (`UMEM_SPARSE_DUMMY=1`): an unbind leaves as a bind of the zero dummy
+        // (dummy.rs `translate`); before the merge, so neighbouring dummy pieces merge like any binds.
+        if let Some(d) = &self.dummy { for g in &mut groups { crate::dummy::translate(&mut g.1, d.memory); } }
         if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
+        self.enqueue(st, groups, queued, None);
+    }
+
+    /// Numbers a batch after every earlier one and puts it in `outbox` (under the state lock), waiting
+    /// for the batch before it and for the reader's work submitted so far; counts it in the stats
+    /// (`queued`: the binds it was made of before merging). The one place a batch gets its number.
+    /// `fill`: the batch is the zero fill of that window (`Memory::window`).
+    pub(crate) fn enqueue(&self, st: &mut State, groups: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>, queued: usize, fill: Option<u64>) {
+        // An always-bound window has no residency: a null bind would put its pages back on RADV's PRT
+        // mapping, which hangs the GPU on a scalar load (dummy.rs).
+        debug_assert!(self.dummy.is_none() || groups.iter().all(|g| g.1.iter().all(|b| b.memory != vk::DeviceMemory::null())),
+            "a null bind in a batch for always-bound windows");
+        let o = self.order();
         let sent: usize = groups.iter().map(|g| g.1.len()).sum();
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);
@@ -528,7 +547,7 @@ impl Memory {
         // Number and outbox change together under the state lock, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
-        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, waits, wvals, after, queued, sent });
+        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, waits, wvals, after, queued, sent, fill });
         st.stats.bind_flushes += 1;
         st.stats.binds_queued += queued as u64;
         st.stats.binds_sent += sent as u64;
@@ -553,10 +572,15 @@ impl Memory {
                 let (sig, svals) = ([o.tl], [b.n]);
                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
                 let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).signal_semaphores(&sig).push_next(&mut tsi)];
+                // A window's zero fill is timed for its log line (two clock reads per window, none per bind).
+                let t0 = b.fill.map(|_| std::time::Instant::now());
                 let r = {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
                 };
+                if let (Some(idx), Some(t0)) = (b.fill, t0) {
+                    self.log(&format!("umem: window {idx} zero fill sent: {} binds in {:.1} ms (batch {})", b.sent, t0.elapsed().as_secs_f64() * 1e3, b.n));
+                }
                 o.finish_bind(b.n, b.sent, r);
                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
             }
