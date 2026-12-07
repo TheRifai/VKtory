@@ -374,7 +374,7 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 ## Standalone Vulkan tools (greenfield/tools)
 - `vk-scopetest`: on-card memory-scope probe (known-wrong).
 
-### Shader store warm step and warm key (vk-store, store-warm.sh, play.sh)
+### Shader store warm step, warm key and clean-up (vk-store, store-warm.sh, play.sh)
 - **Answers:** whether a run started with every recorded shader already translated under the translator key it
   reads ("warm"), or translated during play ("cold").
 - **Run:** `tools/play.sh` runs `tools/store-warm.sh` (`vk-store warm`) itself, after exporting every switch of
@@ -388,6 +388,14 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
 - **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
   step runs without Vulkan layers (`VK_INSTANCE_LAYERS` unset); layers are not part of the key.
+- **Disk (`vk-store gc`):** each translator key has its own database (`db/tr-<key>.sqlite`, ~1 GB with the drawn
+  shaders), and a new key comes with every translator change: `vk-store gc [--days N] [--keep tr-<key>]...`
+  lists the keys not used for N days (default 14) and not kept (the current key of the environment, as `warm`
+  computes it, and each `--keep`), with sizes; nothing is removed without `--delete`, which refuses when no key
+  to keep is known. "Used" = the database file's modification time (`warm` marks its key's database each time;
+  access times and the `-wal`/`-shm` files' times are not read: any open, `stat` too, makes those). Run it with
+  the warm step's environment (`VKB_DXIL_PROBE=<probe> VKB_TRANSLATE_DIR=<bin>/translate-dir <bin>/vk-store gc`)
+  so the current key is kept.
 - **Mesa's cache:** play.sh sets `MESA_SHADER_CACHE_MAX_SIZE` (default 16G; Mesa's built-in limit is 1 GB) and
   writes the size of `mesa_shader_cache*` and the free disk to `<run>/mesa-cache.txt` at start. Whether the
   driver compiled in a run: `RADV_DEBUG=psocachestats` on a diagnostic run only (one stderr line per pipeline

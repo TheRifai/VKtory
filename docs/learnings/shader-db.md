@@ -166,6 +166,12 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   `cache/` folders are `loop-*` keys no build uses, 11 GB) and `rm ~/.cache/victory/vkback/warm-*.txt` (30 files).
 - New bin folders need `vk-store` beside `translate-dir` (xmerge/main-cpu-bin has it; verify/build.sh does not copy
   it yet).
+- **Translator keys pile up** (2026-12-07): `db/` held 181 keys in 496 files, 191 GB (about 1 GB a key, the drawn
+  shaders only), all from 12-01 to 12-07: every translator rebuild and every A/B arm with another probe or
+  translator switch is a key. `vk-store gc` lists the idle ones (`docs/tools.md`). Its "last used" is the database
+  file's modification time only: the `-wal`/`-shm` files are made by any open, and on 12-05 something opened
+  nearly every key (190 such files that day), which would have counted every key as used. A run that only
+  reads a full database writes nothing to it, so `vk-store warm` marks the database it warms.
 
 ## Open
 

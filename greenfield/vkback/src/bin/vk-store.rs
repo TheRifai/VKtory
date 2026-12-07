@@ -23,6 +23,16 @@
 //!
 //! `vk-store stat [--check]`: what the databases hold; with `--check`, SQLite's integrity check.
 //!
+//! `vk-store gc [--days N] [--keep tr-<key>]... [--delete]`: the translator keys' databases
+//! (`db/tr-<key>.sqlite` with their `-wal`/`-shm`/`-journal` files) not used for N days (default
+//! 14) and not kept: the current key (the one `warm` fills in this environment, when
+//! `VKB_DXIL_PROBE` is set) and every `--keep`. "Used" is the database's modification time:
+//! `warm` marks its key's database at every warm step and a run's new translations are written
+//! into it; access times are not read (the store's disk is mounted noatime here), nor the
+//! `-wal`/`-shm` files' times (any open makes them, `stat` too). Without `--delete` it
+//! only lists (a dry run); with it, it removes them, and refuses when it knows no key to keep.
+//! Translations are derived data: a removed key is translated again by its next warm step.
+//!
 //! The store is `VKB_SHADER_STORE` or `~/.local/share/victory/shader-store`.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +40,9 @@ use std::sync::Arc;
 use vkback::shader::{Containers, Tools};
 use vkback::shaderdb::{self, Db, Kind, Write};
 use vkback::shaderstore;
+
+/// `vk-store gc` (vk-store/gc.rs).
+mod gc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,8 +55,9 @@ fn main() {
         Some("warm") if args.len() <= 2 => warm(&store),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
+        Some("gc") => gc::args(&args[1..]).and_then(|o| gc::run(&store, &o)),
         _ => {
-            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check]");
+            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | vk-store gc [--days N] [--keep tr-<key>]... [--delete]");
             std::process::exit(2);
         }
     };
@@ -160,15 +174,29 @@ fn db_base(store: &Path) -> PathBuf {
     std::env::var_os("VKB_LIVE_CACHE").map(PathBuf::from).unwrap_or_else(|| shaderstore::db_base(store))
 }
 
-fn warm(store: &Path) -> Result<(), String> {
-    let t0 = std::time::Instant::now();
+/// The translator key of this environment, as the run computes it: the tools (`VKB_TRANSLATE_DIR`,
+/// `VKB_DXIL_PROBE`), every switch the translator reads, and the card.
+struct RunKey {
+    folder: String,
+    translate_dir: PathBuf,
+    probe: PathBuf,
+    host: vkback::shader::Host,
+}
+
+fn run_key() -> Result<RunKey, String> {
     let gf = concat!(env!("CARGO_MANIFEST_DIR"));
     let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| format!("{gf}/translate/target/release/translate-dir").into());
     // No default: the live renderer's is a path compiled into vkback-unix; the run scripts pass it.
-    let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("warm: VKB_DXIL_PROBE not set")?;
+    let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("VKB_DXIL_PROBE not set")?;
     // The card's translations, as the run's (vkback-unix).
-    let host = vkback::shader::Host::probe().map_err(|e| format!("warm: {e}"))?;
-    let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe, host).map_err(|e| format!("warm: no shader cache key: {e}"))?;
+    let host = vkback::shader::Host::probe()?;
+    let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe, host).map_err(|e| format!("no shader cache key: {e}"))?;
+    Ok(RunKey { folder, translate_dir, probe, host })
+}
+
+fn warm(store: &Path) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let RunKey { folder, translate_dir, probe, host } = run_key().map_err(|e| format!("warm: {e}"))?;
     let source = shaderstore::source_path(store);
     let db = shaderdb::tr_path(&db_base(store), &folder);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe, host);
@@ -186,6 +214,10 @@ fn warm(store: &Path) -> Result<(), String> {
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
     let ok = tools.prepare(&have);
     let t_translate = t0.elapsed();
+    // The key's "last used" for `gc`: a run that only reads a full database may write nothing to it.
+    if let Err(e) = std::fs::File::options().write(true).open(&db).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+        eprintln!("vk-store warm: {} not marked as used (gc may count it idle): {e}", db.display());
+    }
     let failed = have.iter().filter(|(st, h)| !tools.usable(st, h)).count();
     println!(
         "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {failed} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
