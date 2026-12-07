@@ -191,6 +191,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
 
 fn main() -> Result<(), String> {
     let a = args()?;
+    shader::check_probe_bindings(&a.probe)?;
     let d = Dev::new()?;
     let layout = vkback::layout::make(&d, vkback::layout::HEAP_SLOTS)?;
     let mut hashes: Vec<String> = std::fs::read_dir(a.dir.join("CS"))

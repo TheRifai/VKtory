@@ -218,6 +218,28 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
     Some(h.finalize().to_hex()[..16].to_owned())
 }
 
+/// Check the probe's resource remapper before opening a cache or making a pipeline.
+/// The probe reports the set and each binding from the constants its remapper uses.
+pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
+    let set = crate::layout::RESOURCE_SET;
+    let image = crate::layout::IMAGE_BINDING;
+    let buffer = crate::layout::BUFFER_BINDING;
+    // Set, sampled image, storage image, uniform and storage texel buffers, read-only
+    // and read-write SSBOs, and uniform buffer. Same order as probe.cpp's report.
+    let expected = format!("{set} {image} {image} {buffer} {buffer} {buffer} {buffer} {buffer}");
+    let fix = "set VKB_DXIL_PROBE to a dxil-probe built from this tree's greenfield/vkback/tools/probe.cpp (docs/tools.md, \"Installed DXIL probe binding check\")";
+    let output = Command::new(probe).arg("--resource-bindings").output()
+        .map_err(|e| format!("{} --resource-bindings: {e}; {fix}", probe.display()))?;
+    let reported = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && reported.trim() == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: incompatible dxil-probe resource bindings (--resource-bindings returned {}, {:?}; expected {:?}); {fix}",
+        probe.display(), output.status, reported.trim(), expected,
+    ))
+}
+
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
 /// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
 /// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
@@ -236,10 +258,10 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
 /// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
 ///
-/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
-/// before it). There is no key to fall back on that would not share a folder between translators,
-/// so the callers refuse to start.
+/// `Err`: the probe's resource bindings are incompatible, a tool cannot be read or translate-dir
+/// does not answer `--fingerprint`. The callers refuse to start without a valid cache key.
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(String, String), String> {
+    check_probe_bindings(probe)?;
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
     let o = Command::new(translate_dir).arg("--fingerprint").args(host.args()).output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
