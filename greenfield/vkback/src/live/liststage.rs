@@ -202,17 +202,17 @@ impl Decoder {
             // CopyResourceX with flags goes on to the list for the backend's decision (issue #77),
             // without slot reads and target records (dropped here before, and still).
             Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {
-                let forward = check_x_flags(entry, this, args);
+                let flags = check_x_flags(entry, this, args);
                 match self.open.get_mut(&this) {
-                    Some(v) if forward => {
+                    Some(v) if flags != 0 => {
                         rec.targets.clear();
                         let slots = std::mem::take(&mut rec.slots);
                         v.push(rec);
                         self.keep_slots(slots);
                     }
                     _ => {
-                        if forward {
-                            umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: CopyResourceX on a list not open, {this:#x}"));
+                        if flags != 0 {
+                            umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: CopyResourceX flags {flags:#x} on a list not open, {this:#x}"));
                         }
                         self.give_back(rec);
                     }
@@ -309,21 +309,21 @@ impl Decoder {
 /// `reset_x`, `copy_resource_x`, `copy_texture_region_x`): what they mean is not decoded, so a
 /// value other than 0, or a record that is not the plain call's arguments plus the flags, is a
 /// rule-32 error, never dropped unseen (TASKS "Silent defaults for title values"). One exception
-/// is decided later: a well-formed CopyResourceX with nonzero flags returns true, to go on to the
-/// list; the backend accepts one proven case (`copyx.rs`, issue #77) and fails every other.
+/// is decided later: a well-formed CopyResourceX with nonzero flags returns its flags, to go on to the
+/// list (0: not forwarded); the backend accepts one proven case (`copyx.rs`, issue #77) and fails every other.
 /// Flags 0 stay dropped here (no cost on the list).
-fn check_x_flags(entry: u16, this: u64, args: &[u8]) -> bool {
+fn check_x_flags(entry: u16, this: u64, args: &[u8]) -> u32 {
     match decode::decode_call(entry, this, args) {
-        Ok(decode::CallRec { call: Call::CopyResourceX { flags, .. }, leftover: 0, .. }) => flags != 0,
+        Ok(decode::CallRec { call: Call::CopyResourceX { flags, .. }, leftover: 0, .. }) => flags,
         Ok(decode::CallRec { call: Call::ListResetX { flags } | Call::CopyTextureRegionX { flags }, leftover: 0, .. }) => {
             if flags != 0 {
                 umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: {:?} flags {flags:#x} list {this:#x}", Entry::from_u16(entry)));
             }
-            false
+            0
         }
         r => {
             umem::loud::fail("console X call record not its plain arguments plus flags", || format!("vkback live: entry {entry} list {this:#x}: {r:?} ({} bytes)", args.len()));
-            false
+            0
         }
     }
 }
@@ -345,7 +345,8 @@ pub(super) fn x_flags_before(calls: &[Rec], i: usize, dst: u64, src: u64) -> u32
 
 /// Whether the record after a forwarded CopyResourceX of `dst`, `src` is its plain CopyResource.
 pub(super) fn x_then_plain(next: Option<&Rec>, dst: u64, src: u64) -> bool {
-    next.is_some_and(|n| matches!(decode::decode_call(n.entry, n.this, &n.args), Ok(decode::CallRec { call: Call::CopyResource { dst: d, src: s }, .. }) if d == dst && s == src))
+    // The entry first, as in x_flags_before: decode only a record that can be the plain call.
+    next.is_some_and(|n| n.entry == Entry::CopyResource as u16 && matches!(decode::decode_call(n.entry, n.this, &n.args), Ok(decode::CallRec { call: Call::CopyResource { dst: d, src: s }, .. }) if d == dst && s == src))
 }
 
 #[cfg(test)]
