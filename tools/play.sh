@@ -19,11 +19,139 @@
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
-#                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
-#                   shot event (a request made while one is open is dropped; the log warns).
+#                   them by rising time; leave a burst time to finish (frames divided by the run's frame
+#                   rate: about 25 fps normally, about 10 fps under validation).
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
+
+# WORLD_AT_FUNCTIONS_BEGIN
+WORLD_AT_SLEEP_PID=
+sleep_world_at() {
+    sleep "$1" &
+    WORLD_AT_SLEEP_PID=$!
+    wait "$WORLD_AT_SLEEP_PID"
+    local rc=$?
+    WORLD_AT_SLEEP_PID=
+    return "$rc"
+}
+
+stop_world_at_timer() {
+    [ -n "$WORLD_AT_SLEEP_PID" ] || return 0
+    kill "$WORLD_AT_SLEEP_PID" 2>/dev/null || true
+    wait "$WORLD_AT_SLEEP_PID" 2>/dev/null || true
+    WORLD_AT_SLEEP_PID=
+}
+
+validate_world_at() {
+    local ev n rest kind arg has_arg n_value last=-1 frames
+    local -a events
+    if [[ ${WORLD_AT+x} ]] && [ "${AUTOPRESS:-1}" != 1 ]; then
+        echo "world_at: WORLD_AT requires AUTOPRESS=1" >&2
+        return 2
+    fi
+    [ -n "${WORLD_AT:-}" ] || return 0
+    IFS=';' read -ra events <<< "$WORLD_AT"
+    for ev in "${events[@]}"; do
+        ev=${ev#"${ev%%[![:space:]]*}"}
+        ev=${ev%"${ev##*[![:space:]]}"}
+        [ -n "$ev" ] || continue
+        if [[ $ev != *:* ]]; then
+            echo "world_at: bad event '$ev' (want N:kind[:arg])" >&2
+            return 2
+        fi
+        n=${ev%%:*}
+        rest=${ev#*:}
+        arg=
+        has_arg=0
+        if [[ $rest == *:* ]]; then
+            kind=${rest%%:*}
+            arg=${rest#*:}
+            has_arg=1
+        else
+            kind=$rest
+        fi
+        if [[ ! $n =~ ^[0-9]+$ ]]; then
+            echo "world_at: bad time in '$ev' (want non-negative integer seconds)" >&2
+            return 2
+        fi
+        n_value=$((10#$n))
+        if (( n_value <= last )); then
+            echo "world_at: times must rise; '$ev' does not follow the previous event" >&2
+            return 2
+        fi
+        last=$n_value
+        case $kind in
+            key)
+                if [ -z "$arg" ]; then
+                    echo "world_at: '$ev' needs a non-empty key line" >&2
+                    return 2
+                fi
+                ;;
+            burst)
+                if [[ ! $arg =~ ^[0-9]+$ ]]; then
+                    echo "world_at: '$ev' needs a positive frame count" >&2
+                    return 2
+                fi
+                frames=$((10#$arg))
+                if (( frames == 0 )); then
+                    echo "world_at: '$ev' needs a positive frame count" >&2
+                    return 2
+                fi
+                ;;
+            shot)
+                if (( has_arg )); then
+                    echo "world_at: '$ev' does not take an argument" >&2
+                    return 2
+                fi
+                ;;
+            *)
+                echo "world_at: unknown kind in '$ev' (want key, burst or shot)" >&2
+                return 2
+                ;;
+        esac
+    done
+}
+
+# WORLD_AT's events (see the header), sent while the world shows.
+world_at() {
+    validate_world_at || return $?
+    [ -n "${WORLD_AT:-}" ] || return 0
+    local t0 ev n n_value kind arg left shots=0 frames
+    local -a events
+    t0=$(date +%s)
+    IFS=';' read -ra events <<< "$WORLD_AT"
+    for ev in "${events[@]}"; do
+        ev=${ev#"${ev%%[![:space:]]*}"}
+        ev=${ev%"${ev##*[![:space:]]}"}
+        [ -n "$ev" ] || continue
+        n=${ev%%:*}
+        n_value=$((10#$n))
+        kind=${ev#*:} arg=
+        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
+        left=$((t0 + n_value - $(date +%s)))
+        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
+        [ "$left" -gt 0 ] && sleep_world_at "$left"
+        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
+        case $kind in
+            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
+            burst|shot)
+                frames=1
+                [ "$kind" = shot ] || frames=$((10#$arg))
+                if [ -e "$D/shot.req" ]; then
+                    echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
+                    continue
+                fi
+                # Write whole, then rename: vkback reads a .req it finds empty as one frame.
+                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
+                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
+                shots=$((shots + frames)) ;;
+        esac
+    done
+}
+# WORLD_AT_FUNCTIONS_END
+
+validate_world_at
 B=$(realpath -m "${1:-$VKTORY_BIN}")
 need "$B/victory.exe" "victory.exe (tools/build.sh)"
 need "$B/libvkback_unix.so" "libvkback_unix.so (tools/build.sh)"
@@ -62,7 +190,8 @@ need "$VKB_DXIL_PROBE" "dxil-probe (tools/build-dxil-probe.sh)"
 
 autopress() {
     local L=$D/log.txt K=$D/keys.txt
-    sleep 5
+    trap 'stop_world_at_timer; exit 0' TERM
+    sleep_world_at 5
     until grep -aq 'EXIT [0-9]' "$L" 2>/dev/null; do
         echo Enter >> "$K"
         if [ "$(sed 's/\x1b\[[0-9;]*m//g' "$L" 2>/dev/null | grep -aoE ' [0-9]+ draws/frame' | tail -3 | awk '$1>=1000' | wc -l)" -ge 3 ]; then
@@ -70,47 +199,16 @@ autopress() {
             world_at
             return 0
         fi
-        sleep 2
-    done
-}
-
-# WORLD_AT's events (see the top of this file), sent while the run lasts; called once the world shows.
-world_at() {
-    [ -n "${WORLD_AT:-}" ] || return 0
-    local t0 ev n kind arg left shots=0 frames
-    local -a events
-    t0=$(date +%s)
-    IFS=';' read -ra events <<< "$WORLD_AT"
-    for ev in "${events[@]}"; do
-        ev=${ev#"${ev%%[![:space:]]*}"}
-        ev=${ev%"${ev##*[![:space:]]}"}
-        [ -n "$ev" ] || continue
-        n=${ev%%:*} kind=${ev#*:} arg=
-        [[ $kind == *:* ]] && { arg=${kind#*:}; kind=${kind%%:*}; }
-        [[ $n =~ ^[0-9]+$ ]] || { echo "world_at: bad time in '$ev' (want N:kind[:arg])"; continue; }
-        left=$((t0 + n - $(date +%s)))
-        [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
-        [ "$left" -gt 0 ] && sleep "$left"
-        grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
-        case $kind in
-            key) printf '%s\n' "$arg" >> "$D/keys.txt"; echo "world_at: +$n s key '$arg' at $(date +%T)" ;;
-            burst|shot)
-                frames=${arg:-1}
-                [ "$kind" = shot ] && frames=1
-                [[ $frames =~ ^[1-9][0-9]*$ ]] || { echo "world_at: bad frame count in '$ev'"; continue; }
-                [ -e "$D/shot.req" ] && echo "world_at: WARNING a shot request is still open; '$ev' will be dropped"
-                # Written whole, then renamed: vkback reads a .req it finds empty as one frame.
-                printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
-                echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
-                shots=$((shots + frames)) ;;
-            *) echo "world_at: unknown event '$ev' (want key, burst or shot)" ;;
-        esac
+        sleep_world_at 2
     done
 }
 
 run() {
-    [ "${AUTOPRESS:-1}" = 1 ] && { autopress > "$D/autopress.txt" 2>&1 & }
-    local rc=0
+    local autopress_pid= rc=0
+    if [ "${AUTOPRESS:-1}" = 1 ]; then
+        autopress > "$D/autopress.txt" 2>&1 &
+        autopress_pid=$!
+    fi
     if [ -n "${RUN_SECS:-}" ] && [ "$RUN_SECS" != 0 ]; then
         timeout "$RUN_SECS" "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" > "$D/log.txt" 2>&1 || rc=$?
     else
@@ -118,6 +216,10 @@ run() {
     fi
     # On a line of its own: a killed run leaves the last log line cut.
     printf '\nEXIT %s\n' "$rc" >> "$D/log.txt"
+    if [ -n "$autopress_pid" ]; then
+        kill "$autopress_pid" 2>/dev/null || true
+        wait "$autopress_pid" 2>/dev/null || true
+    fi
     WINEPREFIX=$VKTORY_PREFIX/pfx "$VKTORY_PROTON/files/bin/wineserver" -k || true
     return "$rc"
 }
