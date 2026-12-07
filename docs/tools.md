@@ -178,10 +178,12 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 
 ### Loud-error report at run end (loud-summary.py)
 `greenfield/tools/loud/loud-summary.py <run dir>` writes `<run>/loud.txt`: each loud kind with its hits, first-seen
-time and owner (a docs/TASKS.md heading that quotes the kind's text; open issues too with `GH_TOKEN` and
-`--issues`). A kind printed as UNKNOWN has no owner: open an issue with its text (AGENTS.md "Read the loud errors
-after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUES=1` adds the issue lookup);
-`--strict` exits 3 when a kind has no owner. Matching rules are in the script's docstring.
+time and owner. Owners come from headings in `docs/TASKS.md`, `--owners` files, and, with `--issues`, open
+project issues on git.disroot.org. Use `--issues --repo OWNER/REPO` with `GH_TOKEN` to look up a GitHub
+repository. `tools/play.sh` runs the report when the game exits. Set `LOUD_ISSUES=1` to enable the project
+issue lookup. Search for any UNKNOWN kind before opening an issue with its exact text (AGENTS.md
+"Read the loud errors after every game run"). `--strict` exits 3 when a kind has no known owner.
+Matching rules are in the script's docstring.
 
 ### Thread stacks at set times (VICTORY_STACKS)
 `VICTORY_STACKS=<s>,<s>,...` (victory-loader `stacks.rs`; `VICTORY_STACKS_REGS=1` adds registers) prints every

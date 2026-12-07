@@ -6,10 +6,12 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the script
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +24,22 @@ NULL = "buffer view not on 4 bytes over no title memory (null)"
 TAIL = "buffer view not on 4 bytes past its title memory (tail reads 0)"
 LANES = "pipeline with a program whose lane branches stayed per lane (lanes that skip them read old scalars, lane writes lost)"
 COLON = "address 0 handed to the GPU: root view (no zero buffer)"
+CLAMP = "Dispatch record changed by the clamp (dispatch over 2^20 groups: run empty)"
+OTHER_CLAMP = "Dispatch record changed by the clamp (dispatch dimensions capped)"
+# Open-issue snapshot for #59, represented as a Forgejo issue response.
+ISSUE_59 = {
+    "number": 59,
+    "title": "Unowned loud error in the prison: Dispatch record changed by the clamp (over 2^20 groups, run empty)",
+    "body": f"`{CLAMP}`",
+    "state": "open",
+    "pull_request": None,
+}
+
+
+class IssueResponse(io.BytesIO):
+    def __init__(self, data, link=""):
+        super().__init__(json.dumps(data).encode())
+        self.headers = {"Link": link}
 
 LOG_TXT = f"""\
 \x1b[2m2026-01-02T10:00:00.000000Z\x1b[0m \x1b[32m INFO\x1b[0m loader: start
@@ -132,55 +150,42 @@ class Match(unittest.TestCase):
 
 
 class Issues(unittest.TestCase):
-    def test_pages_skip_pulls_and_header_only(self):
+    def test_github_pages_skip_pulls_and_use_header_only(self):
         seen = []
-
-        class Resp(io.BytesIO):
-            def __init__(self, body, link):
-                super().__init__(body.encode())
-                self.headers = {"Link": link}
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
 
         def fake(req, timeout):
             seen.append(req)
             if "page=2" in req.full_url:
-                return Resp('[{"number": 7, "title": "loud", "body": "\\"%s\\" fires"}]' % TAIL, "")
-            return Resp('[{"number": 5, "title": "a pull", "body": "", "pull_request": {}}]',
-                        '<https://api.example/issues?page=2>; rel="next"')
+                return IssueResponse([{"number": 7, "title": "loud", "body": f'"{TAIL}" fires'}])
+            return IssueResponse([{"number": 5, "title": "a pull", "pull_request": {}}],
+                                 '<?state=open&page=2>; rel="next"')
 
         notes = []
-        old, ls.urllib.request.urlopen = ls.urllib.request.urlopen, fake
-        os.environ["GH_TOKEN_SAVED"] = os.environ.get("GH_TOKEN", "")
-        os.environ["GH_TOKEN"] = "secret-token"
-        try:
+        with patch.object(ls.urllib.request, "urlopen", fake), patch.dict(os.environ, GH_TOKEN="test-token"):
             parts = ls.issue_parts("o/r", notes.append)
-        finally:
-            ls.urllib.request.urlopen = old
-            saved = os.environ.pop("GH_TOKEN_SAVED")
-            if saved:
-                os.environ["GH_TOKEN"] = saved
-            else:
-                del os.environ["GH_TOKEN"]
         self.assertEqual([n for n, _ in parts], ["issue #7 loud"])
         self.assertTrue(ls.owns(TAIL, parts[0][1], [TAIL]))
         self.assertEqual(len(seen), 2)
-        self.assertEqual(seen[0].get_header("Authorization"), "Bearer secret-token")
-        self.assertNotIn("secret-token", seen[0].full_url)
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer test-token")
+        self.assertNotIn("test-token", seen[0].full_url)
+        self.assertNotIn("Authorization", seen[0].headers)
         self.assertEqual(notes, [])
 
-    def test_no_token(self):
+    def test_github_requires_token(self):
         notes = []
-        saved = os.environ.pop("GH_TOKEN", None)
-        try:
+        with patch.dict(os.environ, GH_TOKEN=""), patch.object(ls.urllib.request, "urlopen") as request:
             self.assertEqual(ls.issue_parts("o/r", notes.append), [])
-        finally:
-            if saved is not None:
-                os.environ["GH_TOKEN"] = saved
+        request.assert_not_called()
+        self.assertEqual(len(notes), 1)
+
+    def test_does_not_follow_unrelated_page_links(self):
+        response = IssueResponse([], '<https://api.example/issues?page=2>; rel="next"')
+        notes = []
+        with patch.dict(os.environ, GH_TOKEN="test-token"), patch.object(
+            ls.urllib.request, "urlopen", return_value=response
+        ) as request:
+            self.assertEqual(ls.issue_parts("o/r", notes.append), [])
+        self.assertEqual(request.call_count, 1)
         self.assertEqual(len(notes), 1)
 
 
@@ -197,13 +202,9 @@ class Main(unittest.TestCase):
             tasks = os.path.join(d, "TASKS.md")
             with open(tasks, "w") as f:
                 f.write(f'### Loud-fail counters\n- "{TAIL}": cause open.\n')
-            env = os.environ.pop("GH_TOKEN", None)
-            try:
-                self.assertEqual(ls.main([d, "--tasks", tasks, "--color", "never", "--issues"]), 0)
+            with patch.dict(os.environ, GH_TOKEN=""):
+                self.assertEqual(ls.main([d, "--tasks", tasks, "--color", "never", "--issues", "--repo", "o/r"]), 0)
                 self.assertEqual(ls.main([d, "--tasks", tasks, "--color", "never", "--strict"]), 3)
-            finally:
-                if env is not None:
-                    os.environ["GH_TOKEN"] = env
             with open(os.path.join(d, "loud.txt")) as f:
                 out = f.read()
             self.assertIn(f"known    {TAIL}", out)
@@ -212,6 +213,47 @@ class Main(unittest.TestCase):
             with open(tasks, "w") as f:
                 f.write(f'"{TAIL}" "{COLON}" "{NULL}"\n')
             self.assertEqual(ls.main([d, "--tasks", tasks, "--color", "never", "--strict"]), 0)
+
+    def test_forgejo_owns_exact_kind(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "vk.log")
+            with open(log, "w") as f:
+                f.write(f"ERROR rule32 {CLAMP}: vkback live: report\n"
+                        f"ERROR rule32 {OTHER_CLAMP}: vkback live: report\n")
+            pull = dict(ISSUE_59, number=60, body=f"`{OTHER_CLAMP}`", pull_request={})
+            closed = dict(ISSUE_59, number=61, body=f"`{OTHER_CLAMP}`", state="closed")
+            first = IssueResponse([pull, closed], '<?state=open&type=issues&page=2>; rel="next"')
+            second = IssueResponse([ISSUE_59])
+            with patch.dict(os.environ, GH_TOKEN="test-token"), patch.object(
+                ls.urllib.request, "urlopen", side_effect=[first, second]
+            ) as request:
+                self.assertEqual(ls.main([d, "--issues", "--strict"]), 3)
+            self.assertEqual(request.call_count, 2)
+            for args, _ in request.call_args_list:
+                self.assertIn("https://git.disroot.org/api/v1/repos/TheRifai/VKtory/issues?", args[0].full_url)
+                self.assertIsNone(args[0].get_header("Authorization"))
+            with open(os.path.join(d, "loud.txt")) as f:
+                out = f.read()
+            self.assertIn(f"known    {CLAMP}\n             <- issue #59 ", out)
+            self.assertIn(f"UNKNOWN  {OTHER_CLAMP}", out)
+
+    def test_unavailable_or_invalid_forgejo_owners_stay_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "vk.log"), "w") as f:
+                f.write(f"ERROR rule32 {CLAMP}: vkback live: report\n")
+            for result in (
+                IssueResponse([]),
+                IssueResponse([dict(ISSUE_59, number=None), dict(ISSUE_59, body=[CLAMP]), None]),
+                IssueResponse({"message": "unexpected response shape"}),
+                io.BytesIO(b"{"),
+                ls.urllib.error.URLError("unavailable"),
+            ):
+                with self.subTest(result=result), patch.object(
+                    ls.urllib.request, "urlopen", side_effect=[result]
+                ):
+                    self.assertEqual(ls.main([d, "--issues", "--strict"]), 3)
+                    with open(os.path.join(d, "loud.txt")) as f:
+                        self.assertIn(f"UNKNOWN  {CLAMP}", f.read())
 
     def test_no_errors(self):
         with tempfile.TemporaryDirectory() as d:

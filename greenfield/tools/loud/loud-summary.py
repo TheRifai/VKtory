@@ -3,7 +3,8 @@
 (AGENTS.md: "Unexpected input fails loudly", "Read the loud errors after every game run").
 
     python3 -I greenfield/tools/loud/loud-summary.py <run dir | log files...> [--tasks F] [--owners F ...]
-                                                     [--issues] [--strict] [--out F] [--color auto|always|never]
+                                                     [--issues [--repo OWNER/REPO]]
+                                                     [--strict] [--out F] [--color auto|always|never]
 
 Reads the run's log.txt and vk.log (or the files given), finds every rule-32 / invariant error that
 `umem::loud` (greenfield/umem/src/loud.rs) or `victory_hle::loud` (crates/victory-hle/src/loud.rs) reported, and
@@ -22,7 +23,7 @@ counts are never added across files). First seen: the time of the last timestamp
 line in log.txt (the PE side's tracing lines carry UTC times), plus the present number when the detail names one.
 
 Owners (AGENTS.md: anything known to be incorrect has an owner that names it by its searchable text): a
-docs/TASKS.md item, a row of an extra owner file (--owners, e.g. a private queue), or an open GitHub issue
+docs/TASKS.md item, a row of an extra owner file (--owners, e.g. a private queue), or an open issue
 (--issues) that names the kind. Matching, on text with whitespace runs
 collapsed to one space and compared case-insensitively:
   1. a quoted phrase ("...", “...” or `...`) in the owner text that equals the kind, or
@@ -36,8 +37,8 @@ So quote the kind as the log prints it, or its first words when they are specifi
 Owner names: the nearest heading above the quote (TASKS.md), the `- **row**` or `| n | row |` row (--owners files),
 or `#<n> <title>` (issues).
 
---issues: with GH_TOKEN set, the open issues of --repo (default vktory6/VKtory; title and body) count as owners;
-the token goes into the request header only and is never printed. Without a token: skipped with a one-line note.
+--issues: public open issues from TheRifai/VKtory on git.disroot.org count as owners (title and body).
+Use --repo OWNER/REPO with GH_TOKEN for a GitHub repository. The token goes into the request header only.
 Exit code 0 (a report), or with --strict 3 when a kind has no owner. Stdlib only."""
 
 import argparse
@@ -46,6 +47,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -79,16 +81,17 @@ class Kind:
 
 def split_kind(rest, known):
     """`<kind>: <detail>` -> kind. Kinds may hold ': ' themselves ("address 0 handed to the GPU: root view ..."), so:
-    the longest kind a stats line named that is followed by ':'; else the text before ': vkback: ' (vkback's details
-    start with "vkback: "); else the text up to the first ': '."""
+    the longest kind a stats line named that is followed by ':'; else the text before vkback's detail
+    prefix; else the text up to the first ': '."""
     best = None
     for k in known:
         if rest.startswith(k + ":") and (best is None or len(k) > len(best)):
             best = k
     if best:
         return best
-    if ": vkback: " in rest:
-        return rest.split(": vkback: ", 1)[0]
+    parts = re.split(r": vkback(?: live)?: ", rest, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0]
     return rest.split(": ", 1)[0].rstrip(":")
 
 
@@ -250,30 +253,50 @@ def owner_parts(path, label=None, rows=True):
 
 
 def issue_parts(repo, note):
-    tok = os.environ.get("GH_TOKEN", "").strip()
-    if not tok:
-        note("--issues: GH_TOKEN not set, open issues not checked")
-        return []
-    parts, url = [], f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100"
+    if repo is None:
+        forge = "Forgejo"
+        url = "https://git.disroot.org/api/v1/repos/TheRifai/VKtory/issues?state=open&type=issues&limit=50"
+        accept = "application/json"
+        tok = ""
+    else:
+        forge = "GitHub"
+        tok = os.environ.get("GH_TOKEN", "").strip()
+        if not tok:
+            note("--issues: GH_TOKEN not set, open issues not checked")
+            return []
+        url = f"https://api.github.com/repos/{urllib.parse.quote(repo)}/issues?state=open&per_page=100"
+        accept = "application/vnd.github+json"
+
+    parts = []
+    seen = set()
+    endpoint = urllib.parse.urlsplit(url)
     try:
         while url:
-            req = urllib.request.Request(url, headers={
-                "Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
-                "User-Agent": "loud-summary"})
+            if urllib.parse.urlsplit(url)[:3] != endpoint[:3] or url in seen:
+                raise ValueError("invalid pagination link")
+            seen.add(url)
+            req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "loud-summary"})
+            if tok:
+                req.add_unredirected_header("Authorization", f"Bearer {tok}")
             with urllib.request.urlopen(req, timeout=15) as r:
                 data = json.load(r)
                 link = r.headers.get("Link", "")
+            if not isinstance(data, list):
+                raise ValueError("invalid issue list")
             for it in data:
-                if "pull_request" in it:
+                if not isinstance(it, dict) or it.get("pull_request") is not None or it.get("state", "open") != "open":
                     continue
-                parts.append((f"issue #{it['number']} {it.get('title', '')}",
-                              f"{it.get('title', '')}\n{it.get('body') or ''}"))
+                number, title, body = it.get("number"), it.get("title"), it.get("body")
+                if type(number) is int and number > 0 and isinstance(title, str) and (
+                    body is None or isinstance(body, str)
+                ):
+                    parts.append((f"issue #{number} {title}", f"{title}\n{body or ''}"))
             m = re.search(r'<([^>]+)>;\s*rel="next"', link)
-            url = m.group(1) if m else None
+            url = urllib.parse.urljoin(url, m.group(1)) if m else None
     except (urllib.error.URLError, OSError, ValueError) as e:
         # Never print the request (it holds the token); the reason only.
         reason = getattr(e, "code", None) or getattr(e, "reason", None) or type(e).__name__
-        note(f"--issues: GitHub did not answer ({reason}), open issues not checked")
+        note(f"--issues: could not read all open {forge} issues ({reason})")
     return parts
 
 
@@ -286,8 +309,8 @@ def main(argv=None):
     ap.add_argument("--tasks", default=os.path.join(root, "docs", "TASKS.md"),
                     help="TASKS.md to take owners from (default: docs/TASKS.md of this tree)")
     ap.add_argument("--owners", action="append", default=[], help="more owner files (rows count as owners)")
-    ap.add_argument("--issues", action="store_true", help="open GitHub issues count as owners (needs GH_TOKEN)")
-    ap.add_argument("--repo", default="vktory6/VKtory", help="repository for --issues")
+    ap.add_argument("--issues", action="store_true", help="open project issues on git.disroot.org count as owners")
+    ap.add_argument("--repo", help="use this GitHub repository for --issues (OWNER/REPO, needs GH_TOKEN)")
     ap.add_argument("--out", help="where loud.txt goes (default: <run dir>/loud.txt)")
     ap.add_argument("--strict", action="store_true", help="exit 3 when a kind has no owner")
     ap.add_argument("--color", choices=("auto", "always", "never"), default="auto")
