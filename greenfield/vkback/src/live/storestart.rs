@@ -16,8 +16,9 @@ impl Live {
         let (tx, rx) = std::sync::mpsc::channel();
         self.be.sstore.start = Some(rx);
         let tools = self.be.cfg.tools.clone();
+        let built_for = self.be.ahead_driver();
         crate::xlate::queue(String::new(), true, Box::new(move || {
-            let _ = tx.send(crate::shaderstore::read_start(&tools, source.as_deref()));
+            let _ = tx.send(crate::shaderstore::read_start(&tools, source.as_deref(), built_for.as_deref()));
         }));
     }
 
@@ -48,6 +49,9 @@ impl Live {
         self.sync_shaders();
         let n = infos.len();
         let warm_known = self.be.warm_loaded(s.warm);
+        if let Some(n) = self.be.ahead_built(s.built) {
+            (self.log)(&format!("vkback live: build ahead: {n} pipelines built by earlier runs with this translator and driver"));
+        }
         (self.log)(&format!("vkback live: pipeline warm-up: {warm_known} pipelines known from earlier runs (the store's recorded pipelines)"));
         self.be.sstore.started(s.known);
         self.be.store_warm_queue(infos);

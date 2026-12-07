@@ -270,7 +270,7 @@ fn a_live_run_keeps_in_memory_what_is_not_written_yet() {
     tools.store(Write::RectGs { tool: tools.rect_tool().into(), vs: hash.clone(), ps: "none".into(), spirv: Arc::new(gs) }).unwrap();
     assert!(next.rect_ready(&hash, None).is_none());
     assert!(writer.flush(std::time::Duration::from_secs(20)));
-    let s = crate::shaderstore::read_start(&next, Some(&source));
+    let s = crate::shaderstore::read_start(&next, Some(&source), None);
     assert_eq!((s.interfaces, s.containers, s.pipes.len(), s.errors.len()), (1, 1, 1, 0), "{:?}", s.errors);
     assert_eq!(s.warm, [crate::warm::key_of([("vertex", hash.as_str())].into_iter(), None)]);
     assert_eq!(next.rect_ready(&hash, None).map(|c| c.len()), Some(5));

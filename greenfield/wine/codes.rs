@@ -108,8 +108,12 @@ pub const OP_LIVE_HOTKEY: u32 = 30;
 /// the title's previous Present, a2 = the title thread's CPU us in that time, a3 = heap-sync us (all
 /// threads), a4 = DirectStorage requests, a5 = DirectStorage KiB. ret 0; never waits.
 pub const OP_LIVE_FRAME: u32 = 31;
+/// vkback live (vkback-unix only): whether the title's input is held for the pipelines built ahead
+/// (vkback premake.rs, `VKB_BUILD_AHEAD_HOLD`). ret 0 = not now, 1 = held, 2 = never again in this
+/// run (the PE side stops asking). Never waits.
+pub const OP_LIVE_HOLD: u32 = 32;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_FRAME as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_LIVE_HOLD as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

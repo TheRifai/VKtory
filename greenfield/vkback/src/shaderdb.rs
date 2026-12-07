@@ -80,6 +80,16 @@ impl Kind {
         }
     }
 
+    /// Tables added after a version, made in every file at its opening if missing. A build
+    /// without them never reads them, so the version stays (a change of an existing table's
+    /// shape raises it). `built` (2026-12-07): pipelines built ahead (premake.rs), per driver.
+    fn added(self) -> &'static str {
+        match self {
+            Kind::Source => "",
+            Kind::Translations => "CREATE TABLE IF NOT EXISTS built (key BLOB NOT NULL, driver TEXT NOT NULL, PRIMARY KEY (key, driver)) WITHOUT ROWID;",
+        }
+    }
+
     /// The tables. A change of shape raises [`VERSION`].
     fn schema(self) -> &'static str {
         match self {
@@ -126,6 +136,9 @@ pub enum Write {
     State { hash: String, blob: Vec<u8> },
     Pipeline { key: [u8; 16], line: String },
     Wanted { stage: String, hash: String },
+    /// A pipeline built ahead (premake.rs) by this translator (the file) and `driver`
+    /// (`pipejob::driver_id`): the driver's caches have it.
+    Built { key: [u8; 16], driver: String },
 }
 
 impl Write {
@@ -146,7 +159,7 @@ impl Write {
             Write::Container { code, .. } => code.len(),
             Write::State { blob, .. } => blob.len(),
             Write::Pipeline { line, .. } => line.len(),
-            Write::ForgetShader { .. } | Write::ForgetRectGs { .. } | Write::Wanted { .. } => 0,
+            Write::ForgetShader { .. } | Write::ForgetRectGs { .. } | Write::Wanted { .. } | Write::Built { .. } => 0,
         }
     }
 }
@@ -226,6 +239,7 @@ impl Db {
                 if kind == Kind::Translations { " (derived data, it is translated again)" } else { " (and import it with that build's tools)" }
             ));
         }
+        c.execute_batch(kind.added()).map_err(said(path))?;
         Ok(Db { c, path: path.to_owned() })
     }
 
@@ -307,6 +321,13 @@ impl Db {
         rows.collect::<Result<_, _>>().map_err(self.e())
     }
 
+    /// Keys built ahead for `driver` (`Write::Built`).
+    pub fn built(&self, driver: &str) -> Result<Vec<[u8; 16]>, String> {
+        let mut st = self.c.prepare("SELECT key FROM built WHERE driver = ?1").map_err(self.e())?;
+        let rows = st.query_map(params![driver], |r| r.get::<_, Vec<u8>>(0)).map_err(self.e())?;
+        Ok(rows.filter_map(Result::ok).filter_map(|k| <[u8; 16]>::try_from(k.as_slice()).ok()).collect())
+    }
+
     /// (stage, hash) of the `wanted` list.
     pub fn wanted(&self) -> Result<Vec<(String, String)>, String> {
         let mut st = self.c.prepare("SELECT stage, hash FROM wanted ORDER BY rowid").map_err(self.e())?;
@@ -364,6 +385,7 @@ fn apply(c: &Connection, w: &Write) -> rusqlite::Result<()> {
         Write::State { hash, blob } => run!("INSERT OR IGNORE INTO states (hash, blob) VALUES (?1, ?2)", hash, blob),
         Write::Pipeline { key, line } => run!("INSERT OR IGNORE INTO pipelines (key, line) VALUES (?1, ?2)", key.as_slice(), line),
         Write::Wanted { stage, hash } => run!("INSERT OR IGNORE INTO wanted (stage, hash) VALUES (?1, ?2)", stage, hash),
+        Write::Built { key, driver } => run!("INSERT OR IGNORE INTO built (key, driver) VALUES (?1, ?2)", key.as_slice(), driver),
     }
 }
 

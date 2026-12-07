@@ -50,7 +50,8 @@ fxceless (BC7 rotation in BCPack).
 - Pipeline build ahead (`VKB_BUILD_AHEAD`, `greenfield/vkback/src/premake.rs`): the choice to let a
   pipeline built ahead go unless a draw asked for it while it was made, taken under the lock the ask
   takes (`Book::finish`), adapted from larp's `release_if_unasked` (gamingwithhomie/larp 19aaf0c by
-  rtho782, larp #915, read at bf53ca5); the menu hold and its counts (`Hold`, `progress_line`),
+  rtho782, larp #915, read at bf53ca5); the menu hold and its counts (`Hold`, `progress_line`, and
+  the held input in `crates/victory-hle/src/modules/gameinput.rs` `at_rest`),
   adapted from takeone's `premake.rs` (VIctory-Native e36fd84 by takeone, read at 432032f). Both
   GPL-3.0-or-later.
 

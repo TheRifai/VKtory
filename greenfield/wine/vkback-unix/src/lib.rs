@@ -323,7 +323,7 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_hold,
 ];
 
 // ---- vkback live --------------------------------------------------------------------------
@@ -622,6 +622,13 @@ extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     vkback::hotkey::key(c.a[0] as u32);
     c.ret = 0;
+    0
+}
+
+/// Whether the title's input is held now (`OP_LIVE_HOLD`, vkback premake.rs): reads a flag, never waits.
+extern "C" fn live_hold(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    c.ret = vkback::premake::hold_state() as i64;
     0
 }
 

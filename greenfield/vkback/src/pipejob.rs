@@ -616,11 +616,17 @@ impl Workers {
     }
 }
 
+/// The driver and device a pipeline built ahead was built for (premake.rs built mark): vendor,
+/// device and the driver's pipeline cache UUID, which changes with its compiler.
+pub fn driver_id(props: &vk::PhysicalDeviceProperties) -> String {
+    let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{:04x}-{:04x}-{uuid}", props.vendor_id, props.device_id)
+}
+
 /// Where the pipeline cache of this device is kept.
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
-    Some(base.join("victory").join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
+    Some(base.join("victory").join("vkback").join(format!("pipelines-{}.bin", driver_id(props))))
 }
 
 /// Removes the temporary files `save_cache` left when its process was killed mid-save

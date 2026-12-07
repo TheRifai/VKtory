@@ -453,6 +453,26 @@ pub(crate) fn hotkey(vk: u8) {
     tracing::info!(vk = format_args!("{vk:#x}"), status = st, "vkback live: hotkey sent");
 }
 
+/// Whether the title's input is to be held now for the pipelines built ahead (`OP_LIVE_HOLD`, vkback
+/// premake.rs). Asked at each input poll until the unix side says "never again", then never; false
+/// before the live path loaded the library (as `hotkey`).
+pub(crate) fn input_held() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static OVER: AtomicBool = AtomicBool::new(false);
+    if OVER.load(Relaxed) {
+        return false;
+    }
+    let Some(Some(c)) = CLIENT.get() else { return false };
+    let mut call = Call::default();
+    // SAFETY: as in `send`.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_HOLD, (&raw mut call).cast()) };
+    if st != 0 || call.ret == 2 {
+        OVER.store(true, Relaxed);
+        return false;
+    }
+    call.ret == 1
+}
+
 /// Whether the unix side is there (vkback live runs the title's GPU work).
 pub(crate) fn live() -> bool {
     client().is_some()

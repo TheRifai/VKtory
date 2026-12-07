@@ -85,7 +85,7 @@ impl crate::VulkanBackend {
     /// the file still starts the pipelines earlier runs drew with.
     pub fn warm_init(&mut self) {
         self.warm = Some(Warm::default());
-        self.ahead = crate::premake::init();
+        self.ahead = crate::premake::init(crate::pipejob::driver_id(&unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }));
     }
 
     /// Live: the title created pipeline `id` (at the event, before its first use): started early

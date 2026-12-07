@@ -200,6 +200,8 @@ pub struct StartData {
     pub containers: usize,
     /// The pipeline warm-up list (warm.rs): `warm::key_of` each recorded pipeline.
     pub warm: Vec<[u8; 16]>,
+    /// Keys built ahead before by this translator and driver (premake.rs; asked for: `built_for`).
+    pub built: Vec<[u8; 16]>,
     /// Scratch folders of killed runs removed.
     pub swept: usize,
     pub errors: Vec<String>,
@@ -210,12 +212,18 @@ pub struct StartData {
 /// store's container list into memory (`shader::Mem`), the recorded pipelines with their
 /// states, and their keys for the pipeline warm-up list (warm.rs). The renderer takes the result at a present (`Live::store_poll`); until then it treats
 /// every shader as not known yet, which costs a job each and no more.
-pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
+pub fn read_start(tools: &Tools, source: Option<&Path>, built_for: Option<&str>) -> StartData {
     let t0 = Instant::now();
-    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
+    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], built: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
     match tools.preload() {
         Ok(n) => s.interfaces = n,
         Err(e) => s.errors.push(e),
+    }
+    if let Some(driver) = built_for {
+        match shaderdb::with(&tools.db, Kind::Translations, |d| d.built(driver)) {
+            Ok(b) => s.built = b,
+            Err(e) => s.errors.push(e),
+        }
     }
     let Some(source) = source else {
         s.took = t0.elapsed();

@@ -55,6 +55,16 @@ pub fn hotkey(vk: u8) {
     let _ = vk;
 }
 
+/// victory-hle (its input poll thread): whether the title's input is held now, while vkback builds
+/// pipelines ahead at the menu (greenfield/vkback premake.rs, `VKB_BUILD_AHEAD_HOLD`). False without
+/// vkback live.
+pub fn input_held() -> bool {
+    #[cfg(windows)]
+    return vklive::input_held();
+    #[cfg(not(windows))]
+    false
+}
+
 /// victory-hle: the title made its top-level window `hwnd`; vkback presents into it.
 pub fn title_window_made(hwnd: usize) {
     #[cfg(windows)]

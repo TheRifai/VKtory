@@ -348,3 +348,30 @@ fn a_thread_keeps_its_connection() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The built mark (premake.rs): per driver, each key once; a file made before the table existed
+/// gets it at its next opening, and its version stays.
+#[test]
+fn built_marks_per_driver_and_in_older_files() {
+    let d = scratch("built");
+    let path = d.join("tr.sqlite");
+    {
+        // A file as a build before the mark made it: no `built` table.
+        let mut db = Db::open(&path, Kind::Translations).unwrap();
+        db.c.execute_batch("DROP TABLE built;").unwrap();
+        db.write(&[row("a", 16)]).unwrap();
+    }
+    let mut db = Db::open(&path, Kind::Translations).unwrap();
+    db.write(&[
+        Write::Built { key: [1; 16], driver: "1002-7550-aa".into() },
+        Write::Built { key: [1; 16], driver: "1002-7550-aa".into() },
+        Write::Built { key: [2; 16], driver: "1002-7550-bb".into() },
+    ])
+    .unwrap();
+    assert_eq!(db.built("1002-7550-aa").unwrap(), [[1; 16]]);
+    assert_eq!(db.built("1002-7550-bb").unwrap(), [[2; 16]], "another driver: another mark");
+    assert!(db.built("none").unwrap().is_empty());
+    assert_eq!(db.count("shaders").unwrap(), 1, "the older rows stay");
+    assert_eq!(db.c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), VERSION);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -23,10 +23,15 @@
 //! draws (menu, loading screens), [`WORLD_BUDGET`] in the world. Entries whose shaders are still
 //! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present.
 //!
-//! Not here yet (next steps of the plan, `research/builds-deep-synthesis-20261207.md` d.2): the
-//! store's record of every created pipeline with a built mark across runs (today the mark lives
-//! for one run: [`Ahead::built`]), and the input hold itself: [`holding_input`] is the flag
-//! the title's input (victory-hle `gameinput`, PE side) is to read through a unix call.
+//! The built mark: a pipeline let go is marked in the translations database (one per translator
+//! key) with this driver's id (`shaderdb::Write::Built`, `pipejob::driver_id`), and later runs read
+//! the marks at their start (`shaderstore::read_start`) and do not build those again. The hold: the
+//! title's input poll (victory-hle `gameinput`, PE side) asks [`hold_state`] through `OP_LIVE_HOLD`
+//! and sees pads at rest and no keys while it is held.
+//!
+//! Not here (d.2 of `research/builds-deep-synthesis-20261207.md`): a stored list of every created
+//! pipeline, so that the menu hold of a later run also covers the title's second batch (created
+//! after Start); those are built ahead in the world (1 ms a present) in the run that meets them.
 //!
 //! Owner: pipelines build-ahead (M1 item 2). Reason: stages A and B behind a switch until their
 //! gate (cold first run, second run into the boat, stall counts, A/B/B/A city70 + prison + boat).
@@ -82,9 +87,12 @@ pub fn parse(on: Option<&str>, hold: Option<&str>, limit: Option<&str>) -> Resul
 }
 
 /// The live start: the build-ahead state if `VKB_BUILD_AHEAD=1` (a bad value stops the start).
-pub fn init() -> Option<Ahead> {
+pub fn init(driver: String) -> Option<Ahead> {
     let s = parse(crate::envc!("VKB_BUILD_AHEAD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD_S").ok()).unwrap_or_else(|e| panic!("{e}"));
-    s.on.then(|| Ahead::new(s))
+    if !s.hold {
+        HOLD_OVER.store(true, Relaxed);
+    }
+    s.on.then(|| Ahead { driver, ..Ahead::new(s) })
 }
 
 // ---- the book: jobs on the workers, and the choice to let one go (larp `release_if_unasked`) ----
@@ -224,10 +232,23 @@ pub fn released(r: &Result<vk::Pipeline, String>) -> bool {
 // ---- the hold and its counts (takeone `premake.rs`) ----
 
 static HOLDING: AtomicBool = AtomicBool::new(false);
+/// No hold in this run any more (switch off, hold over, or the world showed first).
+static HOLD_OVER: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title's input is to be held now (stage B): set while the menu waits for the builds.
 pub fn holding_input() -> bool {
     HOLDING.load(Relaxed)
+}
+
+/// For the PE side's input poll (`OP_LIVE_HOLD`): 1 held, 0 not now, 2 never again in this run.
+pub fn hold_state() -> u8 {
+    if HOLDING.load(Relaxed) {
+        1
+    } else if HOLD_OVER.load(Relaxed) {
+        2
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +286,11 @@ impl Hold {
 
     pub fn holding(&self) -> bool {
         self.began.is_some() && !self.over
+    }
+
+    /// No hold any more in this run (or none was ever allowed).
+    pub fn over(&self) -> bool {
+        !self.on || self.over
     }
 
     /// At a present: `at_menu` (a frame under [`MENU_DRAWS`]), `left` builds not done (queued,
@@ -330,8 +356,11 @@ pub struct Ahead {
     /// What the title created, until the build is started (the backend's object is made at the
     /// first use: the start puts it in as the warm-up does, `warm_inserted`).
     infos: FxMap<u64, PipelineInfo>,
-    /// Keys built ahead in this run (the built mark; across runs it is to live in the store).
+    /// Keys built ahead by this translator and driver: in this run, and in earlier runs as the
+    /// store's `built` table says (`loaded`). The mark is written when a build is let go.
     built: FxSet<[u8; 16]>,
+    /// `pipejob::driver_id` of this device: part of the mark.
+    pub driver: String,
     pub hold: Hold,
     listed: u64,
     /// Created again with a key built ahead already, and given up (parked too often or failed to start).
@@ -350,6 +379,7 @@ impl Ahead {
             keys: FxMap::default(),
             infos: FxMap::default(),
             built: FxSet::default(),
+            driver: String::new(),
             hold: Hold::new(s.hold, s.hold_limit),
             listed: 0,
             skipped_built: 0,
@@ -371,6 +401,29 @@ impl Ahead {
         self.listed += 1;
     }
 
+    /// Keys earlier runs built (the store's start read): objects queued meanwhile with one of
+    /// them leave the line. How many keys were read.
+    pub fn loaded(&mut self, keys: Vec<[u8; 16]>) -> usize {
+        let n = keys.len();
+        self.built.extend(keys);
+        let (built, keys_of) = (&self.built, &mut self.keys);
+        let mut dropped = vec![];
+        self.todo.retain(|(id, _)| {
+            let marked = keys_of.get(id).is_some_and(|k| built.contains(k));
+            if marked {
+                dropped.push(*id);
+            }
+            !marked
+        });
+        for id in &dropped {
+            self.keys.remove(id);
+            self.infos.remove(id);
+        }
+        self.skipped_built += dropped.len() as u64;
+        self.listed -= dropped.len() as u64;
+        n
+    }
+
     /// The title released object `id`.
     pub fn gone(&mut self, id: u64) {
         self.infos.remove(&id);
@@ -381,11 +434,10 @@ impl Ahead {
         self.book.gone(id);
     }
 
-    /// `id`'s build ahead was let go: its key is built.
-    pub fn released(&mut self, id: u64) {
-        if let Some(k) = self.keys.remove(&id) {
-            self.built.insert(k);
-        }
+    /// `id`'s build ahead was let go: its key is built (the key, if new, for the store's mark).
+    pub fn released(&mut self, id: u64) -> Option<[u8; 16]> {
+        let k = self.keys.remove(&id)?;
+        self.built.insert(k).then_some(k)
     }
 
     /// Parked entries whose present has come go back in line (front).
@@ -478,6 +530,9 @@ impl crate::VulkanBackend {
             }
             HoldStep::Nothing => {}
         }
+        if a.hold.over() {
+            HOLD_OVER.store(true, Relaxed);
+        }
         at_menu && left > 0
     }
 
@@ -489,13 +544,29 @@ impl crate::VulkanBackend {
         }
         if let Some(a) = self.ahead.as_mut() {
             a.book.collected(id, n);
-            a.released(id);
+            if let Some(key) = a.released(id) {
+                // The mark for later runs: on the store's writer thread.
+                let driver = a.driver.clone();
+                if let Err(e) = self.cfg.tools.store(crate::shaderdb::Write::Built { key, driver }) {
+                    self.note("build ahead: mark not stored", || e);
+                }
+            }
         }
         // Not used yet: out again, so that 84,000 descriptions do not stay (made at the first use).
         if self.warm_inserted.remove(&id) {
             self.pipelines.remove(&id);
             self.warm_infos.remove(&id);
         }
+    }
+
+    /// The store's start read asks for the marks of this driver, when building ahead.
+    pub fn ahead_driver(&self) -> Option<String> {
+        self.ahead.as_ref().map(|a| a.driver.clone())
+    }
+
+    /// The start read's marks (`Ahead::loaded`); `None` when not building ahead.
+    pub fn ahead_built(&mut self, keys: Vec<[u8; 16]>) -> Option<usize> {
+        self.ahead.as_mut().map(|a| a.loaded(keys))
     }
 
     /// The 5-second report's build-ahead line, when on.
@@ -691,5 +762,22 @@ mod tests {
         assert_eq!(a.todo.len(), 1);
         a.unpark(40);
         assert_eq!(a.todo.front(), Some(&(5, 2)), "a parked entry goes back in front");
+    }
+
+    /// Keys earlier runs marked leave the line when the start read brings them, and are not
+    /// queued when created later; only a newly built key is handed out for the mark.
+    #[test]
+    fn marks_of_earlier_runs_are_not_built_again() {
+        let mut a = Ahead::new(parse(Some("1"), None, None).unwrap());
+        a.created(1, [1; 16], info());
+        a.created(2, [2; 16], info());
+        assert_eq!(a.loaded(vec![[1; 16], [9; 16]]), 2);
+        assert_eq!(a.todo, [(2, 0)]);
+        assert_eq!((a.listed, a.skipped_built), (1, 1));
+        a.created(3, [9; 16], info());
+        assert_eq!((a.listed, a.skipped_built), (1, 2));
+        assert_eq!(a.released(2), Some([2; 16]), "a new mark");
+        a.created(4, [2; 16], info());
+        assert_eq!(a.released(4), None, "not queued: nothing to mark");
     }
 }

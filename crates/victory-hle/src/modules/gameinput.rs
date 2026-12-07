@@ -391,6 +391,13 @@ fn hotkeys_down(keys: &[KeyState]) -> Vec<u8> {
     (0..12u8).filter(|i| new & 1 << i != 0).map(|i| 0x70 + i).collect()
 }
 
+/// While vkback holds the menu for its pipelines built ahead (`victory_gpu::input_held`): the pads
+/// stay connected and at rest, no key and no mouse button is down (adapted from takeone's
+/// `premake.rs` hold, VIctory-Native e36fd84, GPL-3.0-or-later). F1-F12 still reach vkback's hotkeys.
+fn at_rest(pads: [Option<PadState>; PADS]) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+}
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -451,6 +458,7 @@ impl Hub {
         for vk in hotkeys_down(&keys) {
             victory_gpu::hotkey(vk);
         }
+        let (pads, keys) = if victory_gpu::input_held() { at_rest(pads) } else { (pads, keys) };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         self.deliver(events);
     }
@@ -1531,6 +1539,17 @@ mod tests {
             virtual_key,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_held_menu_sees_pads_at_rest_and_no_keys() {
+        let pressed = PadState { buttons: 0x10, left_trigger: 1.0, left_x: -0.5, ..Default::default() };
+        let mut pads: [Option<PadState>; PADS] = [None; PADS];
+        pads[0] = Some(pressed);
+        let (held, keys) = at_rest(pads);
+        assert_eq!(held[0], Some(PadState::default()), "connected, at rest");
+        assert!(held[1..].iter().all(Option::is_none), "no pad appears");
+        assert!(keys.is_empty());
     }
 
     #[test]
