@@ -178,10 +178,12 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 
 ### Loud-error report at run end (loud-summary.py)
 `greenfield/tools/loud/loud-summary.py <run dir>` writes `<run>/loud.txt`: each loud kind with its hits, first-seen
-time and owner (a docs/TASKS.md heading that quotes the kind's text; open issues too with `GH_TOKEN` and
-`--issues`). A kind printed as UNKNOWN has no owner: open an issue with its text (AGENTS.md "Read the loud errors
-after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUES=1` adds the issue lookup);
-`--strict` exits 3 when a kind has no owner. Matching rules are in the script's docstring.
+time and owner. Owners come from headings in `docs/TASKS.md`, `--owners` files, and, with `--issues`, open
+project issues on git.disroot.org. Use `--issues --repo OWNER/REPO` with `GH_TOKEN` to look up a GitHub
+repository. `tools/play.sh` runs the report when the game exits. Set `LOUD_ISSUES=1` to enable the project
+issue lookup. Search for any UNKNOWN kind before opening an issue with its exact text (AGENTS.md
+"Read the loud errors after every game run"). `--strict` exits 3 when a kind has no known owner.
+Matching rules are in the script's docstring.
 
 ### Thread stacks at set times (VICTORY_STACKS)
 `VICTORY_STACKS=<s>,<s>,...` (victory-loader `stacks.rs`; `VICTORY_STACKS_REGS=1` adds registers) prints every
@@ -280,6 +282,26 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 - **Where:** vkback `desccheck.rs`, `cbpool.rs`, `residency.rs` (cmdpool-fault, cmdpool-2). Learnings cmdpool-fault.md.
 
 ## Translator and fork review
+
+### Installed DXIL probe binding check
+
+The shader-store warm-up and live renderer check the probe's resource bindings before selecting a
+translation database. The live check also applies with `STORE_WARM=0`. Use the reported executable
+path to see which probe the process selected. Set `VKB_DXIL_PROBE` to a probe built from this tree's
+`greenfield/vkback/tools/probe.cpp`. `tools/build-dxil-probe.sh` builds one at the default path and
+replaces the probe there; when older builds on the same machine still use that probe, build the new
+one at its own path instead (the script's `g++` line with another `-o`) and point `VKB_DXIL_PROBE` at it.
+
+Run `"$VKB_DXIL_PROBE" --resource-bindings` for an explicit probe path, or run the default probe at
+`$VKTORY_DATA/vkback/dxil-probe` with that flag. This takes one process invocation, with no shader
+input or GPU work. It prints the resource set followed by the sampled-image, storage-image,
+uniform-texel-buffer, storage-texel-buffer, read-only SSBO, read-write SSBO and uniform-buffer
+bindings. `shader::check_probe_bindings` derives the expected line from the renderer's layout
+constants. With the current layout, the probe prints `0 0 0 1 1 1 1 1`. The check also applies
+to `vk-xlcost`.
+
+The probe binary's hash selects a new translation database after rebuilding. Old databases can
+stay on disk. The check covers the probe's resource binding map. See the [run setup learning](learnings/running-the-game.md).
 
 ### Whole-store DXIL diff between two translator builds (uprev/xl/ab.sh) — standard pre-run check for translator changes
 - **When:** before the first game run of ANY translator change (port or own fix): diff against main's build, read the
