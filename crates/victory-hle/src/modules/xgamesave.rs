@@ -259,18 +259,18 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
 }
 
 /// Reports changed text for a folder once per occurrence; a repeat is quiet.
-fn report_folder_once(path: &Path, text: String, report: impl FnOnce()) {
+fn report_folder_once(path: &Path, latest_text: String, report: impl FnOnce()) {
     static REPORTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let should_report = {
         let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
         match reported.iter_mut().find(|(seen_path, _)| seen_path == path) {
-            Some((_, previous)) if previous == &text => false,
+            Some((_, previous)) if previous == &latest_text => false,
             Some((_, previous)) => {
-                *previous = text.clone();
+                *previous = latest_text.clone();
                 true
             }
             None => {
-                reported.push((path.to_path_buf(), text.clone()));
+                reported.push((path.to_path_buf(), latest_text.clone()));
                 true
             }
         }
@@ -280,7 +280,7 @@ fn report_folder_once(path: &Path, text: String, report: impl FnOnce()) {
         FOLDER_REPORTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((path.to_path_buf(), text));
+            .push((path.to_path_buf(), latest_text));
         report();
     }
 }
@@ -290,9 +290,12 @@ static FOLDER_REPORTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
     let error = error.to_string();
-    let message = format!("{context}, folder {}: {error}", path.display());
-    report_folder_once(path, message, || {
-        tracing::error!(folder = %path.display(), error = %error, "{context}");
+    report_folder_once(path, error.clone(), || {
+        tracing::error!(
+            folder = %path.display(),
+            error = %error,
+            "{context}: could not read game save container"
+        );
     });
 }
 
@@ -1301,7 +1304,6 @@ mod tests {
         let provider = Provider::open(saves.path(), Some("scid")).unwrap();
         let reports = folder_reports(&broken);
         assert_eq!(reports.len(), 1);
-        assert!(reports[0].contains("while listing containers"));
         assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
         assert_eq!(
             read(&provider.container("Good"), None).unwrap(),
@@ -1351,6 +1353,8 @@ mod tests {
             S_OK
         );
         assert!(!BLOB_SEEN.load(Ordering::Relaxed));
+        assert_eq!(folder_reports(&broken).len(), 2);
+        assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
         assert_eq!(folder_reports(&broken).len(), 2);
 
         let update = Update {
