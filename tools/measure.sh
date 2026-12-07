@@ -31,7 +31,8 @@ if (( ${#runs[@]} == 1 )) && [ -f "$VKB_LAT" ]; then
     run=${runs[0]%/}
     mv -- "$VKB_LAT" "$run/lat.txt"
 fi
-if [ "$code" != 0 ] && [ "$code" != 124 ]; then
+# 3: play.sh's warm-key check found a cold run. The report is still made, with the COLD line on top.
+if [ "$code" != 0 ] && [ "$code" != 124 ] && [ "$code" != 3 ]; then
     echo "measure.sh: launch failed (status $code); see $VKTORY_RUNS" >&2
     exit "$code"
 fi
@@ -39,5 +40,18 @@ if [ -z "${run:-}" ] || [ ! -s "$run/lat.txt" ]; then
     echo "measure.sh: no latency trace; see $VKTORY_RUNS" >&2
     exit 1
 fi
-python3 -I "$VKTORY_ROOT/greenfield/tools/frec/frames.py" "$run" 0 "$seconds" \
-    --require-world --no-perf -n 0 | tee "$run/report.txt"
+cold=0
+[ "$code" = 3 ] && grep -aq '^COLD:' "$run/warm-key.txt" 2>/dev/null && cold=1
+if [ "$code" = 3 ] && [ "$cold" = 0 ]; then
+    echo "measure.sh: launch failed (status 3); see $VKTORY_RUNS" >&2
+    exit 3
+fi
+{
+    [ "$cold" = 1 ] && grep -a '^COLD:' "$run/warm-key.txt"
+    python3 -I "$VKTORY_ROOT/greenfield/tools/frec/frames.py" "$run" 0 "$seconds" \
+        --require-world --no-perf -n 0
+} | tee "$run/report.txt"
+if [ "$cold" = 1 ]; then
+    echo "measure.sh: cold run (the warm step filled another translator key, see $run/warm-key.txt)" >&2
+    exit 3
+fi

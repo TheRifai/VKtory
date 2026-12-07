@@ -21,6 +21,8 @@
 #                   shot numbers are logged in <run>/autopress.txt. Events run in the order given, so list
 #                   them by rising time; leave a burst time to finish (about frames/25 s) before the next
 #                   shot event (a request made while one is open is dropped; the log warns).
+# The warm step's translator key and the run's are compared after the run (<run>/warm-key.txt): when they differ
+# the run was cold, a "COLD: warm key X != run key Y" line goes to stderr and the status is 3.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -46,9 +48,12 @@ D=$(mktemp -d -- "$VKTORY_RUNS/$(date +%Y%m%d-%H%M%S)-XXXXXX")
 printf '%s\n' "$VKTORY_CONSOLE" > "$D/console.txt"
 cat "$B/commit.txt" > "$D/build.txt" 2>/dev/null || true
 
-"$(dirname "$0")/store-warm.sh" "$B" > "$D/store-warm.txt" 2>&1 || echo "store warm failed (see $D/store-warm.txt); the run translates on its own"
-
 # The switches a run needs. Paths must be absolute: the title runs with another working directory.
+# All of them, EXTRA_ENV included, are exported before the warm step: store-warm.sh and vk-store take the
+# translator (VKB_TRANSLATE_DIR), the dxil-probe (VKB_DXIL_PROBE), the store (VKB_SHADER_STORE, VKB_LIVE_CACHE)
+# and every VICTORY_* switch the translator reads (VICTORY_SHADER_LOOP_LIMIT and the rest: `translate-dir
+# --fingerprint`) from this environment, and all of them key the translations (vkback shader.rs `cache_folder`):
+# a switch exported after the warm step makes the warm step fill another key than the run reads.
 export VICTORY_UMEM_SO=$B/libvkback_unix.so
 export VKB_TRANSLATE_DIR=$B/translate-dir
 export VKB_DXIL_PROBE=${VKB_DXIL_PROBE:-$VKTORY_DATA/vkback/dxil-probe}
@@ -59,6 +64,48 @@ export VICTORY_KEYS_FILE="Z:${D//\//\\}\\keys.txt"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ENV:-}" ] && export $EXTRA_ENV
 need "$VKB_DXIL_PROBE" "dxil-probe (tools/build-dxil-probe.sh)"
+
+# Without Vulkan layers: vk-store makes a Vulkan instance to read the device (the key's host part), and a
+# validation layer set for the run would write into the run's validation log. Layers are not in the key.
+env -u VK_INSTANCE_LAYERS -u VK_LOADER_LAYERS_ENABLE "$(dirname "$0")/store-warm.sh" "$B" > "$D/store-warm.txt" 2>&1 || echo "store warm failed (see $D/store-warm.txt); the run translates on its own"
+# "N stale of M": of the M wanted shaders that have a container, N were not in the key's database yet and the
+# warm step translated them (or found them untranslatable). 0 stale = the run starts warm.
+warm_stale() {
+    local l wanted none cached
+    l=$(grep -a '^vk-store warm:' "$D/store-warm.txt" 2>/dev/null | head -1) || true
+    wanted=$(grep -oE '^vk-store warm: [0-9]+ shaders wanted' <<< "$l" | grep -oE '[0-9]+') || true
+    none=$(grep -oE '[0-9]+ without a container' <<< "$l" | grep -oE '^[0-9]+') || true
+    cached=$(grep -oE '[0-9]+ already translated' <<< "$l" | grep -oE '^[0-9]+') || true
+    if [ -n "$wanted" ] && [ -n "$none" ] && [ -n "$cached" ]; then
+        echo "store warm: $((wanted - none - cached)) stale of $((wanted - none)) ($(grep -aoE 'tr-[0-9a-f]{16}' <<< "$l" | head -1))"
+    else
+        echo "store warm: stale count unknown (no 'vk-store warm:' line in $D/store-warm.txt)"
+    fi
+}
+[ "${STORE_WARM:-1}" = 0 ] || warm_stale | tee -a "$D/store-warm.txt"
+
+# warm_key_check: the translator key the warm step filled (store-warm.txt) against the one the run read (vk.log:
+# "shader cache tr-<key>"). The run's key is computed inside the renderer, on the run's device and environment,
+# so the two are compared after the run. Written to <run>/warm-key.txt; a key that differs is a cold run (every
+# shader translated during play): "COLD: ..." on stderr and in that file, and play.sh exits 3.
+warm_key_check() {
+    local f=$D/warm-key.txt warm run
+    warm=$(grep -a '^vk-store warm:' "$D/store-warm.txt" 2>/dev/null | grep -aoE 'tr-[0-9a-f]{16}' | head -1 || true)
+    run=$(grep -aoE 'shader cache tr-[0-9a-f]{16}' "$D/vk.log" 2>/dev/null | head -1 | sed 's/^shader cache //' || true)
+    if [ "${STORE_WARM:-1}" = 0 ]; then
+        echo "warm key: none (STORE_WARM=0); run key ${run:-not in vk.log}" > "$f"
+    elif [ -z "$warm" ]; then
+        echo "warm key: none (the warm step failed, see store-warm.txt); run key ${run:-not in vk.log}" > "$f"
+    elif [ -z "$run" ]; then
+        echo "warm key $warm; run key not in vk.log (the renderer did not start?)" > "$f"
+    elif [ "$warm" = "$run" ]; then
+        echo "warm key $warm = run key $run" > "$f"
+    else
+        echo "COLD: warm key $warm != run key $run (the warm step and the run had different translator switches: the run did not read what the warm step translated, and translated during play what no earlier run had put under $run)" | tee "$f" >&2
+        return 1
+    fi
+    cat "$f"
+}
 
 autopress() {
     local L=$D/log.txt K=$D/keys.txt
@@ -149,4 +196,6 @@ fi
 # Loud errors (AGENTS.md rule 9) of this run, each with its owner (a docs/TASKS.md item, or an open issue when
 # GH_TOKEN is set and LOUD_ISSUES=1): <run>/loud.txt. A kind printed as UNKNOWN has no owner: open an issue.
 python3 -I "$VKTORY_ROOT/greenfield/tools/loud/loud-summary.py" "$D" ${LOUD_ISSUES:+--issues} || true
+# A cold run fails loudly (status 3) even when the title ran its time: its frame times are not a warm run's.
+if ! warm_key_check && { [ "$rc" = 0 ] || [ "$rc" = 124 ]; }; then rc=3; fi
 exit "$rc"

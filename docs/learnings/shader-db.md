@@ -141,6 +141,12 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   renderer thread existed. The rerun (d4) passed.
 - **A child test process's first line** comes after libtest's `test <name> ... ` on the same line (with
   `--nocapture`): match with `contains`, not at the line's start.
+- **The warm step must see every switch the run sees** (2026-12-04, T10-A): the key comes from the environment
+  of the process that computes it (`cache_folder` runs `translate-dir --fingerprint` there). play.sh ran
+  `store-warm.sh` before it exported `EXTRA_ENV`, so a run whose `EXTRA_ENV` named its own dxil-probe warmed
+  `tr-309e8bb5cf0d9306` and read `tr-e3d4e7b017d81a15`: 3,844 shaders translated during play, and nothing in the
+  logs said the run was cold. How to spot it: `<run>/warm-key.txt` (play.sh compares the two keys after the run,
+  `COLD:` on a mismatch) and the `N stale of M` line at the end of `<run>/store-warm.txt`.
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 

@@ -372,7 +372,22 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   integration tests pass.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` *(to complete: question + command)*.
+- `vk-scopetest`: on-card memory-scope probe (known-wrong).
+
+### Shader store warm step and warm key (vk-store, store-warm.sh, play.sh)
+- **Answers:** whether a run started with every recorded shader already translated under the translator key it
+  reads ("warm"), or translated during play ("cold").
+- **Run:** `tools/play.sh` runs `tools/store-warm.sh` (`vk-store warm`) itself, after exporting every switch of
+  the run (`EXTRA_ENV` included): the warm step and the run compute the same key (`shader::cache_folder`).
+  `<run>/store-warm.txt` ends with `store warm: N stale of M (tr-<key>)`: of the M wanted shaders that have a
+  container, N were not in the key's database before this warm step. After the run `<run>/warm-key.txt` compares
+  the warm step's key with the one in vk.log (`shader cache tr-<key>`); on a mismatch play.sh prints
+  `COLD: warm key X != run key Y` and exits 3 (measure.sh still writes the report, with the COLD line on top).
+  By hand: `VKB_DXIL_PROBE=<probe> tools/store-warm.sh <bin dir>`.
+- **Where:** `greenfield/vkback/src/bin/vk-store.rs`, `tools/store-warm.sh`, `tools/play.sh` (`warm_stale`,
+  `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
+- **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
+  step runs without Vulkan layers (`VK_INSTANCE_LAYERS` unset); layers are not part of the key.
 
 ### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
 - **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding

@@ -11,7 +11,7 @@ B=$(realpath -m "${1:-$VKTORY_BIN}")
 [ "${STORE_WARM:-1}" = 0 ] && { echo "store warm skipped (STORE_WARM=0)"; exit 0; }
 need "$B/vk-store" "vk-store (tools/build.sh)"
 need "$B/translate-dir" "translate-dir (tools/build.sh)"
-export VKB_TRANSLATE_DIR=$B/translate-dir
+export VKB_TRANSLATE_DIR=${VKB_TRANSLATE_DIR:-$B/translate-dir}
 export VKB_DXIL_PROBE=${VKB_DXIL_PROBE:-$VKTORY_DATA/vkback/dxil-probe}
 need "$VKB_DXIL_PROBE" "dxil-probe (tools/build-dxil-probe.sh)"
 export VICTORY_SHADER_LOOP_LIMIT=${VICTORY_SHADER_LOOP_LIMIT:-4096}
