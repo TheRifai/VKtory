@@ -357,6 +357,8 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   `tools/proton-run.sh <dir>/victory_hle-*.exe` (and the `tests/*-*.exe` binaries) from there.
   Without `DISPLAY` and `WAYLAND_DISPLAY`, proton-run.sh runs Wine in `gamescope --backend headless` (Wine
   otherwise waits forever at its first window-system call) and passes the test exe's exit status through.
+  The headless window is 3840x2160 (`VKTORY_HEADLESS_SIZE=WxH` changes it; gamescope's own default, 1280x720,
+  scaled every scripted run's shots down from 2026-12-05 to 2026-12-07).
 - **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under
   wine (it needs a real NTFS temp folder); 2026-12-01: 169 passed, that 1 failed, 2 ignored, the three
   integration tests pass.
