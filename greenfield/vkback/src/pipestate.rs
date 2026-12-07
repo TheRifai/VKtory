@@ -8,6 +8,7 @@
 use ash::vk;
 use frame::gfx::{GraphicsState, GraphicsStateError};
 
+#[track_caller]
 pub(crate) fn report_invalid_graphics(error: GraphicsStateError, source: impl FnOnce() -> String) {
     match error {
         GraphicsStateError::RenderTargetCount(count) => {

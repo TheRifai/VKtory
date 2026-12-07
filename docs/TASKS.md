@@ -679,9 +679,10 @@ to translate or compile new shaders are exempt and reported separately.
 - **Goal:** a title value outside D3D12's set fails loudly (rule 32) instead of becoming a default.
 - **Done (#82):** unknown blend factor, blend op, sampler address mode and copy footprint format now count a rule-32
   error (D3D12's ADD and CLAMP are explicit arms).
-- **Known (left):** `pipestate.rs` clamps the render-target count to 8 silently (`pipejob.rs` indexes past it; use
-  `beyond_d3d12` where the description is decoded). The extra words of the ListResetX, CopyResourceX and
-  CopyTextureRegionX records are ignored (`live.rs`, "not decoded yet"): decode them or show they carry nothing.
+- **Done (disroot #75):** a graphics description that names more than 8 render targets is refused where it is
+  decoded (`frame/src/gfx.rs`, reported through `beyond_d3d12`); the count clamps in vkback are gone.
+- **Known (left):** the extra words of the ListResetX, CopyResourceX and CopyTextureRegionX records are ignored
+  (`live.rs`, "not decoded yet"): decode them or show they carry nothing.
 - **Start:** the sites above.
 
 ### CopyResource onto itself
