@@ -170,6 +170,56 @@ fi
                 self.assertLess(result.stdout.index("key 'first'"), result.stdout.index("key 'second'"))
                 self.assertLess(result.stdout.index("key 'second'"), result.stdout.index("burst of 1"))
 
+    def test_equal_times_pass_preflight_in_direct_and_locked_shells(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                shell = f"""set -euo pipefail
+{shell_functions()}
+run() {{ :; }}
+autopress() {{ :; }}
+run_with_save() {{ :; }}
+export WORLD_AT='40:key:first;40:key:second'
+if [ {mode} = 0 ]; then
+    world_at check
+else
+{locked_exports()}
+    bash -c 'set -euo pipefail; world_at check'
+fi
+"""
+                result = subprocess.run(
+                    ["bash", "-c", shell], cwd=ROOT, text=True, capture_output=True,
+                    env={**os.environ, "AUTOPRESS": "1"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_run_rechecks_full_list_before_dispatch(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                run_dir = pathlib.Path(temp) / "run"
+                run_dir.mkdir()
+                shell = f"""set -euo pipefail
+{shell_functions()}
+run() {{ :; }}
+autopress() {{ :; }}
+run_with_save() {{ :; }}
+export D WORLD_AT='2:shot;2:key:ok'
+world_at check
+WORLD_AT='2:shot;1:key:late'
+if [ {mode} = 0 ]; then
+    world_at
+else
+{locked_exports()}
+    bash -c 'set -euo pipefail; world_at'
+fi
+"""
+                result = subprocess.run(
+                    ["bash", "-c", shell], cwd=ROOT, text=True, capture_output=True,
+                    env={**os.environ, "D": str(run_dir), "AUTOPRESS": "1"},
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("time went back", result.stderr)
+                self.assertFalse((run_dir / "shot.req").exists())
+
     def test_stop_timer_with_unset_pid_is_a_noop(self):
         shell = f"""set -euo pipefail
 {shell_functions()}

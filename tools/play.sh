@@ -19,7 +19,8 @@
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events at the same second run in the
-#                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to finish
+#                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to
+#                   finish
 #                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
 #                   A shot while another is open is skipped with a warning.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
@@ -49,6 +50,9 @@ world_at() {
     local t0 left shots=0 event_count=0
     local -a events
     case $mode in check|run) ;; *) echo "world_at: internal mode '$mode'" >&2; return 2 ;; esac
+    if [ "$mode" = run ]; then
+        world_at check || return $?
+    fi
     [ -n "${WORLD_AT:-}" ] || return 0
     if [ "${AUTOPRESS:-1}" != 1 ]; then
         echo "world_at: WORLD_AT requires AUTOPRESS=1" >&2
@@ -88,7 +92,7 @@ world_at() {
         last=$n_value
         if [ "$mode" = run ]; then
             left=$((t0 + n_value - $(date +%s)))
-            [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events at the same second run in the order given)"
+            [ "$left" -lt -1 ] && echo "world_at: '$ev' runs $((-left)) s late (events run in the order given)"
             [ "$left" -gt 0 ] && sleep_world_at "$left"
             grep -aq 'EXIT [0-9]' "$D/log.txt" 2>/dev/null && { echo "world_at: the run ended before +$n s"; return 0; }
         fi
@@ -103,15 +107,23 @@ world_at() {
                     echo "world_at: +$n s key '$arg' at $(date +%T)"
                 fi
                 ;;
-            burst)
-                if [[ ! $arg =~ ^[0-9]+$ ]]; then
-                    echo "world_at: '$ev' needs a positive frame count" >&2
-                    return 2
-                fi
-                frames=$((10#$arg))
-                if (( frames == 0 )); then
-                    echo "world_at: '$ev' needs a positive frame count" >&2
-                    return 2
+            burst|shot)
+                if [ "$kind" = shot ]; then
+                    if (( has_arg )); then
+                        echo "world_at: '$ev' does not take an argument" >&2
+                        return 2
+                    fi
+                    frames=1
+                else
+                    if [[ ! $arg =~ ^[0-9]+$ ]]; then
+                        echo "world_at: '$ev' needs a positive frame count" >&2
+                        return 2
+                    fi
+                    frames=$((10#$arg))
+                    if (( frames == 0 )); then
+                        echo "world_at: '$ev' needs a positive frame count" >&2
+                        return 2
+                    fi
                 fi
                 if [ "$mode" = run ]; then
                     if [ -e "$D/shot.req" ]; then
@@ -119,22 +131,6 @@ world_at() {
                         continue
                     fi
                     # Write whole, then rename: vkback reads a .req it finds empty as one frame.
-                    printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
-                    echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
-                    shots=$((shots + frames))
-                fi
-                ;;
-            shot)
-                if (( has_arg )); then
-                    echo "world_at: '$ev' does not take an argument" >&2
-                    return 2
-                fi
-                if [ "$mode" = run ]; then
-                    frames=1
-                    if [ -e "$D/shot.req" ]; then
-                        echo "world_at: WARNING a shot request is still open; '$ev' was skipped"
-                        continue
-                    fi
                     printf '%s\n' "$frames" > "$D/shot.req.tmp" && mv -f "$D/shot.req.tmp" "$D/shot.req"
                     echo "world_at: +$n s burst of $frames at $(date +%T): shot-$((shots + 1))..shot-$((shots + frames)).ppm if every frame came (vk.log 'vkback shot K' lines say)"
                     shots=$((shots + frames))
