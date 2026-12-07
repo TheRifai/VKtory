@@ -19,8 +19,7 @@
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
 #                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events at the same second run in the
-#                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to
-#                   finish
+#                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to finish
 #                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
 #                   A shot while another is open is skipped with a warning.
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
