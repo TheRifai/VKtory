@@ -10,8 +10,18 @@
 //! `~/.cache/victory/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
 //! belongs to this device and driver and ignores it otherwise.
 use ash::vk;
+use frame::objects::PipelineInfo;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Refuse an unreadable graphics description before translating or building a layout.
+pub(crate) fn build_info(info: Option<&PipelineInfo>) -> Result<&PipelineInfo, &'static str> {
+    let info = info.ok_or("pipeline object unknown")?;
+    if info.graphics_bad {
+        return Err("invalid graphics pipeline state");
+    }
+    Ok(info)
+}
 
 /// The graphics part of a job.
 pub struct Gfx {
@@ -290,17 +300,6 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
-/// The render targets a pipeline description names, bounded to D3D12's 8 (rt_formats/blend are
-/// fixed arrays of 8). A description with more fails loudly (rule 32, listrec::beyond_d3d12), the
-/// same way the Call::Targets list decode reports it (live.rs); the first 8 are used, as D3D12 would
-/// refuse the description outright. For rt_count <= 8 this is rt_count, exactly as before.
-fn rt_span(count: u32) -> usize {
-    if count as usize > 8 {
-        crate::listrec::beyond_d3d12("more than D3D12's 8 render targets", || format!("vkback: {count} in the pipeline description; the first 8 used"));
-    }
-    (count as usize).min(8)
-}
-
 fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
@@ -399,7 +398,7 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     // Dual-source blending writes render target 0 only: vkd3d-proton zeroes the other targets' blend
     // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (dualsrc.rs).
     let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
-    for i in 0..rt_span(g.rt_count) {
+    for i in 0..g.rt_count as usize {
         let f = fmt::dxgi(g.rt_formats[i], false).map_or_else(
             || {
                 if g.rt_formats[i] != 0 {
@@ -681,16 +680,14 @@ mod tests {
         assert!(s.contains("victory/vkback/pipelines-1002-7550-ab00"), "{s}");
     }
 
-    /// A pipeline description's render target count is bounded to D3D12's 8: <= 8 unchanged, and
-    /// more does not index the fixed [_; 8] arrays out of bounds (it reports loudly, rule 32).
     #[test]
-    fn rt_count_past_d3d12s_8_is_bounded_and_reported() {
-        use super::rt_span;
-        assert_eq!(rt_span(0), 0);
-        assert_eq!(rt_span(3), 3);
-        assert_eq!(rt_span(8), 8, "D3D12's maximum is kept as is");
-        assert_eq!(rt_span(9), 8, "one past the limit is bounded, not panicking");
-        assert_eq!(rt_span(u32::MAX), 8);
+    fn unreadable_graphics_state_cannot_enter_pipeline_building() {
+        use super::{PipelineInfo, build_info};
+
+        let mut info = PipelineInfo { shaders: vec![], graphics: None, graphics_bad: true };
+        assert_eq!(build_info(Some(&info)).unwrap_err(), "invalid graphics pipeline state");
+        info.graphics_bad = false;
+        assert!(build_info(Some(&info)).is_ok(), "pipelines without a graphics blob still work");
     }
 
     #[test]

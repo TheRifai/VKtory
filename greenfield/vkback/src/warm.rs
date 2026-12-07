@@ -101,6 +101,9 @@ impl crate::VulkanBackend {
 
 /// The key of a pipeline: its shaders (stage and container hash) and graphics state.
 pub fn key(info: &PipelineInfo, shaders: &[(String, String)]) -> Option<[u8; 16]> {
+    if info.graphics_bad {
+        return None;
+    }
     let mut stages = Vec::with_capacity(info.shaders.len());
     for (stage, idx) in &info.shaders {
         stages.push((stage.as_str(), shaders.get(*idx as usize)?.1.as_str()));
@@ -156,5 +159,6 @@ mod tests {
         assert_eq!(key(&info, &shaders), Some(key_of(recorded.iter().map(|(st, h)| (*st, h.as_str())), None)));
         assert_ne!(key(&info, &shaders), Some(key_of(recorded.iter().rev().map(|(st, h)| (*st, h.as_str())), None)));
         assert_eq!(key(&PipelineInfo { shaders: vec![("vertex".into(), 7)], graphics: None, graphics_bad: false }, &shaders), None);
+        assert_eq!(key(&PipelineInfo { graphics_bad: true, ..info }, &shaders), None);
     }
 }
