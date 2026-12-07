@@ -993,9 +993,8 @@ mod tests {
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
 
-        // On this machine the real lookup passes in the default test profile
-        // and returns module offsets in the diagnostic profile. The profile-level
-        // cause (debug info, inlining, or dbghelp behavior) is not established.
+        // Seen with Proton Experimental 1795610945: names in the default test profile, module offsets with
+        // --profile diag; the cause within that profile is not established (#47).
         let mut resolved_names = Names::new();
         let resolved_site = resolved_names.site(stack);
         assert!(
