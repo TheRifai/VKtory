@@ -61,6 +61,10 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - **Where:** greenfield/tools/isa-disasm (victory-shader's gfx10 decoder + SP3 text), greenfield/jar.
 - **Cost:** seconds. **Limits:** the ISA is pre-export-patch (`ExportPatch` lines say what the driver patches in).
 
+### Why frames were not shown (present.rs)
+- vk.log, after each `vkback live:` line: `present skips so far: previous present queued N, previous blit not done N,
+  no free image N, minimised N, swapchain out of date N` (title frames, counted since the start).
+
 ### F9 mark while playing (hotkey.rs, f9cap)
 - **Answers:** "when exactly did I see that glitch, and what did the frame look like?" One key, in every play run,
   no aiming: a log line with the wall clock and the title present number, the frame as shown, and a RenderDoc
