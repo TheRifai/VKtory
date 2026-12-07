@@ -522,6 +522,21 @@ to translate or compile new shaders are exempt and reported separately.
 - **Start:** `docs/learnings/parity.md` ("Ranked gaps"), `greenfield/vkback/src/pipestate.rs`,
   `greenfield/vkback/src/viewdesc.rs`.
 
+### Past-heap view indices in RaytracingResolve (open lead, 2026-12-07)
+- **Goal:** know why compute shaders index views past the heap, and make sure none of them reads a real table out of range.
+- **Known:** with VICTORY_VIEW_PAST_COUNT=1 the counting compute shaders are all `CS_RaytracingResolve*`. Most indices
+  are the title's "no view" value 2^27 - 1. The odd highs 3,077,920 and 4,331,744 (shaders 4e69dc87, 203f78ef) are
+  running maxima of one dword (dword 3) of a 116-byte material record: most likely a stale lane outside EXEC (the count
+  includes those lanes), not a table in a second heap. They read the reserve slot's null, so nothing waits on it.
+  With graphics stages counted too, one shader (3fa1fda3, `CS_RaytracingResolve_b1139868`) gives image index
+  1,651,257 in five of nine city runs, 103 to 232 times a run, the same value every time. Before the reserve clamp
+  that index read buffer descriptors as an image (the city TCP fault's path). A value that repeats is not noise:
+  find its site first. Shader 29be03cc (`CS_RaytracingResolve_dcbebc34`) gives buffer-family indices from 79M to
+  2^27 - 1.
+- **Start:** one diag run that logs, for the first 64 hits, the site kind (table or fetched), the record number, the
+  EXEC bit and `cbv_heap_start`, plus the heap list at creation. A hit at a table site is a real bug: `set_heaps` falls
+  back to start 0 without a word.
+
 ### Descriptor heap as one array, not seven typed ones
 - **Goal:** the title's descriptor heap maps to Vulkan the way the console has it: one array whose slots hold any
   kind of view, within the device's `maxPerStageResources` (8,388,606).

@@ -173,3 +173,24 @@ fn a_wide_scalar_load_shares_one_view() {
     let on = lowered(&body);
     assert_eq!((on.memory_lookups, on.memory_shared), (2, 1));
 }
+
+/// The views over title memory and the past-the-window count sit at the host's own slots past the
+/// heap's reserve slot: with vkback's heap limit set, their handles are not clamped (the clamp would
+/// send every one of them to the reserve, PR #1 on disroot), while the table's UAV, a title view, is.
+#[test]
+fn views_over_title_memory_are_not_clamped() {
+    let limit = super::VKBACK_HEAP_SLOTS;
+    super::shader::VIEW_LIMIT_HERE.set(Some(limit));
+    let on = lowered(&node());
+    super::shader::VIEW_LIMIT_HERE.set(None);
+    assert_eq!(on.memory_lookups, 3);
+    // The table's UAV (its handles; the store is made again past the lookups' blocks) clamps to the reserve.
+    assert!(on.view_clamps.contains(&Some(limit)), "{:?}", on.view_clamps);
+    assert!(on.view_clamps.iter().all(|c| c.is_none() || *c == Some(limit)), "no other clamp: {:?}", on.view_clamps);
+    let bounded = on.view_clamps.iter().filter(|c| c.is_none()).count();
+    assert!(bounded >= 2 * on.memory_lookups as usize, "each lookup's view and count handle are bounded: {:?}", on.view_clamps);
+    // Without a heap limit nothing is clamped and nothing is counted.
+    let off = lowered(&node());
+    assert!(off.view_clamps.iter().all(Option::is_none));
+    assert_eq!(off.views_counted, 0);
+}

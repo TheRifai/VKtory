@@ -212,8 +212,8 @@ impl Live {
         for l in self.be.clamp_reports() {
             (self.log)(&l);
         }
-        // Title memory reached by address past the title window, per shader (rule 32).
-        if let Some(l) = self.be.past_report(self.stats.presents) {
+        // Title memory reached by address past the title window, and view indices past the heap, per shader (rule 32).
+        for l in self.be.past_reports(self.stats.presents) {
             (self.log)(&l);
         }
         // umem's zero dummy (the holes of the always-bound title windows) still all zeros (rule 32).

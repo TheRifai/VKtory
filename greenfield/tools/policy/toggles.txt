@@ -62,6 +62,7 @@ VICTORY_STACKS debug
 VICTORY_STACKS_REGS tune
 VICTORY_TEST_TITLES test
 VICTORY_TRANSLATE_ONLY test
+VICTORY_VIEW_PAST_COUNT ab 1 = translated compute programs count view indices past the heap (victory-shader shader.rs view_past_count_on; vkback pastcount.rs reports them); off by default, issue 17
 VICTORY_WARM_SECONDS test
 VICTORY_WARP test
 VICTORY_WATCH test

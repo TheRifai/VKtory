@@ -16,7 +16,7 @@ Agent flatimpl, branch greenfield/flatimpl (worktree <checkout>). Design: flatva
   change, 50 of them wanted by the game, 0 failures; card tests 337/337).
 - **An access past the window is counted, not silent** (rule 5/32): `Lower::memory` adds a guarded branch that bumps
   dword 0 of a small buffer at slot `base + 65` and stores the address in dwords 1-2; vkback reports new counts at
-  each present through `umem::loud::fail` (`flatviews.rs past_report`). Lanes a caller sends past the window on purpose
+  each present through `umem::loud::fail` (`pastcount.rs past_reports`). Lanes a caller sends past the window on purpose
   (the builder's range checks, `VICTORY_BVH_BOUNDS`) are left out through the guard. This replaces the u253 notes'
   loudness; holes inside the window stay the memory timeline's (memory-timeline.md).
 - **umem has only the windowed mode** (5b68acdb6): `Config::sparse_bias` and the per-chunk mode are gone; the bias
