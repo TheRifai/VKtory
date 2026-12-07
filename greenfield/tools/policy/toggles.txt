@@ -176,7 +176,7 @@ VICTORY_UMEM_SO                          path   unix library .so path (vklive.rs
 VICTORY_UPLOAD_LOW                       gpu
 VICTORY_VIEW_GUARD                       gpu
 VICTORY_VIEW_INLINE                      gpu
-VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; spread.rs)
+VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; switch.rs)
 VICTORY_VKBACK_DEDUPE                    gpu
 VICTORY_VKBACK_FENCE_LOG                 gpu
 VICTORY_WAVE_WIDE                        gpu

@@ -4,7 +4,8 @@
 //! default.
 
 use std::env::VarError;
-pub(crate) use victory_core::env::{Switch, SwitchCheck};
+pub(crate) use victory_core::env::Switch;
+use victory_core::env::SwitchCheck;
 use victory_core::env::validate_switches as validate_switch_list;
 
 // Common switch parsing and validation are implemented in victory-core; this
@@ -38,6 +39,7 @@ pub(crate) fn parse_auto_or_range(
 }
 
 fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> Result<(), String> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut switches: Vec<&dyn SwitchCheck> = vec![
         &crate::modules::dsp::GAIN_SWITCH,
         &crate::modules::gameinput::HOST_PADS,
@@ -68,9 +70,9 @@ fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> 
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
-/// Validates and caches every parsed `victory-hle` environment switch eagerly
-/// at startup (AGENTS.md rule 2), before the title is loaded or worker threads
-/// and the unix library are started.
+/// Validates and caches every parsed `victory-hle` and `victory-gpu` environment
+/// switch, plus the UMEM library path, before loading the title or starting
+/// worker threads (AGENTS.md rule 2).
 pub fn validate_switches() -> Result<(), String> {
     run_validation(None)
 }

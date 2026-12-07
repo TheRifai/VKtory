@@ -4,10 +4,13 @@ use std::env::VarError;
 #[cfg(windows)]
 use victory_core::env::{Switch, SwitchCheck, validate_switches as validate_switch_list};
 
+#[cfg(any(windows, test))]
 const VIEW_THREADS_ENV: &str = "VICTORY_VIEW_THREADS";
 // 16 is the earlier clamp's limit; nothing above it has been measured, so raise it only with a measurement.
+#[cfg(any(windows, test))]
 const MAX_VIEW_THREADS: usize = 16;
 
+#[cfg(any(windows, test))]
 fn parse_view_threads(s: &str) -> Result<usize, String> {
     s.parse::<usize>()
         .ok()
