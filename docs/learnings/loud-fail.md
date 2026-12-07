@@ -18,6 +18,21 @@
   flags 0 and the layout exact (CopyTextureRegionX records 124 bytes, nothing left over). The list stage now reports a
   nonzero value or another layout as a rule-32 error (`liststage.rs` `check_x_flags`); the boat and prison scenes
   and the Series S version are not measured yet.
+- **CopyResourceX flags 0x10 (issue #77, 2026-12-07):** in the owner's prison play session (T95-owner-play-prison,
+  build f9c04b3) every CopyResourceX with flags 0x10 was followed by "CopyResource onto itself" on the same id, and the
+  two running totals were equal in all eight stats windows that list them (57, 63, 119, 142, 168, 224, 259, 264). The
+  resource was the 2560x1440 `D32_SFLOAT_S8_UINT` depth buffer (with an R32_SFLOAT colour twin), once a frame, in
+  bursts of ~56-63 frames; the first burst came as the opening prison cutscene handed control to the player (~112 s).
+  Marvo's House/boat session (issue #77, build e56cde2): 40 hits, all CopyResourceX 0x10. The recorder passes the
+  title's word through untouched. A copy with one resource on both sides moves no texel; the most likely console
+  meaning is an in-place rebuild of the depth buffer's hidden metadata (Hi-Z) after compute wrote depth, which on
+  Vulkan the driver keeps itself. The bit's name is not public. So exactly this shape (0x10, source = destination, a
+  depth resource) is accepted as the note "depth copied onto itself with console flag 0x10: metadata rebuild in place,
+  nothing to copy" (`vkback/src/copyx.rs`); every other nonzero CopyResourceX value stays the rule-32 error, now with
+  both resources' size and format. The list stage forwards a CopyResourceX to its list only when its flags are nonzero
+  (flags 0 cost nothing); live.rs pairs it with the plain call after it ("console X call not followed by its plain
+  call" if not). The Vulkan calls are unchanged (the self-copy was skipped before too). *Rule:* accept a console value
+  only in the shape the evidence shows, never the bit in general.
 - `frame::rd::u32_at`/`u64_at` returned 0 past the end of a title struct with no trace; every offset decoder inherited it.
   Now a rule-32 error ("title struct field read past its end").
 - vkback's console sampler decode mirrors victory-gpu sampler.rs (address modes 1..=5 as D3D12's enum, anisotropy

@@ -46,7 +46,10 @@ pub enum Call<'a> {
     CopyTextureRegion { dst: Option<TexLoc>, x: u32, y: u32, z: u32, src: Option<TexLoc>, src_box: Option<Box3> },
     CopyTextureRegionX { flags: u32 },
     CopyResource { dst: Obj, src: Obj },
-    CopyResourceX { flags: u32 },
+    /// The console copy (victory-gpu list.rs `copy_resource_x`): its plain CopyResource comes next with
+    /// the same `dst` and `src`; `flags` is the title's word, passed through (issue #77: 0x10 on a depth
+    /// buffer copied onto itself).
+    CopyResourceX { dst: Obj, src: Obj, flags: u32 },
     Resolve { dst: Obj, dst_sub: u32, src: Obj, src_sub: u32, format: u32 },
     Topology(u32),
     Viewports(Vec<Viewport>),
@@ -207,10 +210,7 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let _plain = (a.u64(), a.u64());
             Call::ListResetX { flags: a.u32() }
         }
-        CopyResourceX => {
-            let _plain = (a.u64(), a.u64());
-            Call::CopyResourceX { flags: a.u32() }
-        }
+        CopyResourceX => Call::CopyResourceX { dst: a.u64(), src: a.u64(), flags: a.u32() },
         CopyTextureRegionX => {
             let _plain = (a.bytes(), a.u32(), a.u32(), a.u32(), a.bytes(), a.bytes());
             Call::CopyTextureRegionX { flags: a.u32() }
@@ -542,9 +542,13 @@ mod pipeline_builder_tests {
         let rec = [pair.clone(), le32(5)].concat();
         let r = decode_call(Entry::ListResetX as u16, 0, &rec).unwrap();
         assert_eq!((r.call, r.leftover), (Call::ListResetX { flags: 5 }, 0));
-        let rec = [pair, le32(0)].concat();
+        let rec = [pair.clone(), le32(0)].concat();
         let r = decode_call(Entry::CopyResourceX as u16, 0, &rec).unwrap();
-        assert_eq!((r.call, r.leftover), (Call::CopyResourceX { flags: 0 }, 0));
+        assert_eq!((r.call, r.leftover), (Call::CopyResourceX { dst: 0x11, src: 0x22, flags: 0 }, 0));
+        // Issue #77's case: a resource onto itself with the console's 0x10.
+        let same: Vec<u8> = [0x5705_31a0u64.to_le_bytes(), 0x5705_31a0u64.to_le_bytes()].concat();
+        let r = decode_call(Entry::CopyResourceX as u16, 0, &[same, le32(0x10)].concat()).unwrap();
+        assert_eq!((r.call, r.leftover), (Call::CopyResourceX { dst: 0x5705_31a0, src: 0x5705_31a0, flags: 0x10 }, 0));
         // Pointer arguments: a length, then the bytes (`Bytes::of`).
         let loc = [le32(4), vec![0; 4]].concat();
         let rec = [loc.clone(), le32(1), le32(2), le32(3), loc, le32(24), vec![0; 24], le32(7)].concat();

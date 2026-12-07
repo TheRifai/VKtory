@@ -681,8 +681,10 @@ to translate or compile new shaders are exempt and reported separately.
   error (D3D12's ADD and CLAMP are explicit arms).
 - **Done (disroot #75):** a graphics description that names more than 8 render targets is refused where it is
   decoded (`frame/src/gfx.rs`, reported through `beyond_d3d12`); the count clamps in vkback are gone.
-- **Known (left):** the extra words of the ListResetX, CopyResourceX and CopyTextureRegionX records are ignored
-  (`live.rs`, "not decoded yet"): decode them or show they carry nothing.
+- **Known (left):** the flags words of ListResetX, CopyResourceX and CopyTextureRegionX are decoded and any
+  nonzero value is loud (`liststage.rs` `check_x_flags`), except one explained CopyResourceX value: 0x10 on a
+  depth resource copied onto itself (issue #77, `copyx.rs`, docs/learnings/loud-fail.md). `copy_memory` ignores
+  its flags word (`lib.rs` `copy_memory`, `_flags`): decode it or show it carries nothing.
 - **Start:** the sites above.
 
 ### CopyResource onto itself
@@ -692,6 +694,9 @@ to translate or compile new shaders are exempt and reported separately.
 - **Known:** seen in a contributor's validation run (`VUID-vkCmdCopyImage-pRegions-00124` before PR #24), and in
   player runs on the RX 6650 XT (issue #103 on d1d6f39: 19 in 150 s; issue #75 on a2a073a, Series X: 14), not yet
   in ours. The picture does not depend on it: the bytes stay as they were.
+- **Cause found for one case (issue #77, 2026-12-07):** CopyResourceX with console flags 0x10 on the depth buffer, once a
+  frame in bursts (owner prison session: every "onto itself" was such a call). Accepted as a counted note
+  (`copyx.rs`); a self-copy without that flag, or of a colour resource, is still reported here.
 - **First:** check our side before calling it a title bug: the HLE decoding of the console call's arguments (which
   registers or stack slots hold destination and source; does the console form take extra arguments?) and that both
   ids are the title's resource objects. Only if the decoding is right, look at the title's caller.
