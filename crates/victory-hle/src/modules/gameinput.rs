@@ -1358,7 +1358,8 @@ pub(crate) mod host {
 
     /// Reads scripted keys (`VICTORY_KEYS`) and live keys (`VICTORY_KEYS_FILE`:
     /// one key name a line appended to the file, each held 0.2 s after the one
-    /// before has been let go for 0.2 s, or `<key> <seconds>`).
+    /// before has been let go for 0.2 s, or `<key> <seconds>`; `W+L 2.5` holds
+    /// several keys together, as [`sent_line`] reads it).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -1370,21 +1371,49 @@ pub(crate) mod host {
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect();
-        down.extend(sent_keys());
+        for vk in sent_keys() {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
+        }
         down
     }
 
-    /// The key `VICTORY_KEYS_FILE` holds down now, if any.
+    /// One line of `VICTORY_KEYS_FILE`: `<keys> [<seconds>]`, the keys held
+    /// together for that long (0.2 s without a time). `<keys>` is one key name
+    /// or several joined by `+` (`W+L`: forward while turning, for scripted
+    /// bench routes). `None` for a line that is not keys.
     #[cfg(feature = "diagnostics")]
-    fn sent_keys() -> Option<u8> {
+    pub(super) fn sent_line(line: &str) -> Option<(Vec<u8>, Duration)> {
+        let line = line.trim();
+        let (keys, hold) = match line.split_once(' ') {
+            Some((keys, secs)) => (
+                keys,
+                Duration::try_from_secs_f64(secs.trim().parse().ok()?).ok()?,
+            ),
+            None => (line, Duration::from_millis(200)),
+        };
+        let mut vks = Vec::new();
+        for key in keys.split('+') {
+            let vk = key_code(key)?;
+            if !vks.contains(&vk) {
+                vks.push(vk);
+            }
+        }
+        Some((vks, hold))
+    }
+
+    /// The keys `VICTORY_KEYS_FILE` holds down now, if any.
+    #[cfg(feature = "diagnostics")]
+    fn sent_keys() -> Vec<u8> {
         struct Sent {
             /// Bytes of the file read so far.
             read: u64,
             last_poll: Option<Instant>,
-            /// Keys to press and how long each is held.
-            waiting: VecDeque<(u8, Duration)>,
-            /// The key held, since when and for how long.
-            held: Option<(u8, Instant, Duration)>,
+            /// Keys to press (one line's, together) and how long each line is held.
+            waiting: VecDeque<(Vec<u8>, Duration)>,
+            /// The keys held, since when and for how long.
+            held: Option<(Vec<u8>, Instant, Duration)>,
             /// No key before this.
             next_at: Option<Instant>,
         }
@@ -1392,7 +1421,9 @@ pub(crate) mod host {
             LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(Into::into));
         static SENT: Mutex<Sent> =
             Mutex::new(Sent { read: 0, last_poll: None, waiting: VecDeque::new(), held: None, next_at: None });
-        let path = PATH.as_ref()?;
+        let Some(path) = PATH.as_ref() else {
+            return Vec::new();
+        };
         let mut sent = SENT.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         if sent.last_poll.is_none_or(|t| now - t >= Duration::from_millis(100)) {
@@ -1407,33 +1438,35 @@ pub(crate) mod host {
                     let text = String::from_utf8_lossy(&fresh[..end]).into_owned();
                     sent.read += end as u64 + 1;
                     for line in text.lines() {
-                        let (key, hold) = match line.trim().split_once(' ') {
-                            Some((key, secs)) => (key, secs.trim().parse::<f64>().ok().and_then(|s| Duration::try_from_secs_f64(s).ok())),
-                            None => (line, Some(Duration::from_millis(200))),
-                        };
-                        match (key_code(key), hold) {
-                            (Some(vk), Some(hold)) => sent.waiting.push_back((vk, hold)),
-                            _ if line.trim().is_empty() => {}
-                            _ => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key"),
+                        match sent_line(line) {
+                            Some(keys) => sent.waiting.push_back(keys),
+                            None if line.trim().is_empty() => {}
+                            None => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key"),
                         }
                     }
                 }
             }
         }
-        if let Some((vk, since, hold)) = sent.held {
-            if now - since < hold {
-                return Some(vk);
+        if let Some((vks, since, hold)) = &sent.held {
+            if now - *since < *hold {
+                return vks.clone();
             }
             sent.held = None;
             sent.next_at = Some(now + Duration::from_millis(200));
         }
         if sent.next_at.is_some_and(|t| now < t) {
-            return None;
+            return Vec::new();
         }
-        let (vk, hold) = sent.waiting.pop_front()?;
-        tracing::info!(vk, hold_s = hold.as_secs_f64(), "VICTORY_KEYS_FILE: key pressed");
-        sent.held = Some((vk, now, hold));
-        Some(vk)
+        let Some((vks, hold)) = sent.waiting.pop_front() else {
+            return Vec::new();
+        };
+        tracing::info!(
+            ?vks,
+            hold_s = hold.as_secs_f64(),
+            "VICTORY_KEYS_FILE: keys pressed"
+        );
+        sent.held = Some((vks.clone(), now, hold));
+        vks
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1883,6 +1916,22 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn keys_file_lines_hold_one_key_or_several_together() {
+        let ms = Duration::from_millis;
+        assert_eq!(host::sent_line("Enter"), Some((vec![0x0D], ms(200))));
+        assert_eq!(host::sent_line(" L 0.5 "), Some((vec![b'L'], ms(500))));
+        assert_eq!(
+            host::sent_line("W+L 2.5"),
+            Some((vec![b'W', b'L'], ms(2500)))
+        );
+        assert_eq!(host::sent_line("W+W+C"), Some((vec![b'W', b'C'], ms(200))));
+        for bad in ["", "BadKey", "W+ 1", "W+BadKey 1", "W abc", "W -1"] {
+            assert_eq!(host::sent_line(bad), None, "{bad:?}");
+        }
     }
 
     #[cfg(all(windows, feature = "diagnostics"))]

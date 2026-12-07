@@ -33,5 +33,16 @@ fxceless (BC7 rotation in BCPack).
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL
 (read for how the same problems are solved elsewhere; no code copied).
 
+## Methods ported
+
+- **Darner** (tyr0nsur/Darner, GPL-3.0), its bench kit (`tools/bench-kit`, trustno1-coder and
+  contributors) and `scripts/bench.ps1 -Soak` (MMaddoux, Darner #791): a fixed route played from
+  world entry with named, scored parts; one row per presented frame tagged with its part; a per-part
+  report; and the soak's memory slopes (least squares with R2, the two halves and the last 30
+  minutes, and how to read them). VKtory's versions are its own code: routes drive the stand-in pad
+  through `VICTORY_KEYS_FILE` (several keys held together, `W+L 2.5`) instead of Darner's camera
+  writes into title memory, and the scripts that play routes and report on them are the bench
+  route and soak tools of the project's run harness.
+
 Copyright notices in individual files are kept as their authors wrote them. VKtory is licensed
 under the GNU General Public License v3.0 (see LICENSE).
