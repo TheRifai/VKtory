@@ -93,6 +93,25 @@ pub struct Entry {
     pub state: Option<String>,
 }
 
+/// A pipeline is recordable only with the shader names and, for graphics, its state hash.
+/// Refused graphics descriptions are not compute pipelines just because they have no parsed state.
+fn record_entry(info: &PipelineInfo, shaders: &[(String, String)], state: Option<&[u8; 16]>) -> Option<Entry> {
+    if info.graphics_bad {
+        return None;
+    }
+    let mut stages = Vec::with_capacity(info.shaders.len());
+    for (stage, idx) in &info.shaders {
+        stages.push((stage.clone(), shaders.get(*idx as usize)?.1.clone()));
+    }
+    let state = match (&info.graphics, state) {
+        (None, _) => None,
+        (Some(_), Some(hash)) => Some(hex(hash)),
+        // A graphics pipeline without a state hash (not from a CREATE event) is not recordable.
+        (Some(_), None) => return None,
+    };
+    Some(Entry { shaders: stages, state })
+}
+
 impl Entry {
     pub fn key(&self) -> [u8; 16] {
         let mut h = blake3::Hasher::new();
@@ -253,10 +272,12 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
             None => None,
             Some(st) => match state_of.get(st.as_str()).map(|b| frame::gfx::GraphicsState::parse(b)) {
                 Some(Ok(g)) => Some(Box::new(g)),
-                bad => {
-                    if let Some(Err(error @ frame::gfx::GraphicsStateError::RenderTargetCount(_))) = bad {
-                        crate::pipestate::report_invalid_graphics(error, || format!("shader store state {st}"));
-                    }
+                Some(Err(error)) => {
+                    crate::pipestate::report_invalid_graphics(error, || format!("shader store state {st}"));
+                    s.no_state += 1;
+                    continue;
+                }
+                None => {
                     s.no_state += 1;
                     continue;
                 }
@@ -341,18 +362,7 @@ impl VulkanBackend {
             return;
         }
         let Some(info) = self.pipelines.get(&id) else { return };
-        let mut shaders = Vec::with_capacity(info.shaders.len());
-        for (stage, idx) in &info.shaders {
-            let Some((_, hash)) = self.cfg.shaders.get(*idx as usize) else { return };
-            shaders.push((stage.clone(), hash.clone()));
-        }
-        let state = match (&info.graphics, self.sstore.state_of.get(&id)) {
-            (None, _) => None,
-            (Some(_), Some(h)) => Some(hex(h)),
-            // A graphics pipeline whose blob was not seen (not from a CREATE event): not recordable.
-            (Some(_), None) => return,
-        };
-        let e = Entry { shaders, state };
+        let Some(e) = record_entry(info, &self.cfg.shaders, self.sstore.state_of.get(&id)) else { return };
         let key = e.key();
         if self.sstore.known.insert(key) {
             // To the writer thread (the renderer appended to a file here at each present). Before
@@ -464,5 +474,20 @@ mod tests {
     fn warm_ids_are_not_title_ids() {
         assert!(is_warm_id(WARM_TAG | 7));
         assert!(!is_warm_id(0x7fff_1234_5678));
+    }
+
+    #[test]
+    fn refused_graphics_pipeline_cannot_be_recorded_as_compute() {
+        let info = PipelineInfo {
+            shaders: vec![("vertex".into(), 0), ("pixel".into(), 1)],
+            graphics: None,
+            graphics_bad: true,
+        };
+        let shaders = vec![("vertex".into(), "11".repeat(16)), ("pixel".into(), "22".repeat(16))];
+        assert_eq!(record_entry(&info, &shaders, Some(&[3; 16])), None);
+
+        let compute = PipelineInfo { shaders: vec![("compute".into(), 0)], graphics: None, graphics_bad: false };
+        let compute_shaders = vec![("compute".into(), "33".repeat(16))];
+        assert_eq!(record_entry(&compute, &compute_shaders, None).unwrap().state, None);
     }
 }

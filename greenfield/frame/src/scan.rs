@@ -127,7 +127,7 @@ impl Scanner {
                 *self.counts.creates_by_entry.entry(entry).or_default() += 1;
                 match decode::decode_create(entry, this, made, addresses, args) {
                     Ok(c) => {
-                        let _ = self.objects.create(seq, &c);
+                        let _graphics_error = self.objects.create(seq, &c);
                     }
                     Err(er) => {
                         self.counts.create_errors += 1;
