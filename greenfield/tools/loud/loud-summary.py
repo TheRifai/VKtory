@@ -42,6 +42,7 @@ Use --repo OWNER/REPO with GH_TOKEN for a GitHub repository. The token goes into
 Exit code 0 (a report), or with --strict 3 when a kind has no owner. Stdlib only."""
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -59,6 +60,7 @@ SUMMARY_ITEM = re.compile(r"(.+?) \(\+(\d+), (\d+) total\)(?:; |$)")
 STAMP = re.compile(r"\b(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d(?:\.\d+)?)Z\b")
 PRESENT = re.compile(r"\bpresent (\d+)\b")
 QUOTE = re.compile(r'"([^"]{3,300})"|“([^”]{3,300})”|`([^`]{3,300})`')
+VKB_PREFIX = re.compile(r": vkback(?: live)?: ")
 
 
 def norm(s):
@@ -89,7 +91,7 @@ def split_kind(rest, known):
             best = k
     if best:
         return best
-    parts = re.split(r": vkback(?: live)?: ", rest, maxsplit=1)
+    parts = VKB_PREFIX.split(rest, maxsplit=1)
     if len(parts) == 2:
         return parts[0]
     return rest.split(": ", 1)[0].rstrip(":")
@@ -269,6 +271,7 @@ def issue_parts(repo, note):
 
     parts = []
     seen = set()
+    malformed = 0
     endpoint = urllib.parse.urlsplit(url)
     try:
         while url:
@@ -284,19 +287,26 @@ def issue_parts(repo, note):
             if not isinstance(data, list):
                 raise ValueError("invalid issue list")
             for it in data:
-                if not isinstance(it, dict) or it.get("pull_request") is not None or it.get("state", "open") != "open":
+                if not isinstance(it, dict):
+                    malformed += 1
+                    continue
+                if it.get("pull_request") is not None or it.get("state", "open") != "open":
                     continue
                 number, title, body = it.get("number"), it.get("title"), it.get("body")
                 if type(number) is int and number > 0 and isinstance(title, str) and (
                     body is None or isinstance(body, str)
                 ):
                     parts.append((f"issue #{number} {title}", f"{title}\n{body or ''}"))
+                else:
+                    malformed += 1
             m = re.search(r'<([^>]+)>;\s*rel="next"', link)
             url = urllib.parse.urljoin(url, m.group(1)) if m else None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         # Never print the request (it holds the token); the reason only.
         reason = getattr(e, "code", None) or getattr(e, "reason", None) or type(e).__name__
         note(f"--issues: could not read all open {forge} issues ({reason})")
+    if malformed:
+        note(f"--issues: skipped {malformed} malformed open issue record(s)")
     return parts
 
 

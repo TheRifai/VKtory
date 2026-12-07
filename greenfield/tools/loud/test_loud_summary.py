@@ -188,6 +188,13 @@ class Issues(unittest.TestCase):
         self.assertEqual(request.call_count, 1)
         self.assertEqual(len(notes), 1)
 
+    def test_http_exception_is_reported_without_traceback(self):
+        notes = []
+        with patch.object(ls.urllib.request, "urlopen", side_effect=ls.http.client.IncompleteRead(b"partial")):
+            self.assertEqual(ls.issue_parts(None, notes.append), [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("could not read all open Forgejo issues (IncompleteRead)", notes[0])
+
 
 class Main(unittest.TestCase):
     def setUp(self):
@@ -227,7 +234,8 @@ class Main(unittest.TestCase):
             with patch.dict(os.environ, GH_TOKEN="test-token"), patch.object(
                 ls.urllib.request, "urlopen", side_effect=[first, second]
             ) as request:
-                self.assertEqual(ls.main([d, "--issues", "--strict"]), 3)
+                self.assertEqual(ls.main([d, "--tasks", os.path.join(d, "missing-TASKS.md"),
+                                          "--issues", "--strict"]), 3)
             self.assertEqual(request.call_count, 2)
             for args, _ in request.call_args_list:
                 self.assertIn("https://git.disroot.org/api/v1/repos/TheRifai/VKtory/issues?", args[0].full_url)
@@ -236,24 +244,34 @@ class Main(unittest.TestCase):
                 out = f.read()
             self.assertIn(f"known    {CLAMP}\n             <- issue #59 ", out)
             self.assertIn(f"UNKNOWN  {OTHER_CLAMP}", out)
+            self.assertNotIn("skipped", out)
 
     def test_unavailable_or_invalid_forgejo_owners_stay_unknown(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "vk.log"), "w") as f:
                 f.write(f"ERROR rule32 {CLAMP}: vkback live: report\n")
-            for result in (
-                IssueResponse([]),
-                IssueResponse([dict(ISSUE_59, number=None), dict(ISSUE_59, body=[CLAMP]), None]),
-                IssueResponse({"message": "unexpected response shape"}),
-                io.BytesIO(b"{"),
-                ls.urllib.error.URLError("unavailable"),
+            for result, expected_note in (
+                (IssueResponse([]), None),
+                (IssueResponse([dict(ISSUE_59, number=None), dict(ISSUE_59, body=[CLAMP]), None,
+                                dict(ISSUE_59, pull_request={}), dict(ISSUE_59, state="closed")]),
+                 "--issues: skipped 3 malformed open issue record(s)"),
+                (IssueResponse({"message": "unexpected response shape"}),
+                 "could not read all open Forgejo issues (ValueError)"),
+                (io.BytesIO(b"{"), "could not read all open Forgejo issues"),
+                (ls.urllib.error.URLError("unavailable"), "could not read all open Forgejo issues"),
             ):
                 with self.subTest(result=result), patch.object(
                     ls.urllib.request, "urlopen", side_effect=[result]
                 ):
-                    self.assertEqual(ls.main([d, "--issues", "--strict"]), 3)
+                    self.assertEqual(ls.main([d, "--tasks", os.path.join(d, "missing-TASKS.md"),
+                                              "--issues", "--strict"]), 3)
                     with open(os.path.join(d, "loud.txt")) as f:
-                        self.assertIn(f"UNKNOWN  {CLAMP}", f.read())
+                        out = f.read()
+                    self.assertIn(f"UNKNOWN  {CLAMP}", out)
+                    if expected_note:
+                        self.assertIn(expected_note, out)
+                    else:
+                        self.assertNotIn("skipped", out)
 
     def test_no_errors(self):
         with tempfile.TemporaryDirectory() as d:
