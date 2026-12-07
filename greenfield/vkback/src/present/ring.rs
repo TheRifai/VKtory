@@ -26,9 +26,28 @@
 /// Owner: "show every frame" step 2 (docs/learnings/present.md, "The blit ring"). Reason: a finished frame
 /// was dropped whenever the single blit slot was still in flight. Removal: one clean cycle after the
 /// default becomes 1; then the switch goes and K = 3 stays.
+/// With `VKB_AB` naming the switch (abflip.rs, an in-run A/B), [`RING_ON`] slots are made whatever its start
+/// value, and [`LIVE`] says how many may be in flight at each present.
 pub(crate) fn slots() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *K.get_or_init(|| parse(crate::envc!("VKB_BLIT_RING").ok()).unwrap_or_else(|e| panic!("{e}")))
+    *K.get_or_init(|| {
+        let k = parse(crate::envc!("VKB_BLIT_RING").ok()).unwrap_or_else(|e| panic!("{e}"));
+        if crate::abflip::names(LIVE.name) { RING_ON } else { k }
+    })
+}
+
+/// `VKB_BLIT_RING` as a runtime switch, for the in-run A/B (`VKB_AB=<s>,VKB_BLIT_RING`): off = at most one
+/// blit in flight, on = up to [`RING_ON`]. Safe to change between two presents: it only caps how many slots
+/// [`Ring::free`] hands out; a lower cap lets the slots in flight finish and hands none out until fewer are
+/// in flight than the cap (those presents are skipped as "previous blit not done", inside the reader's
+/// settle time). Its start value is checked strictly by [`slots`] first. Without `VKB_AB` naming it only
+/// the slots made at the start exist (one or three), so a `.toggle` that sets it changes nothing then.
+/// Owner, reason, removal: as [`slots`] (it goes with the switch).
+pub(crate) static LIVE: umem::switches::Switch = umem::switches::Switch::new("VKB_BLIT_RING", umem::switches::Kind::Flag, 0);
+
+/// Slots that may be in flight now ([`LIVE`]).
+pub(crate) fn active() -> usize {
+    if LIVE.on() { RING_ON } else { 1 }
 }
 
 /// Slots with the ring on.
@@ -47,6 +66,8 @@ pub(crate) fn parse(v: Option<&str>) -> Result<usize, String> {
 #[derive(Debug)]
 pub(super) struct Ring {
     k: usize,
+    /// Slots that may be in flight (1..=k; [`Ring::set_active`]).
+    active: usize,
     /// Slots handed to the queue whose fence was not seen signalled yet, oldest first.
     in_flight: std::collections::VecDeque<usize>,
     /// The slot the next present records into (free when fewer than K are in flight: slots are used in
@@ -57,7 +78,7 @@ pub(super) struct Ring {
 impl Ring {
     pub(super) fn new(k: usize) -> Ring {
         assert!(k >= 1, "a blit ring needs a slot");
-        Ring { k, in_flight: Default::default(), next: 0 }
+        Ring { k, active: k, in_flight: Default::default(), next: 0 }
     }
 
     /// The number of slots.
@@ -65,9 +86,15 @@ impl Ring {
         self.k
     }
 
-    /// The slot to record into, or none: every slot is in flight (the present is skipped, before its acquire).
+    /// Caps the slots in flight at `n` (1..=k) from the next [`Ring::free`] on (the runtime switch, [`active`]).
+    pub(super) fn set_active(&mut self, n: usize) {
+        self.active = n.clamp(1, self.k);
+    }
+
+    /// The slot to record into, or none: as many slots as may be in flight are (the present is skipped,
+    /// before its acquire).
     pub(super) fn free(&self) -> Option<usize> {
-        (self.in_flight.len() < self.k).then_some(self.next)
+        (self.in_flight.len() < self.active).then_some(self.next)
     }
 
     /// Slot `slot` (from [`Ring::free`]) was handed to the submission thread.
@@ -114,6 +141,23 @@ mod tests {
         for bad in ["", "2", "3", "on", " 1", "1 "] {
             assert!(parse(Some(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_lower_cap_waits_for_the_slots_in_flight() {
+        let mut r = Ring::new(RING_ON);
+        submit(&mut r);
+        submit(&mut r);
+        r.set_active(1);
+        assert_eq!(r.free(), None, "two in flight, one allowed");
+        assert_eq!(r.retire(false, |_| Ok::<bool, ()>(true)), Ok(2));
+        assert_eq!(r.free(), Some(2), "slots are still used in turn");
+        submit(&mut r);
+        assert_eq!(r.free(), None);
+        r.set_active(9);
+        assert_eq!(r.free(), Some(0), "the cap is at most the slots made");
+        r.set_active(0);
+        assert_eq!(r.active, 1);
     }
 
     /// Hands out the free slot and submits it.

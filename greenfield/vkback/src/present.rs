@@ -35,6 +35,9 @@ pub(crate) fn init() {
     ring::slots();
 }
 
+/// The blit ring's runtime switch (switches.rs `ALL`, in-run A/B).
+pub(crate) use ring::LIVE as BLIT_RING;
+
 /// The X window of the title's HWND (0: none known yet), from the PE side.
 static GAME_WINDOW: AtomicU64 = AtomicU64::new(0);
 
@@ -353,7 +356,8 @@ impl Presenter {
                 p.slots.push(slot::Slot::new(d, p.pool)?);
             }
             // The arm's evidence in the run log (A/B runs of VKB_BLIT_RING).
-            log(&format!("vkback live: blit slots {} (VKB_BLIT_RING={})", p.ring.len(), u8::from(p.ring.len() > 1)));
+            let flip = if crate::abflip::names(ring::LIVE.name) { "; VKB_AB changes how many may be in flight" } else { "" };
+            log(&format!("vkback live: blit slots {} (VKB_BLIT_RING={}{flip})", p.ring.len(), u8::from(ring::LIVE.on())));
             p.recreate(d)?;
             if d.present_wait && crate::lat::on() {
                 p.shown = shown(ash::khr::present_wait::Device::new(&d.instance, &d.dev), p.out.clone());
@@ -796,6 +800,7 @@ impl Presenter {
             // shown rather than waited for. Waiting here held the renderer for up to 1.8 s behind a slow GPU
             // frame (greenfield/main-cpu g26, latency trace). Checked before the acquire: an acquired image
             // must be presented.
+            self.ring.set_active(ring::active());
             let Some(k) = self.ring.free() else {
                 self.skipped += 1;
                 count_skip(SKIP_FENCE, &what);

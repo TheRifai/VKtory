@@ -196,6 +196,17 @@ pub fn at_present(present: u64, shown: u64, log: &mut dyn FnMut(&str)) {
     }
 }
 
+/// Whether `VKB_AB` names `switch`: for code that must be ready for both values from the start (a switch
+/// whose B arm needs resources made at the start: it makes them whenever the schedule may turn it on).
+/// Read from the text alone, so it answers before the first present; a refused schedule may still say yes.
+pub fn names(switch: &str) -> bool {
+    crate::envc!("VKB_AB").is_ok_and(|t| names_in(t, switch))
+}
+
+fn names_in(text: &str, switch: &str) -> bool {
+    text.split(',').skip(1).any(|p| p.split('=').next().is_some_and(|n| n.trim() == switch))
+}
+
 /// The arm in force now as ` [ab bits <b> phase <n>]` for a log line (B bits of the switches; one switch:
 /// 0 = A, 1 = B), empty without a schedule. The renderer thread sets both, and reads them for its shots.
 pub fn tag() -> String {
@@ -244,6 +255,14 @@ mod tests {
             let e = parse(bad, &all()).unwrap_err();
             assert!(e.contains(why), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn a_schedule_names_its_switches() {
+        assert!(names_in("8, VKB_X=1/0 ,VKB_Y", "VKB_X"));
+        assert!(names_in("8,VKB_X,VKB_Y", "VKB_Y"));
+        assert!(!names_in("8,VKB_XY", "VKB_X"));
+        assert!(!names_in("VKB_X", "VKB_X"), "the first part is the length");
     }
 
     #[test]

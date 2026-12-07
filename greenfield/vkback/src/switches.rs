@@ -10,7 +10,7 @@
 use umem::switches::Switch;
 
 /// vkback's runtime switches (see umem/src/switches.rs for adding one).
-pub static ALL: &[&Switch] = &[&crate::tape::REC_THREADS, &crate::residency::TRIM_MS];
+pub static ALL: &[&Switch] = &[&crate::tape::REC_THREADS, &crate::residency::TRIM_MS, &crate::present::BLIT_RING];
 
 /// Every runtime switch the toggle file may set: vkback's and umem's.
 pub fn all() -> [&'static [&'static Switch]; 2] {
