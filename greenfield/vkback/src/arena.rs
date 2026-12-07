@@ -58,8 +58,8 @@ fn size_sub(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
 pub struct Arena {
     blocks: Vec<Block>,
     /// Images made while batches submitted before them may still run: image -> the renderer serial
-    /// when made (`made`, `VulkanBackend::hold_new`).
-    fresh: crate::fx::HashMap<vk::Image, u64>,
+    /// when made and where its memory came from (`made`, `VulkanBackend::hold_new`).
+    fresh: crate::fx::HashMap<vk::Image, (u64, crate::descstage::Source)>,
     /// Title slot addresses held back by `hold_new`, with the serial the GPU must pass first.
     later: Vec<(u64, u64)>,
     /// The addresses in `later` (`hold_new` inserts, `release` removes): the read path asks whether
@@ -153,9 +153,10 @@ impl Arena {
         self.held_read_now.clear();
     }
 
-    /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
-    pub fn made(&mut self, image: vk::Image, serial: u64) {
-        self.fresh.insert(image, serial);
+    /// Image `image` (memory from `src`) was made with the renderer at `serial`: batches up to it
+    /// may still run.
+    pub(crate) fn made(&mut self, image: vk::Image, serial: u64, src: crate::descstage::Source) {
+        self.fresh.insert(image, (serial, src));
     }
 
     /// Image `image` was not made after all (its memory did not bind): no hold for it.
@@ -481,7 +482,7 @@ impl crate::VulkanBackend {
         };
         self.pf("img:    of which memory of its own (vkAllocateMemory)", t0);
         if self.live {
-            self.arena.made(image, self.serial);
+            self.arena.made(image, self.serial, crate::descstage::Source::OwnMemory);
             let s = self.serial + 1;
             if !self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)") && !self.lost {
                 // The GPU did not pass the submission in 5 s: batches sent before the memory may still
@@ -513,10 +514,22 @@ impl crate::VulkanBackend {
     /// uncached (`uncache`), as every other path that does not write what the words name: the slot
     /// cache took them for written before `write_view`, so the retry was a cache hit and the slot never
     /// came to show the new image. True: held back, counted (rule 5).
-    pub(crate) fn hold_new(&mut self, addr: u64, index: u32, image: Option<vk::Image>) -> bool {
-        let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return false };
+    ///
+    /// `VKB_DESC_ORDERED=1` (descstage.rs): the slot is staged instead, false. Its bytes go into the
+    /// setup buffer, which the GPU runs after every batch sent before it and after the image's fill
+    /// (`descstage::Route::Stage`; `resource` and `shown_before`, the slot's flags before this write,
+    /// for the counts). Mode 0 counts what it would stage.
+    pub(crate) fn hold_new(&mut self, addr: u64, index: u32, image: Option<vk::Image>, resource: u64, shown_before: u8) -> bool {
+        let Some(&(made, src)) = image.and_then(|i| self.arena.fresh.get(&i)) else { return false };
+        // SAFETY: the backend's own timeline semaphore.
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         if done >= made {
+            return false;
+        }
+        if self.stage_hold(addr, index, src, resource, shown_before) == crate::descstage::Route::Stage {
+            // Held earlier and shown now: no longer read as held null. Its entry in `later` stays;
+            // that retry finds the words cached.
+            self.arena.held_new.remove(&addr);
             return false;
         }
         self.note("slot of an image made while batches sent before it ran: null until they ran (victory-gpu show_new_later)", || format!("{addr:#x}"));
@@ -526,6 +539,7 @@ impl crate::VulkanBackend {
         self.write_null_slot(index);
         self.uncache.push(addr);
         self.arena.hold(addr, made);
+        self.stage_hold_done();
         true
     }
 
@@ -542,7 +556,7 @@ impl crate::VulkanBackend {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let ripe = self.arena.release(done);
         self.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
-        self.arena.fresh.retain(|_, s| *s > done);
+        self.arena.fresh.retain(|_, (s, _)| *s > done);
         let retry = std::mem::take(&mut self.retry_slots);
         self.count_remade(crate::remade::Why::Retry, retry.len());
         retry
@@ -550,6 +564,7 @@ impl crate::VulkanBackend {
 
     /// The present boundary for `heldread`'s distinct count (called from `Live::present`).
     pub(crate) fn held_read_present(&mut self) {
+        self.stage_present();
         self.arena.held_present();
     }
 
@@ -572,7 +587,7 @@ impl crate::VulkanBackend {
             }
             match got {
                 Got::Piece(m, off, piece) => {
-                    self.arena.made(image, self.serial);
+                    self.arena.made(image, self.serial, crate::descstage::Source::Arena);
                     return Some((m, off, piece));
                 }
                 Got::Own => return None,
@@ -700,8 +715,8 @@ mod tests {
         use vk::Handle;
         let mut a = Arena::default();
         let (i, j) = (vk::Image::from_raw(0x10), vk::Image::from_raw(0x20));
-        a.made(i, 5);
-        a.made(j, 5);
+        a.made(i, 5, crate::descstage::Source::Arena);
+        a.made(j, 5, crate::descstage::Source::Arena);
         a.unmade(i);
         assert!(!a.is_fresh(i));
         assert!(a.is_fresh(j));

@@ -36,7 +36,7 @@ impl VulkanBackend {
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
                 self.tex_in_place.made += 1;
-                self.arena.made(img.image, self.serial);
+                self.arena.made(img.image, self.serial, crate::descstage::Source::LinearInPlace);
                 return Ok(img);
             }
         }

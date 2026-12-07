@@ -492,6 +492,11 @@ to translate or compile new shaders are exempt and reported separately.
     validation run **when `dxil-probe` is rebuilt from that PR's `probe.cpp`** (with the stale shared
     probe it reports a false `07988` and faults). Only `06409` remains; the PR needs a rebase onto
     current main after PR #1 and the picture gate / A-B-B-A are still outstanding.
+  - Environment, not ours (the gamescope WSI layer and the instance made outside vkback; seen on main too,
+    2026-12-07): `VkDeviceCreateInfo` `vkCreateDevice-ppEnabledExtensionNames-01387` (swapchain_maintenance1 forced
+    on without surface_maintenance1) and `vkCreateInstance-ppEnabledExtensionNames-01388` (issue #58). The validation
+    log file is shared by several processes that overwrite each other, so a run may show only one of them; a tool
+    fix (one log per process) is still to do.
   - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`). Splitting the window into
     2 GiB sparse buffers at contiguous capture addresses works mechanically (one bias), but a title storage view of
     2 GiB + 64 KiB starts at a segment boundary and crosses the seam (`VkDescriptorAddressInfoEXT-range-08045`,
@@ -707,6 +712,11 @@ to translate or compile new shaders are exempt and reported separately.
   yet, a placed image or sampler whose creation failed, a texture copy let go because its source went
   (`lazy_source_gone`). Each reads null where the console reads the resource. Count them by cause first (the note
   does not say which), then fix the cause (event order, the failed creation, the let-go copy) instead of the retry.
+  **Staged copies (2026-12-05, `VKB_DESC_ORDERED`, default on):** a new image's slot bytes now go into the setup
+  buffer behind the batches before it, instead of staying null. In an A/B of boat cutscenes the black flags per
+  minute went from 0.87 to 0.16. City and prison speed unchanged; in the boat runs GPU busy missed its bar by
+  0.04 ms, which the review put down to heavier stretches landing in the switched-on runs. Remaining: the retried
+  slots above, then removing the old path.
 - **Start:** `crates/victory-gpu` (`show_new_later`), `greenfield/vkback/src/slotwrite.rs` (`Exit::Retry`, `slot_exit`),
   `greenfield/vkback/src/arena.rs` (`hold_new`, `take_retry_slots`).
 

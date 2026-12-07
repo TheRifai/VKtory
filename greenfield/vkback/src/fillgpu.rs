@@ -14,8 +14,8 @@ const PAIRS: u32 = 1024;
 pub(crate) struct FillClock {
     pool: vk::QueryPool,
     next: u32,
-    /// (serial, first query, fills) not read yet.
-    pending: Vec<(u64, u32, u32)>,
+    /// (serial, first query, count, profile label) not read yet.
+    pending: Vec<(u64, u32, u32, &'static str)>,
     period_ns: f64,
 }
 
@@ -48,8 +48,14 @@ impl VulkanBackend {
     /// After the fill phases: the second timestamp; the job's serial is the next one (`take_setup`'s
     /// callers number the submission right after it).
     pub(crate) fn fill_clock_end(&mut self, cb: vk::CommandBuffer, q: u32, fills: u32) {
+        self.fill_clock_end_as(cb, q, fills, "gpu: texture fills (detile + copies, GPU time)");
+    }
+
+    /// `fill_clock_end` for other setup work timed the same way (the staged descriptor copies,
+    /// descstage.rs): `n` items under `label`.
+    pub(crate) fn fill_clock_end_as(&mut self, cb: vk::CommandBuffer, q: u32, n: u32, label: &'static str) {
         unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.fill_clock.pool, q + 1) };
-        self.fill_clock.pending.push((self.serial + 1, q, fills));
+        self.fill_clock.pending.push((self.serial + 1, q, n, label));
     }
 
     /// The timed jobs the timeline has passed (`done`) into the profile.
@@ -59,22 +65,22 @@ impl VulkanBackend {
         }
         let (pool, period) = (self.fill_clock.pool, self.fill_clock.period_ns);
         let mut read = vec![];
-        self.fill_clock.pending.retain(|&(serial, q, fills)| {
+        self.fill_clock.pending.retain(|&(serial, q, n, label)| {
             if serial > done {
                 return true;
             }
             let mut r = [0u64; 2];
             if unsafe { self.d.dev.get_query_pool_results(pool, q, &mut r, vk::QueryResultFlags::TYPE_64) }.is_ok() {
-                read.push((r[1].saturating_sub(r[0]), fills));
+                read.push((r[1].saturating_sub(r[0]), n, label));
             }
             false
         });
-        for (ticks, fills) in read {
+        for (ticks, n, label) in read {
             let d = std::time::Duration::from_nanos((ticks as f64 * period) as u64);
-            for _ in 1..fills {
-                self.pf_count("gpu: texture fills (detile + copies, GPU time)");
+            for _ in 1..n {
+                self.pf_count(label);
             }
-            self.pf_add("gpu: texture fills (detile + copies, GPU time)", d);
+            self.pf_add(label, d);
         }
     }
 }

@@ -68,10 +68,14 @@ pub(crate) const ALL_BINDINGS: u16 = 0x7;
 ///   queues `Job::Null` for all dirty bits, or when a synchronous `BufJob` fails
 ///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
 /// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x7`), never skipping a null write.
+/// - Bit 3 (`PENDING`) is not a binding: the slot has staged bytes the GPU has not run
+///   (`descstage`, the guard's test). `take` and `clear` keep it and hand out bits 0-2 only, so a
+///   null job or a failed buffer job cannot wipe the guard (Neon's change 2); `Stage::pending` is
+///   the truth, this bit its cache. Slots at or above `RAW_TWIN` have no word and are never staged.
 /// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
 ///   descriptor job (`queue_write_raw`), so a new writer that would bypass the marks is caught loudly.
 #[derive(Default)]
-pub(crate) struct SlotMasks {
+pub struct SlotMasks {
     bits: Vec<u16>,
 }
 
@@ -87,7 +91,7 @@ impl SlotMasks {
     }
 
     #[inline]
-    fn mark(&mut self, index: u32, mask: u16) {
+    pub(crate) fn mark(&mut self, index: u32, mask: u16) {
         if mask == 0 || index >= crate::RAW_TWIN {
             return;
         }
@@ -98,35 +102,70 @@ impl SlotMasks {
     }
 
     #[inline]
-    fn mark_desc(&mut self, binding: u32, index: u32) {
+    pub(crate) fn mark_desc(&mut self, binding: u32, index: u32) {
         if let Some((slot, bit)) = Self::bit_of(binding, index) {
             self.mark(slot, bit);
         }
     }
 
     #[inline]
-    fn get(&self, index: u32) -> u16 {
+    pub(crate) fn get(&self, index: u32) -> u16 {
         if index >= crate::RAW_TWIN {
             return ALL_BINDINGS;
         }
-        self.bits.get(index as usize).copied().unwrap_or(0)
+        self.bits.get(index as usize).map_or(0, |m| m & ALL_BINDINGS)
     }
 
     #[inline]
-    fn take(&mut self, index: u32) -> u16 {
+    pub(crate) fn take(&mut self, index: u32) -> u16 {
         if index >= crate::RAW_TWIN {
             return ALL_BINDINGS;
         }
-        self.bits.get_mut(index as usize).map_or(0, std::mem::take)
+        self.bits.get_mut(index as usize).map_or(0, |m| {
+            let b = *m & ALL_BINDINGS;
+            *m &= !ALL_BINDINGS;
+            b
+        })
     }
 
     #[inline]
-    fn clear(&mut self, index: u32) {
+    pub(crate) fn clear(&mut self, index: u32) {
         if let Some(m) = self.bits.get_mut(index as usize) {
-            *m = 0;
+            *m &= !ALL_BINDINGS;
         }
+    }
+
+    /// The slot of descriptor position (`binding`, `index`): a raw twin is its slot's.
+    #[inline]
+    pub(crate) fn slot_of_desc(binding: u32, index: u32) -> Option<u32> {
+        Self::bit_of(binding, index).map(|(slot, _)| slot)
+    }
+
+    /// Slot `index` has staged bytes the GPU has not run (`descstage`).
+    pub(crate) fn set_pending(&mut self, index: u32) {
+        if index >= crate::RAW_TWIN {
+            return;
+        }
+        if self.bits.is_empty() {
+            self.bits.resize(crate::RAW_TWIN as usize, 0);
+        }
+        self.bits[index as usize] |= PENDING;
+    }
+
+    pub(crate) fn clear_pending(&mut self, index: u32) {
+        if let Some(m) = self.bits.get_mut(index as usize) {
+            *m &= !PENDING;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending(&self, index: u32) -> bool {
+        self.bits.get(index as usize).is_some_and(|m| m & PENDING != 0)
     }
 }
+
+/// `SlotMasks`'s bit for a slot with staged bytes the GPU has not run (`descstage`).
+pub(crate) const PENDING: u16 = 1 << 3;
 
 /// Calls `f(binding, slot_index)` for each binding set in `mask`.
 #[inline]
@@ -492,11 +531,28 @@ pub(crate) struct Aside {
     failed: bool,
     /// Issues of the jobs run at the join, merged at the next `aside_begin`.
     notes: Notes,
-    /// Bindings written non-null per slot in `dbuf0` (`0..RAW_TWIN`).
-    dirty: SlotMasks,
+    /// Bindings written non-null per slot in `dbuf0` (`0..RAW_TWIN`), and the pending bit.
+    pub(crate) dirty: SlotMasks,
+    /// The staged descriptor copies (`descstage`).
+    pub(crate) stage: crate::descstage::Stage,
 }
 
 impl Aside {
+    /// `job` is collected (true) or the caller runs it now: always now for a pending slot's null
+    /// or buffer view job in mode 1 (`descstage`: its bytes go behind the staged copy through the
+    /// sink; collected, the helper would write them ahead of it).
+    fn collect_job(&mut self, job: Job) -> bool {
+        let slot = match &job {
+            Job::Null { index, .. } => Some(*index),
+            Job::Buf(b) => Some(b.index),
+            Job::Bytes { .. } => None,
+        };
+        if self.stage.mode == 1 && slot.is_some_and(|s| self.dirty.pending(s)) {
+            return false;
+        }
+        self.collect(job)
+    }
+
     /// `job` is collected (true) or the caller runs it now.
     fn collect(&mut self, job: Job) -> bool {
         if self.collecting {
@@ -507,12 +563,15 @@ impl Aside {
 
     /// Takes `index`'s dirty mask and collects a fused `Job::Null` when collecting; returns `Some(mask)`
     /// only when there is work to run immediately (`collecting == false`), or `None` for no-op / collected.
+    /// A pending slot's job is not collected (mode 1): it runs now, its bytes go behind its staged
+    /// copy through the sink (`descstage`); collected, the helper would write them into the buffer
+    /// ahead of that copy.
     fn collect_null(&mut self, index: u32, stride_entry: Option<u32>) -> Option<u16> {
         let mask = self.dirty.take(index);
         if mask == 0 && stride_entry.is_none() {
             return None;
         }
-        if self.collecting {
+        if self.collecting && !(self.stage.mode == 1 && self.dirty.pending(index)) {
             self.jobs.push(Job::Null { index, mask, stride_entry });
             return None;
         }
@@ -645,17 +704,80 @@ impl VulkanBackend {
         if buf == self.dbuf0.buf {
             umem::loud::invariant("resource descriptor buffer written past the dirty-binding marks", || format!("+{off:#x} len {}: use queue_desc or a descriptor job", bytes.len()));
         }
+        // The guard's count of stride-table writes of a pending slot (`descstage`).
+        if self.aside.borrow().stage.any()
+            && self.sel_of(buf) == Some(2)
+            && let Some(slot) = crate::descstage::slot_of(&self.geo(), 2, off)
+            && self.stage_pending(slot)
+        {
+            self.stage_guard_count(slot, 2);
+        }
         self.queue_write_raw(buf, off, bytes);
+    }
+
+    /// `queue_write` without its `dbuf0` check: for `queue_desc` and the descriptor jobs' sink.
+    pub(crate) fn queue_write_raw(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
+        if self.direct {
+            // Bytes of a slot whose staged copy the GPU has not run go behind it (`descstage`),
+            // checked before the collect split, so the helper cannot land them ahead of the copy.
+            if self.stage_guarded(buf, off, bytes) {
+                return;
+            }
+            // An Execute's slots made aside: behind the helper's jobs, in order (the order rule above).
+            if self.collecting()
+                && let Some(sel) = self.sel_of(buf)
+            {
+                let mut data = [0u8; DESC_MAX];
+                data[..bytes.len()].copy_from_slice(bytes);
+                self.desc_job(Job::Bytes { sel, len: bytes.len() as u8, off, data });
+                return;
+            }
+            // (As `run_job`'s check, for the bytes written without a job: image and sampler
+            // descriptors, audit A0.)
+            if self.aside_in_flight() {
+                let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
+                self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
+            }
+            let ptr = if buf == self.dbuf0.buf {
+                self.dbuf0.ptr
+            } else if buf == self.dbuf1.buf {
+                self.dbuf1.ptr
+            } else {
+                self.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
+            };
+            if !ptr.is_null() {
+                // SAFETY: `ptr` maps the whole buffer `buf` (host-visible, mapped for the backend's
+                // life), and every caller writes inside it (`desccheck::check_slot`, the stride table's
+                // fixed layout).
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), bytes.len()) };
+                return;
+            }
+        }
+        let mut data = [0u8; DESC_MAX];
+        data[..bytes.len()].copy_from_slice(bytes);
+        self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
     }
 
     #[inline]
     pub(crate) fn aside_mark_desc(&self, binding: u32, index: u32) {
-        self.aside.borrow_mut().dirty.mark_desc(binding, index);
+        let pending = {
+            let mut a = self.aside.borrow_mut();
+            a.dirty.mark_desc(binding, index);
+            SlotMasks::slot_of_desc(binding, index).filter(|&s| a.dirty.pending(s))
+        };
+        // The guard's count of descriptor writes of a pending slot (`descstage`).
+        if let Some(slot) = pending {
+            self.stage_guard_count(slot, if binding == 0 { 0 } else { 2 });
+        }
     }
 
     /// Takes `index`'s dirty-binding mask and pushes a null job (with optional stride+address
     /// update) in one borrow, skipping collection entirely when nothing is dirty or owed.
     pub(crate) fn aside_null_slot(&mut self, index: u32, stride_entry: Option<u32>) {
+        // The guard's count of null jobs of a pending slot that write something (`descstage`).
+        if self.stage_pending(index) && (stride_entry.is_some() || self.aside.borrow().dirty.get(index) != 0) {
+            self.stage_guard_count(index, 1);
+        }
         let mask = self.aside.borrow_mut().collect_null(index, stride_entry);
         if let Some(mask) = mask {
             self.desc_job(Job::Null { index, mask, stride_entry });
@@ -669,16 +791,30 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, mut job: Job, now: bool) -> Located {
+        // A pending slot's null or buffer view job (`descstage`; null jobs are counted in
+        // `aside_null_slot`): in mode 1 run here, its bytes through the sink into the setup buffer
+        // behind the staged copy, not to the helper.
+        let pending = match &job {
+            Job::Null { index, .. } => Some(*index),
+            Job::Buf(b) => Some(b.index),
+            Job::Bytes { .. } => None,
+        }
+        .filter(|&i| self.stage_pending(i));
+        if let (Some(slot), Job::Buf(_)) = (pending, &job) {
+            self.stage_guard_count(slot, 3);
+        }
+        let staged = pending.is_some() && self.aside.borrow().stage.mode == 1;
         {
             let mut a = self.aside.borrow_mut();
             if let Job::Buf(ref mut b) = job {
                 b.null_mask = a.dirty.get(b.index);
                 a.dirty.mark(b.index, b.write_mask());
             }
-            if !now && a.collect(job) {
+            if !now && a.collect_job(job) {
                 return Located::Yes;
             }
         }
+        let t0 = (staged && matches!(job, Job::Buf(_))).then(std::time::Instant::now);
         // The order rule's check (audit A0): a job run here while the helper still has a batch can
         // be overwritten by that batch's older bytes for the same slot. (A `now` job while
         // collecting: its bytes are collected by `queue_write`.) 0 since collecting stays on
@@ -708,6 +844,9 @@ impl VulkanBackend {
         let mut notes = Notes::default();
         let bufs = [self.dbuf0.buf, self.dbuf1.buf, self.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
         let r = ctx.run(&job, mem, &mut |s, o, b| self.queue_write_raw(bufs[s as usize], o, b), &mut notes);
+        if let Some(t0) = t0 {
+            self.aside.borrow_mut().stage.n.view_ns += t0.elapsed().as_nanos() as u64;
+        }
         if r != Located::Yes
             && let Job::Buf(ref b) = job
         {
@@ -943,6 +1082,35 @@ mod tests {
         assert_eq!(collect(1 << 0), vec![(0, 10)]);
         assert_eq!(collect(srv.write_mask()), vec![(1, 10), (1, 10 + crate::RAW_TWIN)]);
         assert_eq!(collect(ALL_BINDINGS), vec![(0, 10), (1, 10), (1, 10 + crate::RAW_TWIN)]);
+    }
+
+    /// The guard comes before the collect split (ruling change 2): while collecting, a pending
+    /// slot's null job and buffer view job are not collected (they run on the renderer and their
+    /// bytes go through the sink, `queue_write_raw`, into the stage list); a slot not pending and
+    /// mode 0 collect as before.
+    #[test]
+    fn a_pending_slots_jobs_are_not_collected_in_mode_1() {
+        let buf = |index| Job::Buf(BufJob { index, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(4), null_mask: 0 });
+        let mut a = Aside { collecting: true, ..Default::default() };
+        a.stage.mode = 1;
+        a.dirty.mark_desc(0, 5);
+        a.dirty.mark_desc(0, 6);
+        a.dirty.set_pending(5);
+        assert_eq!(a.collect_null(5, None), Some(1), "pending: runs now");
+        assert!(a.dirty.pending(5), "the null's take keeps the pending bit");
+        assert!(!a.collect_job(Job::Null { index: 5, mask: 1, stride_entry: None }));
+        assert!(!a.collect_job(buf(5)));
+        assert!(a.jobs.is_empty(), "nothing of slot 5 reaches the helper");
+        assert_eq!(a.collect_null(6, None), None, "not pending: collected");
+        assert!(a.collect_job(buf(6)));
+        assert!(a.collect_job(Job::Bytes { sel: 0, len: 4, off: 0, data: [0; crate::DESC_MAX] }));
+        assert_eq!(a.jobs.len(), 3);
+        // Mode 0 counts only: a pending bit never set there, and collection is unchanged.
+        let mut z = Aside { collecting: true, ..Default::default() };
+        z.dirty.mark_desc(0, 5);
+        z.dirty.set_pending(5);
+        assert_eq!(z.collect_null(5, None), None);
+        assert!(z.collect_job(buf(5)));
     }
 
     #[test]

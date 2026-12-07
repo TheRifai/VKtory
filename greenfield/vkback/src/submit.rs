@@ -51,10 +51,14 @@ impl VulkanBackend {
     /// lists' commands (VKB_REC_THREADS), the same commands in the same order. It was the A/B switch
     /// `VKB_FILL_TAPE`, removed in the merge (rule 28; image-create ABBA: take_setup 15-16 against 423-460 ms).
     pub(crate) fn take_setup(&mut self) -> Option<(Vec<vk::CommandBuffer>, Vec<Buf>)> {
+        self.stage_setup_taken();
         let cb = self.setup?;
         let fills = std::mem::take(&mut self.setup_fills);
         self.setup_bytes = 0;
         let mut out = vec![cb];
+        // The setup's last command buffer: the staged descriptor copies go at its end, after the
+        // fills and before its closing barrier (descstage.rs).
+        let mut last = cb;
         if !fills.is_empty() {
             // Taped only where the submission goes through the submission thread, which waits for the
             // replay (`flush_setup`, `submit` hand the tapes over with the batch).
@@ -66,15 +70,17 @@ impl VulkanBackend {
             if let Some(q) = q {
                 self.fill_clock_end(fcb, q, fills.len() as u32);
             }
-            if taped {
-                // The fills after the setup buffer's pieces (its closing barrier orders them: image
-                // layouts, clears), and this barrier orders the batch's lists after the fills, as the
-                // setup buffer's own closing barrier did when they were recorded into it.
-                self.barrier_all(fcb);
-                self.vk.end(fcb);
-                out.push(fcb);
-                self.pf_count("rec:  setup flush: fills taped (count only)");
-            }
+            last = fcb;
+        }
+        self.stage_emit(last);
+        if last != cb {
+            // The fills after the setup buffer's pieces (its closing barrier orders them: image
+            // layouts, clears), and this barrier orders the batch's lists after the fills, as the
+            // setup buffer's own closing barrier did when they were recorded into it.
+            self.barrier_all(last);
+            self.vk.end(last);
+            out.push(last);
+            self.pf_count("rec:  setup flush: fills taped (count only)");
         }
         self.setup = None;
         self.barrier_all(cb);
@@ -105,6 +111,7 @@ impl VulkanBackend {
     pub fn flush_setup(&mut self) {
         let t0 = crate::tick::Tick::now();
         let taken = self.take_setup();
+        self.stage_left_behind("flush_setup");
         self.pf("rec:  setup flush: take_setup (fill phases recorded, ended)", t0);
         let Some((cbs, temps)) = taken else { return };
         if self.submitter.is_some() && self.batch {
@@ -148,6 +155,22 @@ impl VulkanBackend {
         self.open.setup_sent(self.serial);
     }
 
+    /// Live debugging: every op submitted and waited for alone, with pipeline statistics per draw.
+    /// Unbatched, no slot is staged (`stage_hold` needs `batch`), but slots staged before still
+    /// wait for their carrier and the guard still holds (it tests "any slot pending", not
+    /// `batch`): the setup is flushed, the helper joined, the GPU waited for and the carriers
+    /// retired first (the ruling's change 4), so nothing is pending when unbatched work starts.
+    pub fn debug_ops(&mut self, on: bool) {
+        if on && self.batch {
+            self.flush_setup();
+            self.aside_join();
+            self.wait_gpu();
+            self.stage_none_pending("debug_ops drain");
+        }
+        self.batch = !on;
+        self.qstats = on && self.qpool != vk::QueryPool::null();
+    }
+
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
     pub(crate) fn cb_notes(&mut self) {
         for (kind, detail) in self.vk.ledger.take_bad() {
@@ -175,6 +198,7 @@ impl VulkanBackend {
             }
             (std::mem::take(&mut h.0), h.1)
         };
+        self.stage_left_behind("flush_held");
         let mut cbs = cbs;
         let tapes = std::mem::take(&mut *self.vk.pending.borrow_mut());
         let n = cbs.len() as u64;
