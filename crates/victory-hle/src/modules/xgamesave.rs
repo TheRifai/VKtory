@@ -81,6 +81,7 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+const UNREADABLE_VERSIONED_CONTAINER: &str = "versioned game save container could not be read";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -256,6 +257,20 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
+/// Reports an unreadable versioned folder once per path in this process.
+fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
+    static REPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if reported.iter().any(|seen| seen == path) {
+        return;
+    }
+    reported.push(path.to_path_buf());
+    drop(reported);
+    crate::loud::fail(UNREADABLE_VERSIONED_CONTAINER, || {
+        format!("{context}, folder {}: {error}", path.display())
+    });
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -319,8 +334,10 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") && file.contains('~') {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
+            match current(&path) {
+                Ok(Some(v)) => out.push((v.name, path)),
+                Ok(None) => {}
+                Err(e) => report_unreadable_versioned_container(&path, &e, "while listing containers"),
             }
         } else {
             // Not a container of this build. There is no conversion from an older
@@ -341,11 +358,17 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    let mut total = 0;
+    for (name, dir) in containers(root) {
+        match current_named(&dir, &name) {
+            Ok(Some(version)) => {
+                total += version.sizes().iter().map(|(_, size)| size).sum::<u64>();
+            }
+            Ok(None) => {}
+            Err(e) => report_unreadable_versioned_container(&dir, &e, "while counting quota"),
+        }
+    }
+    total
 }
 
 struct Provider {
@@ -601,7 +624,13 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
+            .filter_map(|(name, dir)| match current_named(&dir, &name) {
+                Ok(version) => version,
+                Err(e) => {
+                    report_unreadable_versioned_container(&dir, &e, "while reporting container info");
+                    None
+                }
+            })
             .map(|v| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
@@ -803,8 +832,14 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
+        match current_named(&c.dir, &c.name) {
+            Ok(Some(version)) => version.sizes(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                report_unreadable_versioned_container(&c.dir, &e, "while enumerating blobs");
+                Vec::new()
+            }
+        }
     };
     let blobs: Vec<_> = blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)).collect();
     let seen = savelog::blobs(blobs.iter().map(|(n, s)| (n.as_str(), Some(*s as usize))));
@@ -1182,6 +1217,55 @@ mod tests {
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
         Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
+    }
+
+    #[test]
+    fn unreadable_versioned_container_is_reported_without_hiding_good_saves() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join(file_name("scid"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good = container_dir(&root, "Good");
+        commit(&good, 1, "Good", "display", &[("blob", Source::Data(b"saved"))]).unwrap();
+
+        let broken = container_dir(&root, "Broken");
+        let version = broken.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join(MANIFEST), b"truncated manifest").unwrap();
+        std::fs::write(version.join("0"), b"preserve these bytes").unwrap();
+        let snapshot = || {
+            let mut files = Vec::new();
+            let mut dirs = vec![broken.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    if entry.file_type().unwrap().is_dir() {
+                        dirs.push(entry.path());
+                    } else {
+                        files.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let reports_before = crate::loud::count(UNREADABLE_VERSIONED_CONTAINER);
+
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 1);
+        assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
+        assert_eq!(read(&provider.container("Good"), None).unwrap(), [("blob".into(), b"saved".to_vec())]);
+        assert_eq!(remaining(&provider.root), QUOTA - 5);
+
+        let update = Update {
+            name: "Broken".into(),
+            dir: broken.clone(),
+            display: Some("replacement".into()),
+            changes: vec![("blob".into(), Some(b"new data".to_vec()))],
+        };
+        assert_eq!(update.submit(), NO_ACCESS);
+        assert_eq!(snapshot(), before);
+        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 1);
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
