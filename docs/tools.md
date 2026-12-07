@@ -282,8 +282,9 @@ Run `"$VKB_DXIL_PROBE" --resource-bindings` for an explicit probe path, or run t
 `$VKTORY_DATA/vkback/dxil-probe` with that flag. This takes one process invocation, with no shader
 input or GPU work. It prints the resource set followed by the sampled-image, storage-image,
 uniform-texel-buffer, storage-texel-buffer, read-only SSBO, read-write SSBO and uniform-buffer
-bindings. The current report is `0 0 0 1 1 1 1 1`. The comparison lives in
-`shader::check_probe_bindings` and also applies to `vk-xlcost`.
+bindings. `shader::check_probe_bindings` derives the expected line from the renderer's layout
+constants. With the current layout, the probe prints `0 0 0 1 1 1 1 1`. The check also applies
+to `vk-xlcost`.
 
 The probe binary's hash selects a new translation database after rebuilding. Old databases can
 stay on disk. The check covers the probe's resource binding map. See the [run setup learning](learnings/running-the-game.md).
