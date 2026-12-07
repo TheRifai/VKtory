@@ -102,24 +102,6 @@ fn file_name(name: &str) -> String {
         .collect()
 }
 
-/// The name behind a file name from [`file_name`]; `None` for other files.
-fn decode(file: &str) -> Option<String> {
-    if file.contains('.') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut bytes = file.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 /// The container's folder: its name made safe, cut short, then `~` and a
 /// hash of the exact name (64-bit FNV-1a, stable across builds).
 fn container_dir(root: &Path, name: &str) -> PathBuf {
@@ -323,8 +305,8 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
+/// The containers under a provider's root, by exact name. Only `name~hash`
+/// folders are containers; any other folder is left as it is, unlisted.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -339,41 +321,16 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
+        } else {
+            // Not a container of this build. There is no conversion from an older
+            // layout on purpose (#78, rule 33): no build wrote one, and a folder of
+            // that shape cannot be told from one a user made, which a conversion
+            // would delete. So it is left untouched and not listed.
+            tracing::warn!(folder = %path.display(), "not a game save container of this build; left untouched");
         }
     }
     out.sort();
     out
-}
-
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
-    }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::info!(container = name, "game save moved to the versioned layout");
-    Some(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -427,7 +384,7 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        containers(&root); // names any folder that is not a container, at start
         Ok(Provider { root })
     }
 
@@ -1306,9 +1263,7 @@ mod tests {
         for name in ["Save_1", "slot/2", "a.b c%", "\u{e9}t\u{e9}"] {
             let file = file_name(name);
             assert!(!file.contains(['.', '/', ' ']), "{file}");
-            assert_eq!(decode(&file).as_deref(), Some(name));
         }
-        assert_eq!(decode("x.new"), None);
         for good in ["Profile/Slot_1", "a/b/Save-2.sav", "x", &"a".repeat(256)] {
             assert!(valid_container(good), "{good}");
         }
@@ -1350,34 +1305,74 @@ mod tests {
         }
     }
 
+    /// A folder that is not a `name~hash` container (one a user made, or one
+    /// in an older layout) is never converted, written or removed (#78).
     #[test]
-    fn the_old_layout_moves_over() {
+    fn a_folder_that_is_not_a_container_is_left_alone() {
         let saves = tempfile::tempdir().unwrap();
         let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        let backup = root.join("backup");
+        std::fs::create_dir_all(backup.join("inner")).unwrap();
+        std::fs::write(backup.join("inner").join("copy"), b"inner copy").unwrap();
+        std::fs::write(backup.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(backup.join("readme"), b"readme").unwrap();
         let old = root.join("Player");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("Save%20Game%20Data"), b"data").unwrap();
-        std::fs::write(old.join("Save%20Game%20Header"), b"header").unwrap();
-        std::fs::write(old.join("Save%20Game%20Data.new"), b"half").unwrap();
         std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
+        assert_eq!(update(&root, "real", &[("a", Some("kept"))]), S_OK);
+        let files = |dir: &Path| {
+            let mut out = Vec::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    if e.path().is_dir() {
+                        stack.push(e.path());
+                    } else {
+                        out.push((e.path(), std::fs::read(e.path()).unwrap()));
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let entries = |dir: &Path| {
+            let mut out: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
+            out.sort();
+            out
+        };
+        let (backup_files, old_files, root_entries) = (files(&backup), files(&old), entries(&root));
+
         let p = Provider::open(saves.path(), Some("scid")).unwrap();
-        assert!(!old.exists());
+        for _ in 0..2 {
+            let _saves = saves_lock();
+            let names: Vec<String> = containers(&p.root).into_iter().map(|c| c.0).collect();
+            assert_eq!(names, ["Slot"]);
+        }
+        assert_eq!((files(&backup), files(&old), entries(&root)), (backup_files.clone(), old_files.clone(), root_entries));
+        assert_eq!(read(&p.container("Player"), None), Err(BLOB_NOT_FOUND));
+
+        // A new container under the old folder's name lives beside it.
         let c = p.container("Player");
-        let blobs = read(&c, None).unwrap();
-        assert_eq!(
-            blobs,
-            [
-                ("Save Game Data".into(), b"data".to_vec()),
-                ("Save Game Header".into(), b"header".to_vec())
-            ]
-        );
-        let v = current_named(&c.dir, "Player").unwrap().unwrap();
-        assert_eq!((v.dir.file_name(), v.display.as_str()), (Some("v1".as_ref()), "Chapter 1"));
+        let u = Update {
+            name: c.name.clone(),
+            dir: c.dir.clone(),
+            display: None,
+            changes: vec![("Save Game Data".into(), Some(b"new".to_vec()))],
+        };
+        assert_eq!(u.submit(), S_OK);
+        let p = Provider::open(saves.path(), Some("scid")).unwrap();
+        let _saves = saves_lock();
+        let names: Vec<String> = containers(&p.root).into_iter().map(|c| c.0).collect();
+        drop(_saves);
+        assert_eq!(names, ["Player", "Slot"]);
+        assert_eq!(read(&p.container("Player"), None).unwrap(), [("Save Game Data".into(), b"new".to_vec())]);
+        assert_eq!((files(&backup), files(&old)), (backup_files, old_files));
     }
 
     /// An empty configuration id names none. As a folder name it would be
-    /// the folder every configuration lives in, whose folders then look
-    /// like containers of the old layout and are converted away.
+    /// the folder every configuration lives in, whose folders would then
+    /// be taken for containers (they once were, and were converted away).
     #[test]
     fn an_empty_configuration_id_is_the_default_one() {
         let saves = tempfile::tempdir().unwrap();
