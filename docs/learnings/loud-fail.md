@@ -29,7 +29,8 @@
   Vulkan the driver keeps itself. The bit's name is not public. So exactly this shape (0x10, source = destination, a
   depth resource) is accepted as the note "depth copied onto itself with console flag 0x10: metadata rebuild in place,
   nothing to copy" (`vkback/src/copyx.rs`); every other nonzero CopyResourceX value stays the rule-32 error, now with
-  both resources' size and format. The list stage forwards a CopyResourceX to its list only when its flags are nonzero
+  both resources' size and format. That judgement is made when the list runs (`copyx.rs` `copy_x_flags`, called
+  from `copy_resource`), not where the lists are staged. The list stage forwards a CopyResourceX to its list only when its flags are nonzero
   (flags 0 cost nothing); live.rs pairs it with the plain call after it ("console X call not followed by its plain
   call" if not). The Vulkan calls are unchanged (the self-copy was skipped before too). *Rule:* accept a console value
   only in the shape the evidence shows, never the bit in general.

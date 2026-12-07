@@ -681,9 +681,11 @@ to translate or compile new shaders are exempt and reported separately.
   error (D3D12's ADD and CLAMP are explicit arms).
 - **Done (disroot #75):** a graphics description that names more than 8 render targets is refused where it is
   decoded (`frame/src/gfx.rs`, reported through `beyond_d3d12`); the count clamps in vkback are gone.
-- **Known (left):** the flags words of ListResetX, CopyResourceX and CopyTextureRegionX are decoded and any
-  nonzero value is loud (`liststage.rs` `check_x_flags`), except one explained CopyResourceX value: 0x10 on a
-  depth resource copied onto itself (issue #77, `copyx.rs`, docs/learnings/loud-fail.md). `copy_memory` ignores
+- **Known (left):** the flags words of ListResetX, CopyResourceX and CopyTextureRegionX are decoded. Nonzero
+  ListResetX and CopyTextureRegionX values are loud where the lists are staged (`liststage.rs` `check_x_flags`).
+  A nonzero CopyResourceX value goes on to its list and is judged when the list runs (`copyx.rs`
+  `copy_x_flags`): loud, except one explained value, 0x10 on a depth resource copied onto itself (issue #77,
+  docs/learnings/loud-fail.md). `copy_memory` ignores
   its flags word (`lib.rs` `copy_memory`, `_flags`): decode it or show it carries nothing.
 - **Start:** the sites above.
 

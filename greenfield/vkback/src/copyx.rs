@@ -38,23 +38,30 @@ pub(crate) fn classify(flags: u32, same: bool, depth: bool) -> XFlags {
     }
 }
 
-/// A resource for the loud line: size, layers, levels and format, or that it is unknown.
-fn desc(i: Option<crate::Img>) -> String {
-    i.map_or_else(|| "unknown".into(), |i| format!("{}x{} x{} mips {} {:?}{}", i.desc.width, i.desc.height, i.layers, i.mips, i.fmt, if i.depth { " depth" } else { "" }))
+/// A resource for the loud line: an image's size, layers, levels and format, a buffer's size, or that it
+/// is unknown to the backend.
+fn desc(img: Option<crate::Img>, buf_size: Option<u64>) -> String {
+    match (img, buf_size) {
+        (Some(i), _) => format!("{}x{} x{} mips {} {:?}{}", i.desc.width, i.desc.height, i.layers, i.mips, i.fmt, if i.depth { " depth" } else { "" }),
+        (None, Some(n)) => format!("buffer {n} bytes"),
+        (None, None) => "unknown".into(),
+    }
 }
 
 impl crate::VulkanBackend {
     /// In `copy_resource` after both images are made: true when the call is done (the accepted case).
     pub(crate) fn copy_x_flags(&mut self, dst: u64, src: u64, flags: u32) -> bool {
         let (d, s) = (self.images.get(&dst).copied(), self.images.get(&src).copied());
+        // Plain values only; the text is made when a line is printed (the note runs once a frame in bursts).
+        let (dn, sn) = (self.buffers.get(&dst).map(|&(_, n)| n), self.buffers.get(&src).map(|&(_, n)| n));
         match classify(flags, dst == src, d.is_some_and(|i| i.depth)) {
             XFlags::Plain => false,
             XFlags::DepthSelfCopy => {
-                self.note("depth copied onto itself with console flag 0x10: metadata rebuild in place, nothing to copy", || format!("{dst:#x} {}", desc(d)));
+                self.note("depth copied onto itself with console flag 0x10: metadata rebuild in place, nothing to copy", || format!("{dst:#x} {}", desc(d, dn)));
                 true
             }
             XFlags::Undecoded => {
-                self.fail("console flags of a list call not decoded (nonzero)", || format!("CopyResourceX flags {flags:#x}: dst {dst:#x} {}, src {src:#x} {}", desc(d), desc(s)));
+                self.fail("console flags of a list call not decoded (nonzero)", || format!("CopyResourceX flags {flags:#x}: dst {dst:#x} {}, src {src:#x} {}", desc(d, dn), desc(s, sn)));
                 false
             }
         }
@@ -79,5 +86,16 @@ mod tests {
                 assert_eq!(classify(f, same, depth), XFlags::Undecoded, "{f:#x} {same} {depth}");
             }
         }
+    }
+
+    #[test]
+    fn desc_names_an_image_a_buffer_or_unknown() {
+        use ash::vk;
+        use frame::d3d::ResourceDesc;
+        let rd = ResourceDesc { dimension: 3, alignment: 0, width: 2560, height: 1440, depth_or_array: 1, mips: 1, format: 0, samples: 1, quality: 0, layout: 0, flags: 0 };
+        let img = crate::Img { image: vk::Image::null(), mem: vk::DeviceMemory::null(), desc: rd, fmt: vk::Format::D32_SFLOAT_S8_UINT, bpp: 8, layers: 1, mips: 1, depth: true, base: 0 };
+        assert_eq!(desc(Some(img), None), "2560x1440 x1 mips 1 D32_SFLOAT_S8_UINT depth");
+        assert_eq!(desc(None, Some(65536)), "buffer 65536 bytes");
+        assert_eq!(desc(None, None), "unknown");
     }
 }

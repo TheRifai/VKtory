@@ -333,6 +333,10 @@ fn check_x_flags(entry: u16, this: u64, args: &[u8]) -> bool {
 /// the same list (victory-gpu list.rs `copy_resource_x`); a list is recorded by one thread.
 pub(super) fn x_flags_before(calls: &[Rec], i: usize, dst: u64, src: u64) -> u32 {
     let Some(p) = i.checked_sub(1).and_then(|j| calls.get(j)) else { return 0 };
+    // Most plain copies follow a barrier or a draw: look at the entry before decoding anything.
+    if p.entry != Entry::CopyResourceX as u16 {
+        return 0;
+    }
     match decode::decode_call(p.entry, p.this, &p.args) {
         Ok(decode::CallRec { call: Call::CopyResourceX { dst: d, src: s, flags }, .. }) if d == dst && s == src => flags,
         _ => 0,
