@@ -24,7 +24,8 @@ pub struct PipelineInfo {
     /// (stage name, shader index).
     pub shaders: Vec<(String, ShaderIdx)>,
     pub graphics: Option<Box<GraphicsState>>,
-    /// The graphics-state blob did not parse (never in rec5-v2).
+    /// The graphics-state blob did not parse: cut short or past D3D12's limits (`GraphicsState::parse`);
+    /// vkback refuses to build such a pipeline (`build_pipeline_inner`).
     pub graphics_bad: bool,
 }
 
