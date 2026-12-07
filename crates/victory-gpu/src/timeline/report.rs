@@ -982,16 +982,6 @@ mod tests {
         });
         assert!(own_frame, "wait site {site:?} has no location from the test executable");
 
-        // Keep dbghelp's actual lookup under test on this exact contended
-        // wait stack. On some Proton builds it returns module offsets only;
-        // issue #47 tracks the missing function names on those builds.
-        let mut resolved_names = Names::new();
-        let resolved_site = resolved_names.site(stack);
-        assert!(
-            resolved_site.contains("real_waits_are_recorded"),
-            "issue #47: expected the contended wait site to name its test caller, got {resolved_site:?}"
-        );
-
         let mut json = Vec::new();
         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
@@ -1002,5 +992,15 @@ mod tests {
         );
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
+
+        // On this machine the real lookup passes in the default test profile
+        // and returns module offsets in the diagnostic profile. The profile-level
+        // cause (debug info, inlining, or dbghelp behavior) is not established.
+        let mut resolved_names = Names::new();
+        let resolved_site = resolved_names.site(stack);
+        assert!(
+            resolved_site.contains("real_waits_are_recorded"),
+            "issue #47: expected the contended wait site to name its test caller, got {resolved_site:?}"
+        );
     }
 }
