@@ -49,21 +49,29 @@ struct Inter {
     h: u32,
 }
 
+/// One blit slot's part (ring.rs): a set bound in a pending command buffer may not be written, a view
+/// read by a pending blit may not be destroyed, and the intermediate is written by each slot's dispatch.
+#[derive(Default)]
+struct Part {
+    set: vk::DescriptorSet,
+    inter: Option<Inter>,
+    /// The view of the source frame in the slot's set, replaced at the slot's next present (the image
+    /// handle may be a new image; the slot's previous blit is done before the slot records again).
+    src_view: vk::ImageView,
+    /// Both timestamps of the slot's last recorded frame are written (and not read yet).
+    pending: bool,
+}
+
 pub struct Scale {
     dev: ash::Device,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    inter: Option<Inter>,
-    /// The view of the source frame in the descriptor set, replaced every present (the image
-    /// handle may be a new image; the previous present is done before the next one records).
-    src_view: vk::ImageView,
+    /// Per blit slot; slot `k` owns queries `2k` and `2k + 1`.
+    parts: Vec<Part>,
     queries: vk::QueryPool,
     period_ns: f64,
-    /// Both timestamps of the last recorded frame are written (and not read yet).
-    pending: bool,
     /// (samples, sum ms, max ms) of the recorded section since the last log line.
     stats: (u32, f64, f64),
 }
@@ -84,7 +92,8 @@ pub fn flags_for(d: &Dev, fmt: vk::Format) -> Option<u32> {
 }
 
 impl Scale {
-    pub fn new(d: &Dev) -> Result<Scale, String> {
+    /// The filter for `slots` blit slots (ring.rs).
+    pub fn new(d: &Dev, slots: usize) -> Result<Scale, String> {
         let e = |what: &str, x: vk::Result| format!("present scale {what}: {x}");
         unsafe {
             let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -98,12 +107,9 @@ impl Scale {
                 layout: vk::PipelineLayout::null(),
                 pipe: vk::Pipeline::null(),
                 pool: vk::DescriptorPool::null(),
-                set: vk::DescriptorSet::null(),
-                inter: None,
-                src_view: vk::ImageView::null(),
+                parts: vec![],
                 queries: vk::QueryPool::null(),
                 period_ns: f64::from(d.instance.get_physical_device_properties(d.phys).limits.timestamp_period),
-                pending: false,
                 stats: (0, 0.0, 0.0),
             };
             // From here on Drop frees what was made.
@@ -116,30 +122,36 @@ impl Scale {
             let p = d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
             d.dev.destroy_shader_module(m, None);
             s.pipe = p.map_err(|(_, x)| e("pipeline", x))?[0];
+            let n = slots as u32;
             let sizes = [
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1),
-                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1),
+                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(n),
+                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(n),
             ];
-            s.pool = d.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|x| e("pool", x))?;
-            s.set = d.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(s.pool).set_layouts(&sl)).map_err(|x| e("set", x))?[0];
-            s.queries = d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).map_err(|x| e("queries", x))?;
+            s.pool = d.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(n).pool_sizes(&sizes), None).map_err(|x| e("pool", x))?;
+            let layouts = vec![s.set_layout; slots];
+            let sets = d.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(s.pool).set_layouts(&layouts)).map_err(|x| e("set", x))?;
+            s.parts = sets.into_iter().map(|set| Part { set, ..Part::default() }).collect();
+            s.queries = d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * n), None).map_err(|x| e("queries", x))?;
             Ok(s)
         }
     }
 
-    /// The intermediate image the filter writes (valid after `prepare`).
-    pub fn image(&self) -> vk::Image {
-        self.inter.as_ref().map_or(vk::Image::null(), |i| i.image)
+    /// The intermediate image slot `k`'s filter writes (valid after `prepare`).
+    pub fn image(&self, k: usize) -> vk::Image {
+        self.parts[k].inter.as_ref().map_or(vk::Image::null(), |i| i.image)
     }
 
-    /// Makes ready one frame: the intermediate for `bw` x `bh` (made again when the size changed;
-    /// the previous present is done, see `Presenter::show`), a view of `src` and the descriptors.
-    pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, src: vk::Image, fmt: vk::Format, bw: u32, bh: u32) -> Result<(), String> {
+    /// Makes ready one frame in blit slot `k`: its intermediate for `bw` x `bh` (made again when the size
+    /// changed), a view of `src` and its descriptors. The slot is free (ring.rs): its last blit is done.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, k: usize, src: vk::Image, fmt: vk::Format, bw: u32, bh: u32) -> Result<(), String> {
+        let dev = self.dev.clone();
+        let part = &mut self.parts[k];
         unsafe {
-            if self.inter.as_ref().is_some_and(|i| (i.w, i.h) != (bw, bh)) {
-                self.free_inter();
+            if part.inter.as_ref().is_some_and(|i| (i.w, i.h) != (bw, bh)) {
+                free_inter(&dev, part);
             }
-            if self.inter.is_none() {
+            if part.inter.is_none() {
                 let ci = vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(vk::Format::R8G8B8A8_UNORM)
@@ -170,7 +182,7 @@ impl Scale {
                         return Err(e);
                     }
                 };
-                self.inter = Some(Inter { image, mem, view, w: bw, h: bh });
+                part.inter = Some(Inter { image, mem, view, w: bw, h: bh });
                 let b = vk::ImageMemoryBarrier::default()
                     .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -179,54 +191,55 @@ impl Scale {
                     .subresource_range(super::color_range());
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[b]);
             }
-            if self.src_view != vk::ImageView::null() {
-                d.dev.destroy_image_view(self.src_view, None);
-                self.src_view = vk::ImageView::null();
+            if part.src_view != vk::ImageView::null() {
+                d.dev.destroy_image_view(part.src_view, None);
+                part.src_view = vk::ImageView::null();
             }
-            self.src_view = d.dev.create_image_view(&view_info(src, fmt), None).map_err(|e| format!("present scale source view: {e}"))?;
-            let s = [vk::DescriptorImageInfo::default().image_view(self.src_view).image_layout(vk::ImageLayout::GENERAL)];
-            let o = [vk::DescriptorImageInfo::default().image_view(self.inter.as_ref().unwrap().view).image_layout(vk::ImageLayout::GENERAL)];
+            part.src_view = d.dev.create_image_view(&view_info(src, fmt), None).map_err(|e| format!("present scale source view: {e}"))?;
+            let s = [vk::DescriptorImageInfo::default().image_view(part.src_view).image_layout(vk::ImageLayout::GENERAL)];
+            let o = [vk::DescriptorImageInfo::default().image_view(part.inter.as_ref().unwrap().view).image_layout(vk::ImageLayout::GENERAL)];
             let w = [
-                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s),
-                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&o),
+                vk::WriteDescriptorSet::default().dst_set(part.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s),
+                vk::WriteDescriptorSet::default().dst_set(part.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&o),
             ];
             d.dev.update_descriptor_sets(&w, &[]);
             Ok(())
         }
     }
 
-    /// Records the dispatch (after the barrier that makes the source readable).
-    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), flags: u32) {
+    /// Records slot `k`'s dispatch (after the barrier that makes the source readable).
+    pub unsafe fn record(&self, cb: vk::CommandBuffer, k: usize, src: (u32, u32), dst: (u32, u32), flags: u32) {
         let p = Push { src: [src.0 as i32, src.1 as i32], dst: [dst.0 as i32, dst.1 as i32], flags };
         unsafe {
             self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
-            self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+            self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.parts[k].set], &[]);
             self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts((&raw const p).cast::<u8>(), std::mem::size_of::<Push>()));
             self.dev.cmd_dispatch(cb, dst.0.div_ceil(8), dst.1.div_ceil(8), 1);
         }
     }
 
-    /// The frame's GPU time section (barrier wait to the last copy) is two timestamps in `cb`.
-    pub unsafe fn stamp_begin(&mut self, cb: vk::CommandBuffer) {
+    /// The frame's GPU time section (barrier wait to the last copy) is two timestamps in `cb`, in slot `k`'s pair.
+    pub unsafe fn stamp_begin(&mut self, cb: vk::CommandBuffer, k: usize) {
+        let q = 2 * k as u32;
         unsafe {
-            self.dev.cmd_reset_query_pool(cb, self.queries, 0, 2);
-            self.dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, self.queries, 0);
+            self.dev.cmd_reset_query_pool(cb, self.queries, q, 2);
+            self.dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, self.queries, q);
         }
     }
 
-    pub unsafe fn stamp_end(&mut self, cb: vk::CommandBuffer) {
-        unsafe { self.dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, self.queries, 1) };
-        self.pending = true;
+    pub unsafe fn stamp_end(&mut self, cb: vk::CommandBuffer, k: usize) {
+        unsafe { self.dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, self.queries, 2 * k as u32 + 1) };
+        self.parts[k].pending = true;
     }
 
-    /// Reads the last frame's timestamps (call once its fence is signalled) and logs the average and
-    /// the worst every 256 frames.
-    pub fn collect(&mut self, log: &mut dyn FnMut(&str), what: &str) {
-        if !std::mem::take(&mut self.pending) {
+    /// Reads slot `k`'s timestamps (call once its fence is signalled) and logs the average and the worst
+    /// every 256 frames.
+    pub fn collect(&mut self, k: usize, log: &mut dyn FnMut(&str), what: &str) {
+        if !std::mem::take(&mut self.parts[k].pending) {
             return;
         }
         let mut t = [0u64; 2];
-        let r = unsafe { self.dev.get_query_pool_results(self.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64) };
+        let r = unsafe { self.dev.get_query_pool_results(self.queries, 2 * k as u32, &mut t, vk::QueryResultFlags::TYPE_64) };
         if r.is_err() {
             return;
         }
@@ -240,13 +253,19 @@ impl Scale {
         }
     }
 
-    fn free_inter(&mut self) {
-        if let Some(i) = self.inter.take() {
-            unsafe {
-                self.dev.destroy_image_view(i.view, None);
-                self.dev.destroy_image(i.image, None);
-                self.dev.free_memory(i.mem, None);
-            }
+    /// Slot `k`'s blit never ran (its submission failed): its timestamps are not read.
+    pub fn forget(&mut self, k: usize) {
+        self.parts[k].pending = false;
+    }
+}
+
+/// Frees a part's intermediate (its slot's blit is done).
+fn free_inter(dev: &ash::Device, part: &mut Part) {
+    if let Some(i) = part.inter.take() {
+        unsafe {
+            dev.destroy_image_view(i.view, None);
+            dev.destroy_image(i.image, None);
+            dev.free_memory(i.mem, None);
         }
     }
 }
@@ -259,9 +278,11 @@ impl Drop for Scale {
     /// The device is idle (Presenter's drop).
     fn drop(&mut self) {
         unsafe {
-            self.free_inter();
-            if self.src_view != vk::ImageView::null() {
-                self.dev.destroy_image_view(self.src_view, None);
+            for mut part in std::mem::take(&mut self.parts) {
+                free_inter(&self.dev, &mut part);
+                if part.src_view != vk::ImageView::null() {
+                    self.dev.destroy_image_view(part.src_view, None);
+                }
             }
             self.dev.destroy_query_pool(self.queries, None);
             self.dev.destroy_descriptor_pool(self.pool, None);
