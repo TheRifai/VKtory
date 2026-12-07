@@ -948,6 +948,10 @@ impl VulkanBackend {
             // The pipeline-statistics pool for live debugging (`debug_ops`), made at every start.
             let flags = vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS | if be.d.mesh_queries { vk::QueryPipelineStatisticFlags::TASK_SHADER_INVOCATIONS_EXT | vk::QueryPipelineStatisticFlags::MESH_SHADER_INVOCATIONS_EXT } else { vk::QueryPipelineStatisticFlags::empty() };
             be.qpool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(1).pipeline_statistics(flags), None).map_err(|e| format!("query pool: {e}"))?;
+            // VKB_NO_PIPELINE_CACHE (debug; owner: the pipelines-built-ahead plan, ROADMAP row 6): set =
+            // no Vulkan pipeline cache file is loaded or saved (RADV's own disk cache still works); the
+            // warm-up runs either way (`warm_init`). Reason: the A/B that decides whether our own file,
+            // over its load limit today, stays. Removed when that A/B is decided.
             be.pcache_path = if crate::envc!("VKB_NO_PIPELINE_CACHE").ok().map(std::ffi::OsStr::new).is_some() { None } else { pipejob::cache_path(&be.d.instance.get_physical_device_properties(be.d.phys)) };
             be.pcache_off = pipejob::cache_skip_reason(std::env::var("MESA_VK_TRACE").ok().as_deref(), std::env::var("ENABLE_VULKAN_RENDERDOC_CAPTURE").ok().as_deref());
             let (cache, how) = pipejob::load_cache(&be.d.dev, be.pcache_path.as_ref(), be.pcache_off);
@@ -2109,9 +2113,11 @@ impl VulkanBackend {
     }
 
     /// Live: the warm-up list (`warm`), empty until the start read brings the store's pipelines
-    /// (`warm_loaded`). None without a pipeline cache, as before.
+    /// (`warm_loaded`). Independent of the Vulkan pipeline cache file (`pcache_path`, off under
+    /// `VKB_NO_PIPELINE_CACHE`): the list is the shader store's record (warm.rs), so a run without
+    /// the file still starts the pipelines earlier runs drew with.
     pub fn warm_init(&mut self) {
-        self.warm = self.pcache_path.is_some().then(warm::Warm::default);
+        self.warm = Some(warm::Warm::default());
     }
 
     /// Live: the title created pipeline `id` (at the event, before its first use): started early

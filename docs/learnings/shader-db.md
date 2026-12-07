@@ -147,6 +147,11 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   `tr-309e8bb5cf0d9306` and read `tr-e3d4e7b017d81a15`: 3,844 shaders translated during play, and nothing in the
   logs said the run was cold. How to spot it: `<run>/warm-key.txt` (play.sh compares the two keys after the run,
   `COLD:` on a mismatch) and the `N stale of M` line at the end of `<run>/store-warm.txt`.
+- **The warm-up was tied to the Vulkan pipeline cache file** until 2026-12-07 (builds-deep ruling, groundwork 5):
+  `warm_init` made the list only when the cache file had a path, a leftover of the warm list file that once sat
+  beside it. `VKB_NO_PIPELINE_CACHE=1` therefore also turned the warm-up off, and an A/B "without our cache
+  file" would have measured "without the warm-up". A switch that turns one thing off must be checked for what
+  else reads the value it clears.
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 
