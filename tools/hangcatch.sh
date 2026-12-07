@@ -91,6 +91,8 @@ while :; do
     sleep 1
     look
     [ "$GONE" = 1 ] && break
+    # play.sh started this catcher and waits for the run: once it is gone the run is over, EXIT line seen or not.
+    kill -0 "$PPID" 2>/dev/null || { echo "hangcatch: play.sh gone at $(date +%T), no hang seen ($last host lines)"; exit 0; }
     now=$(date +%s) n=$((last + ${NEW:-0}))
     [ "$n" -gt "$last" ] && { last=$n; tlast=$now; }
     [ "$armed" = 0 ] && [ "$n" -ge 3 ] && { armed=1; echo "hangcatch: armed at $(date +%T) ($n host lines)"; }
