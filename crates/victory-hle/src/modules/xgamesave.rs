@@ -306,7 +306,8 @@ fn commit(
 }
 
 /// The containers under a provider's root, by exact name. Only `name~hash`
-/// folders are containers; any other folder is left as it is, unlisted.
+/// folders are containers. A `name~hash.gone` folder is one [`delete`] set
+/// aside and is removed here. Any other folder is left as it is, unlisted.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -315,7 +316,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if !path.is_dir() {
             continue;
         }
-        if file.ends_with(".gone") {
+        if file.ends_with(".gone") && file.contains('~') {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
             if let Ok(Some(v)) = current(&path) {
@@ -326,7 +327,13 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             // layout on purpose (#78, rule 33): no build wrote one, and a folder of
             // that shape cannot be told from one a user made, which a conversion
             // would delete. So it is left untouched and not listed.
-            tracing::warn!(folder = %path.display(), "not a game save container of this build; left untouched");
+            // Named once per folder: this runs on every listing, quota count and save.
+            static NAMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if !named.contains(&path) {
+                tracing::warn!(folder = %path.display(), "not a game save container of this build; left untouched");
+                named.push(path);
+            }
         }
     }
     out.sort();
@@ -384,7 +391,9 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // names any folder that is not a container, at start
+        // At start: removes the folders `delete` set aside, and names any folder
+        // that is not a container.
+        containers(&root);
         Ok(Provider { root })
     }
 
@@ -1319,7 +1328,13 @@ mod tests {
         let old = root.join("Player");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("Save%20Game%20Data"), b"data").unwrap();
+        std::fs::write(old.join("Save%20Game%20Header"), b"header").unwrap();
         std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
+        // A user's folder whose name ends in `.gone`: only `delete`'s `name~hash.gone` is removed.
+        let user_gone = root.join("old.gone");
+        std::fs::create_dir_all(&user_gone).unwrap();
+        std::fs::write(user_gone.join("keep"), b"keep").unwrap();
+        // One real container, `Slot` (the helper's name; "real" is its display name).
         assert_eq!(update(&root, "real", &[("a", Some("kept"))]), S_OK);
         let files = |dir: &Path| {
             let mut out = Vec::new();
@@ -1341,7 +1356,8 @@ mod tests {
             out.sort();
             out
         };
-        let (backup_files, old_files, root_entries) = (files(&backup), files(&old), entries(&root));
+        let (backup_files, old_files, gone_files) = (files(&backup), files(&old), files(&user_gone));
+        let root_entries = entries(&root);
 
         let p = Provider::open(saves.path(), Some("scid")).unwrap();
         for _ in 0..2 {
@@ -1349,7 +1365,10 @@ mod tests {
             let names: Vec<String> = containers(&p.root).into_iter().map(|c| c.0).collect();
             assert_eq!(names, ["Slot"]);
         }
-        assert_eq!((files(&backup), files(&old), entries(&root)), (backup_files.clone(), old_files.clone(), root_entries));
+        assert_eq!(
+            (files(&backup), files(&old), files(&user_gone), entries(&root)),
+            (backup_files.clone(), old_files.clone(), gone_files.clone(), root_entries.clone())
+        );
         assert_eq!(read(&p.container("Player"), None), Err(BLOB_NOT_FOUND));
 
         // A new container under the old folder's name lives beside it.
@@ -1367,12 +1386,16 @@ mod tests {
         drop(_saves);
         assert_eq!(names, ["Player", "Slot"]);
         assert_eq!(read(&p.container("Player"), None).unwrap(), [("Save Game Data".into(), b"new".to_vec())]);
-        assert_eq!((files(&backup), files(&old)), (backup_files, old_files));
+        assert_eq!((files(&backup), files(&old), files(&user_gone)), (backup_files, old_files, gone_files));
+        let added: Vec<_> = entries(&root).into_iter().filter(|e| !root_entries.contains(e)).collect();
+        assert_eq!(added, [c.dir.file_name().unwrap().to_owned()], "exactly the new container's folder");
+        assert_eq!(entries(&root).len(), root_entries.len() + 1);
     }
 
     /// An empty configuration id names none. As a folder name it would be
-    /// the folder every configuration lives in, whose folders would then
-    /// be taken for containers (they once were, and were converted away).
+    /// the folder every configuration lives in, so it is the default
+    /// configuration's folder instead, and other configurations' saves stay
+    /// out of its listing and untouched.
     #[test]
     fn an_empty_configuration_id_is_the_default_one() {
         let saves = tempfile::tempdir().unwrap();
