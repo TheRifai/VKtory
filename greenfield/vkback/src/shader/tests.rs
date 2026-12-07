@@ -337,7 +337,9 @@ fn incompatible_probe_has_no_cache_folder() {
     for probe in [&old, &wrong, &failed] {
         let err = settled(|| cache_folder(&d.join("missing-translator"), probe, HOST)).unwrap_err();
         assert!(err.contains("incompatible dxil-probe resource bindings"), "{err}");
-        assert!(err.contains("tools/build-dxil-probe.sh"), "{err}");
+        assert!(err.contains("set VKB_DXIL_PROBE"), "{err}");
+        // The hint names no script that replaces the default probe other builds may still use.
+        assert!(!err.contains("build-dxil-probe.sh"), "{err}");
         assert!(err.contains(probe.to_str().unwrap()), "{err}");
     }
     let _ = std::fs::remove_dir_all(&d);

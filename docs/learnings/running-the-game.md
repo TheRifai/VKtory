@@ -14,7 +14,8 @@
   and restoration. Otherwise a second run can replace the shared prefix save before waiting for the
   GPU lock (reproduced with two concurrent fixture runs, 2026-12-02).
 - The shader-store warm-up and live renderer check the installed probe's resource bindings before
-  deriving a cache key. Rebuild an incompatible probe with `tools/build-dxil-probe.sh`.
+  deriving a cache key. With an incompatible probe, set `VKB_DXIL_PROBE` to a probe built from this
+  tree (docs/tools.md, "Installed DXIL probe binding check").
 
 ## Rules that came from incidents
 

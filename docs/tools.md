@@ -275,8 +275,10 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
 
 The shader-store warm-up and live renderer check the probe's resource bindings before selecting a
 translation database. The live check also applies with `STORE_WARM=0`. Use the reported executable
-path to see which probe the process selected. Rebuild it with `tools/build-dxil-probe.sh`. If
-`VKB_DXIL_PROBE` selects a different path, point it at the rebuilt executable.
+path to see which probe the process selected. Set `VKB_DXIL_PROBE` to a probe built from this tree's
+`greenfield/vkback/tools/probe.cpp`. `tools/build-dxil-probe.sh` builds one at the default path and
+replaces the probe there; when older builds on the same machine still use that probe, build the new
+one at its own path instead (the script's `g++` line with another `-o`) and point `VKB_DXIL_PROBE` at it.
 
 Run `"$VKB_DXIL_PROBE" --resource-bindings` for an explicit probe path, or run the default probe at
 `$VKTORY_DATA/vkback/dxil-probe` with that flag. This takes one process invocation, with no shader

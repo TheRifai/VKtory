@@ -227,7 +227,7 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
     // Set, sampled image, storage image, uniform and storage texel buffers, read-only
     // and read-write SSBOs, and uniform buffer. Same order as probe.cpp's report.
     let expected = format!("{set} {image} {image} {buffer} {buffer} {buffer} {buffer} {buffer}");
-    let fix = "run tools/build-dxil-probe.sh and update VKB_DXIL_PROBE if overridden";
+    let fix = "set VKB_DXIL_PROBE to a dxil-probe built from this tree's greenfield/vkback/tools/probe.cpp (docs/tools.md, \"Installed DXIL probe binding check\")";
     let output = Command::new(probe).arg("--resource-bindings").output()
         .map_err(|e| format!("{} --resource-bindings: {e}; {fix}", probe.display()))?;
     let reported = String::from_utf8_lossy(&output.stdout);
