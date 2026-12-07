@@ -257,14 +257,15 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
-/// Reports an unreadable versioned folder once per path in this process.
+/// Reports an unreadable versioned folder once per path and error text in this process.
 fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
-    static REPORTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static REPORTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let error = error.to_string();
     let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
-    if reported.iter().any(|seen| seen == path) {
+    if reported.iter().any(|(seen_path, seen_error)| seen_path == path && seen_error == &error) {
         return;
     }
-    reported.push(path.to_path_buf());
+    reported.push((path.to_path_buf(), error.clone()));
     drop(reported);
     crate::loud::fail(UNREADABLE_VERSIONED_CONTAINER, || {
         format!("{context}, folder {}: {error}", path.display())
@@ -1256,6 +1257,45 @@ mod tests {
         assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
         assert_eq!(read(&provider.container("Good"), None).unwrap(), [("blob".into(), b"saved".to_vec())]);
         assert_eq!(remaining(&provider.root), QUOTA - 5);
+        assert_eq!(snapshot(), before);
+
+        // A second read failure at this path has different text and must be reported too.
+        let manifest = version.join(MANIFEST);
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let after_second_failure = snapshot();
+        extern "system" fn saw_blob(_: *const BlobInfo, context: *mut c_void) -> bool {
+            // SAFETY: the test passes a live mutable bool for the duration of this callback.
+            unsafe { *context.cast::<bool>() = true; }
+            true
+        }
+        let broken_container = provider.container("Broken");
+        let mut blob_seen = false;
+        assert_eq!(
+            enumerate_blobs(
+                std::ptr::null(),
+                &broken_container,
+                std::ptr::null(),
+                (&raw mut blob_seen).cast(),
+                Some(saw_blob),
+            ),
+            S_OK
+        );
+        assert!(!blob_seen);
+        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
+        blob_seen = false;
+        assert_eq!(
+            enumerate_blobs(
+                std::ptr::null(),
+                &broken_container,
+                std::ptr::null(),
+                (&raw mut blob_seen).cast(),
+                Some(saw_blob),
+            ),
+            S_OK
+        );
+        assert!(!blob_seen);
+        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
 
         let update = Update {
             name: "Broken".into(),
@@ -1264,8 +1304,8 @@ mod tests {
             changes: vec![("blob".into(), Some(b"new data".to_vec()))],
         };
         assert_eq!(update.submit(), NO_ACCESS);
-        assert_eq!(snapshot(), before);
-        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 1);
+        assert_eq!(snapshot(), after_second_failure);
+        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
