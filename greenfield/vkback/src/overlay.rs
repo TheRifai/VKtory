@@ -58,12 +58,36 @@ pub(crate) fn set_counts(built: u64, waiting: u64, refused: u64) {
     COUNTS[2].store(refused, Relaxed);
 }
 
-/// One presenter's panel: the frame record, the pixels and the upload buffer.
+/// The panel's picture as drawn on the CPU, packed for the window: copied into a blit slot's upload buffer
+/// when that buffer holds an older generation.
+#[derive(Default)]
+struct Picture {
+    texels: Vec<u32>,
+    w: u32,
+    h: u32,
+    format: vk::Format,
+    /// Counts the drawings (0: none yet).
+    generation: u64,
+}
+
+/// One blit slot's upload buffer (present/ring.rs): written only while the slot is free.
+struct Upload {
+    buf: Buf,
+    w: u32,
+    h: u32,
+    /// The picture generation it holds.
+    generation: u64,
+}
+
+/// One presenter's panel: the frame record, the pixels and the upload buffers.
 #[derive(Default)]
 pub(crate) struct Panel {
     stats: stats::Frames,
-    /// The upload buffer and the size of the picture in it.
-    buf: Option<(Buf, u32, u32)>,
+    picture: Picture,
+    /// Per blit slot. One buffer per slot because up to three blits may read theirs at once; each holds a
+    /// picture generation, so a slot whose buffer is older than the last drawing gets the new picture before
+    /// its copy (without it a slot would show a panel up to three frames old after a redraw).
+    uploads: Vec<Option<Upload>>,
     drawn: Option<Instant>,
     sampler: Option<sysfs::Sampler>,
     /// Hidden at the last frame: the record starts again when the panel comes back.
@@ -88,9 +112,11 @@ impl Panel {
         self.stats.push(Instant::now(), shown);
     }
 
-    /// Records the copy of the panel into `dst` (in TRANSFER_DST_OPTIMAL, just composed), top left. The caller
-    /// guarantees the last submission that read the upload buffer has finished (the presenter's blit fence).
-    pub unsafe fn record(&mut self, d: &Dev, cb: vk::CommandBuffer, dst: vk::Image, extent: vk::Extent2D, format: vk::Format, log: &mut dyn FnMut(&str)) {
+    /// Records the copy of the panel into `dst` (in TRANSFER_DST_OPTIMAL, just composed), top left, from blit
+    /// slot `slot`'s upload buffer. The caller guarantees that slot's last submission has finished (its fence
+    /// was seen signalled; other slots' buffers may still be read).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record(&mut self, d: &Dev, cb: vk::CommandBuffer, slot: usize, dst: vk::Image, extent: vk::Extent2D, format: vk::Format, log: &mut dyn FnMut(&str)) {
         if !visible() {
             return;
         }
@@ -102,29 +128,41 @@ impl Panel {
         };
         let scale = (extent.height / 1080).max(1);
         let (w, h) = (canvas::WIDTH * scale, canvas::HEIGHT * scale);
-        let size = u64::from(w) * u64::from(h) * 4;
-        if self.buf.as_ref().is_none_or(|b| (b.1, b.2) != (w, h)) {
-            // SAFETY: the last submission that read the old buffer has finished (the caller's fence).
-            unsafe { self.destroy(&d.dev) };
-            match d.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC, true) {
-                Ok(b) => self.buf = Some((b, w, h)),
+        let p = &mut self.picture;
+        if (p.w, p.h, p.format) != (w, h, format) || self.drawn.is_none_or(|t| t.elapsed() >= REDRAW) {
+            let sampler = self.sampler.get_or_insert_with(sysfs::Sampler::start);
+            let [built, waiting, refused] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
+            let picture = canvas::draw(&self.stats.summary(Instant::now()), &sampler.read(), built, waiting, refused, &crate::present::skip_counts());
+            p.texels.resize((w * h) as usize, 0);
+            canvas::scale_into(&picture, scale, pack, &mut p.texels);
+            (p.w, p.h, p.format) = (w, h, format);
+            p.generation += 1;
+            self.drawn = Some(Instant::now());
+        }
+        if self.uploads.len() <= slot {
+            self.uploads.resize_with(slot + 1, || None);
+        }
+        let up = &mut self.uploads[slot];
+        if up.as_ref().is_some_and(|u| (u.w, u.h) != (w, h)) {
+            // SAFETY: the slot's last submission has finished (the caller).
+            unsafe { free_upload(&d.dev, up) };
+        }
+        if up.is_none() {
+            match d.buffer(u64::from(w) * u64::from(h) * 4, vk::BufferUsageFlags::TRANSFER_SRC, true) {
+                Ok(buf) => *up = Some(Upload { buf, w, h, generation: 0 }),
                 Err(e) => {
                     log(&format!("vkback overlay: ERROR no upload buffer ({e}); panel hidden"));
                     VISIBLE.store(false, Relaxed);
                     return;
                 }
             }
-            self.drawn = None;
         }
-        let Some((buf, ..)) = self.buf.as_ref() else { return };
-        if self.drawn.is_none_or(|t| t.elapsed() >= REDRAW) {
-            let sampler = self.sampler.get_or_insert_with(sysfs::Sampler::start);
-            let [built, waiting, refused] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
-            let picture = canvas::draw(&self.stats.summary(Instant::now()), &sampler.read(), built, waiting, refused, &crate::present::skip_counts());
-            // SAFETY: the buffer is mapped, `size` bytes long, and not in use on the GPU (see above).
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.ptr.cast::<u32>(), (w * h) as usize) };
-            canvas::scale_into(&picture, scale, pack, out);
-            self.drawn = Some(Instant::now());
+        let Some(u) = up.as_mut() else { return };
+        if u.generation != p.generation {
+            // SAFETY: the buffer is mapped, `w * h` texels long (made for this size above), and not in use on
+            // the GPU (the caller); the picture has `w * h` texels.
+            unsafe { std::ptr::copy_nonoverlapping(p.texels.as_ptr(), u.buf.ptr.cast::<u32>(), p.texels.len()) };
+            u.generation = p.generation;
         }
         let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
         let region = vk::BufferImageCopy::default()
@@ -136,18 +174,26 @@ impl Panel {
         // `w * h` texels and the copy is clipped to the image.
         unsafe {
             d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[after], &[], &[]);
-            d.dev.cmd_copy_buffer_to_image(cb, buf.buf, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            d.dev.cmd_copy_buffer_to_image(cb, u.buf.buf, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
         }
     }
 
-    /// Frees the upload buffer. The device must no longer read it.
+    /// Frees every slot's upload buffer. The device must no longer read them.
     pub unsafe fn destroy(&mut self, dev: &ash::Device) {
-        if let Some((b, ..)) = self.buf.take() {
-            // SAFETY: made by `Dev::buffer` on this device and no longer read (the caller).
-            unsafe {
-                dev.destroy_buffer(b.buf, None);
-                dev.free_memory(b.mem, None);
-            }
+        for up in &mut self.uploads {
+            // SAFETY: no longer read (the caller).
+            unsafe { free_upload(dev, up) };
+        }
+    }
+}
+
+/// Frees an upload buffer the device no longer reads.
+unsafe fn free_upload(dev: &ash::Device, up: &mut Option<Upload>) {
+    if let Some(u) = up.take() {
+        // SAFETY: made by `Dev::buffer` on this device and no longer read (the caller).
+        unsafe {
+            dev.destroy_buffer(u.buf.buf, None);
+            dev.free_memory(u.buf.mem, None);
         }
     }
 }

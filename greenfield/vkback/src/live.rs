@@ -310,6 +310,7 @@ impl Live {
         // VKB_DESC_ORDERED first: a bad value stops the start (descstage::mode).
         be.stage_init();
         crate::overlay::init();
+        crate::present::init();
         // The frame decoders' rule-32 errors (short struct reads) go where vkback's do.
         let _ = frame::rd::FAIL.set(|kind, detail| {
             umem::loud::fail(kind, || detail);
