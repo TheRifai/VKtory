@@ -42,6 +42,7 @@ use vkback::shaderdb::{self, Db, Kind, Write};
 use vkback::shaderstore;
 
 /// `vk-store gc` (vk-store/gc.rs).
+#[path = "vk-store/gc.rs"]
 mod gc;
 
 fn main() {
