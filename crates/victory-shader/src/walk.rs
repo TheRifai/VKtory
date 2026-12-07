@@ -61,10 +61,11 @@ pub struct Walk {
     pub ops: BTreeMap<&'static str, usize>,
     /// The loop's code with registers numbered by first use ([`canonical`]):
     /// loops with the same one are the same walk, whatever registers the
-    /// compiler gave them (what a recogniser matches on).
+    /// compiler gave them. Comparable only within one build of this tool (the
+    /// hasher and `Fields` may change between builds): never store it.
     pub fingerprint: u64,
-    /// The candidate-replay skeleton (research/hwrt-census.md section 3,
-    /// c1): byte offsets of the compiler's kind tests in the loop, the
+    /// Where the walk handles each node kind: byte offsets of the compiler's
+    /// three kind tests in the loop, the
     /// instance entry (`v_cmpx_eq_u32 6, kind`), the triangle candidate
     /// code (`v_cmpx_gt_u32 4, kind`) and the box-result sorting
     /// (`v_cmpx_eq_u32 4, kind & 14`), in program order when found.
@@ -78,8 +79,8 @@ pub struct Walk {
 }
 
 impl Walk {
-    /// A short, stable name of the loop's shape: what a pattern matcher would
-    /// sort on.
+    /// A short name of the loop's shape, to sort and group walks in one
+    /// census. It holds `fingerprint`, so it compares only within one build.
     pub fn shape(&self) -> String {
         format!(
             "tests{}{} lds{}/{}/{} loads{} smem{} stores{} atom{} img{} lanes{} bar{} exits{} inner{} out{} carried{} code {:016x} replay {} cand {:?}",
@@ -146,7 +147,8 @@ pub fn loops(p: &Program) -> Vec<(usize, Vec<bool>)> {
     by_header.into_iter().collect()
 }
 
-/// The loops of `p` that hold node tests, innermost such loop per test.
+/// Every loop of `p` that holds a node test, each with its `depth` and
+/// `inner` loops. The walks are the depth-0 (outermost) ones.
 pub fn census(p: &Program) -> Vec<Walk> {
     let all = loops(p);
     let is_test = |b: usize| {
