@@ -26,8 +26,8 @@
 //!
 //! Measured (TESTLOG T28-resid-probe, residency-probe/probe.txt, tests/sparse_cost_probe.rs on
 //! diag-sparse-residency): vkQueueBindSparse CPU time per op 50-52 % lower at 0-131k bound ranges,
-//! window creation 378-387 ms -> 200-201 ms (4-5 ms create plus ~196 ms fill). The game gain is the
-//! gate's (reviews/fable-residency-plan-20261204.md).
+//! window creation 378-387 ms -> 200-201 ms (4-5 ms create plus ~196 ms fill). In the game it cut sparse-bind
+//! time 61-77 % and the p99 frame time in city and prison (docs/learnings/flatva.md).
 use crate::{Error, Result, MIB};
 use ash::vk;
 

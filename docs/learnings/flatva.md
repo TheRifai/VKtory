@@ -57,8 +57,10 @@ maintainer (<scratch>/flatva/REPORT.md).
     thread (vkback unit tests, 9070 XT, Mesa 26.3.1; 515 ms under the validation layer), once per window.
   - Probe (TESTLOG T28-resid-probe; `sparse_cost_probe.rs` on diag-sparse-residency): vkQueueBindSparse CPU time
     per op 50-52 % lower at 0-131k bound ranges; window creation 378-387 ms -> 4-5 ms create plus ~196 ms fill.
-    The probe is the kernel-call cost alone; the game result is the gate's
-    (reviews/fable-residency-plan-20261204.md). *Solid* (probe), *open* (game).
+    The probe is the kernel-call cost alone. *Solid* (probe).
+  - Game (4 runs per arm, 2026-12-06, off -> on): p99 city 52.4 -> 48.3 ms, prison 76.1 -> 65.0 ms; frames of
+    100 ms or more city 9.5 -> 6.5, prison 17.5 -> 10.5; sparse-bind time down 61-77 % in city, prison and boat.
+    The share of frames over 33.3 ms did not change. *Solid* (measured on a diagnostics build of this code).
 - **Adjacent windows work:** 16 x 64 GiB back to back at their addresses, and a BDA read across a seam returns the
   right bytes. An unbound page reads 0 (residencyNonResidentStrict = 1). *Solid* (probe). With the always-bound
   windows there is no unbound page: a hole reads the zero dummy (above).

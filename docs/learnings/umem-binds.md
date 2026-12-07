@@ -2,7 +2,7 @@
 
 ## Current state
 
-- **Always-bound windows (`UMEM_SPARSE_DUMMY=1`, the default while its gate runs; 2026-12-04).** The windows are
+- **Always-bound windows (`UMEM_SPARSE_DUMMY=1`, the default; 2026-12-04, game runs 2026-12-06: docs/learnings/flatva.md).** The windows are
   made without SPARSE_RESIDENCY (SPARSE_ALIASED instead) and bound whole to a 32 MiB zero dummy at creation, one
   batch of 4,096 binds numbered through `enqueue` like every flush. `prepare` turns each null unbind into binds of
   the dummy at `offset % 32 MiB`, split at 32 MiB boundaries, before `merge_adjacent` (which then stops at those
