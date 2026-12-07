@@ -16,6 +16,9 @@
 #                   then put the previous saves back when the run ends
 #   VKTORY_CONSOLE=series-s   run the title's Series S version (default: series-x); the console the title
 #                   sees is also written to <run>/console.txt
+#   MESA_SHADER_CACHE_MAX_SIZE=<size>  Mesa's shader cache limit (default here 16G; Mesa's built-in 1 GB evicts
+#                   the title's compiled pipelines without a sign). The cache folder's size and the free disk
+#                   are printed at start (<run>/mesa-cache.txt)
 #   MEASURE=1       with VKTORY_LOCK=1: also hold the build lock for the whole run (measurement runs)
 #   EXTRA_ENV="A=1 B=2"  more switches (each VKB_*/UMEM_*/VICTORY_* switch is documented where it is read;
 #                   the list is greenfield/tools/policy/toggles.txt)
@@ -72,6 +75,24 @@ export VICTORY_KEYS_FILE="Z:${D//\//\\}\\keys.txt"
 # shellcheck disable=SC2086
 [ -n "${EXTRA_ENV:-}" ] && export $EXTRA_ENV
 need "$VKB_DXIL_PROBE" "dxil-probe (tools/build-dxil-probe.sh)"
+
+# Mesa's shader cache (RADV's compiled pipelines across runs): 16 GB as other builds of the title use. Mesa's
+# built-in limit is 1 GB (util/disk_cache.c, unless the distribution's build sets another), smaller than the
+# title's pipelines, so it evicts without a sign and a "warm" run compiles again. The folder is Mesa's default (util/disk_cache_os.c: MESA_SHADER_CACHE_DIR, else
+# XDG_CACHE_HOME, else ~/.cache; mesa_shader_cache* by cache type); its size at start goes to the run folder.
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-16G}
+mesa_cache() {
+    local base=${MESA_SHADER_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}} d free
+    echo "Mesa shader cache: MESA_SHADER_CACHE_MAX_SIZE=$MESA_SHADER_CACHE_MAX_SIZE"
+    for d in "$base"/mesa_shader_cache*; do
+        [ -d "$d" ] && echo "Mesa shader cache: $(du -sh -- "$d" 2>/dev/null | cut -f1) in $d"
+    done
+    free=$(df -BG --output=avail -- "$base" 2>/dev/null | tail -1 | tr -dc 0-9)
+    echo "Mesa shader cache: ${free:-?} GB free on its disk"
+    [ -n "$free" ] && [ "$free" -lt 32 ] && echo "Mesa shader cache: WARNING under 32 GB free: the cache may fill the disk"
+    return 0
+}
+mesa_cache | tee "$D/mesa-cache.txt"
 
 # Without Vulkan layers: vk-store makes a Vulkan instance to read the device (the key's host part), and a
 # validation layer set for the run would write into the run's validation log. Layers are not in the key.

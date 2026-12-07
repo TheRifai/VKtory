@@ -76,6 +76,10 @@
   runs with less world time than warm ones, or none, and a menu hold for pipeline builds would outlast it.
   play.sh's `RUN_SECS` counts from world entry (the same ">= 1000 draws a frame three times" rule as autopress);
   `RUN_WAIT_SECS` bounds the wait for the world. `<run>/run-secs.txt` gives the world time after launch.
+- **Mesa's shader cache limit was never set** (found 2026-12-07, builds-deep research): no script set
+  `MESA_SHADER_CACHE_MAX_SIZE`, so Mesa's built-in 1 GB applied (util/disk_cache.c `disk_cache_create`), below
+  what the title's pipelines take, and the cache evicted without a sign: a second run could compile again what
+  the first had compiled. play.sh sets 16G (as other builds of the title do) and logs the folder size at start.
 - Run-folder template: `inner.sh` from a recent live run, for example
   `<tmp>/live-play/inner.sh` (env switches, Proton prefix
   `$VKTORY_DATA/proton-capture`, keys file).

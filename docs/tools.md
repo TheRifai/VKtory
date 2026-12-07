@@ -388,6 +388,10 @@ a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the ti
   `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
 - **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
   step runs without Vulkan layers (`VK_INSTANCE_LAYERS` unset); layers are not part of the key.
+- **Mesa's cache:** play.sh sets `MESA_SHADER_CACHE_MAX_SIZE` (default 16G; Mesa's built-in limit is 1 GB) and
+  writes the size of `mesa_shader_cache*` and the free disk to `<run>/mesa-cache.txt` at start. Whether the
+  driver compiled in a run: `RADV_DEBUG=psocachestats` on a diagnostic run only (one stderr line per pipeline
+  creation, never on a timed arm).
 
 ### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
 - **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding
