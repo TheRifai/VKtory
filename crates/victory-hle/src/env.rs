@@ -4,86 +4,11 @@
 //! default.
 
 use std::env::VarError;
-use std::sync::OnceLock;
-use victory_core::env::parse_var;
+pub(crate) use victory_core::env::{Switch, SwitchCheck};
+use victory_core::env::validate_switches as validate_switch_list;
 
-/// One parsed `victory-hle` environment switch (AGENTS.md rule 2): holds the
-/// variable name, default, parser and cached value in one place.
-/// [`validate_switches`] populates every cached switch eagerly at startup so a
-/// bad value stops the start before title threads, worker threads, or the unix
-/// library exist.
-pub(crate) struct Switch<T: 'static> {
-    name: &'static str,
-    default: fn() -> T,
-    parse: fn(&str) -> Result<T, String>,
-    slot: OnceLock<T>,
-}
-
-impl<T: 'static> Switch<T> {
-    pub(crate) const fn new(
-        name: &'static str,
-        default: fn() -> T,
-        parse: fn(&str) -> Result<T, String>,
-    ) -> Self {
-        Self {
-            name,
-            default,
-            parse,
-            slot: OnceLock::new(),
-        }
-    }
-
-    /// Parses `raw` using this switch's name, default and parser (used by
-    /// startup validation and unit tests directly, AGENTS.md rule 27).
-    pub(crate) fn parse_raw(&self, raw: Result<String, VarError>) -> Result<T, String> {
-        parse_var(self.name, raw, (self.default)(), self.parse)
-    }
-
-    /// Reads and parses from the process environment without caching.
-    #[cfg(windows)]
-    pub(crate) fn read_env(&self) -> Result<T, String> {
-        self.parse_raw(std::env::var(self.name))
-    }
-
-    /// Reads from the process environment and caches the parsed value.
-    pub(crate) fn init(&self) -> Result<&T, String> {
-        if let Some(value) = self.slot.get() {
-            return Ok(value);
-        }
-        let parsed = self.parse_raw(std::env::var(self.name))?;
-        Ok(self.slot.get_or_init(|| parsed))
-    }
-
-    /// Returns the cached value (populated eagerly by [`validate_switches`]).
-    pub(crate) fn get(&self) -> &T {
-        self.init()
-            .unwrap_or_else(|err| panic!("victory-hle switch not validated at startup: {err}"))
-    }
-
-    /// Validates this switch from `lookup` without mutating the cached slot.
-    fn check_with(&self, lookup: &dyn Fn(&str) -> Result<String, VarError>) -> Result<T, String> {
-        self.parse_raw(lookup(self.name))
-    }
-}
-
-trait SwitchCheck {
-    fn init_check(&self) -> Result<(), String>;
-    fn lookup_check(&self, lookup: &dyn Fn(&str) -> Result<String, VarError>)
-    -> Result<(), String>;
-}
-
-impl<T: 'static> SwitchCheck for Switch<T> {
-    fn init_check(&self) -> Result<(), String> {
-        self.init().map(|_| ())
-    }
-
-    fn lookup_check(
-        &self,
-        lookup: &dyn Fn(&str) -> Result<String, VarError>,
-    ) -> Result<(), String> {
-        self.check_with(lookup).map(|_| ())
-    }
-}
+// Common switch parsing and validation are implemented in victory-core; this
+// module collects victory-hle's switches for startup validation.
 
 /// Parses a `0..=2` trace-level switch (`VICTORY_WALLS_TRACE`,
 /// `VICTORY_DSTORAGE_TRACE`).
@@ -113,42 +38,34 @@ pub(crate) fn parse_auto_or_range(
 }
 
 fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> Result<(), String> {
-    let mut errors = Vec::new();
-    let mut check = |result: Result<(), String>| {
-        if let Err(err) = result {
-            errors.push(err);
-        }
-    };
-    let check_cached = |switch: &dyn SwitchCheck| match lookup {
-        Some(f) => switch.lookup_check(f),
-        None => switch.init_check(),
-    };
-
-    check(check_cached(&crate::modules::dsp::GAIN_SWITCH));
-    check(check_cached(&crate::modules::gameinput::HOST_PADS));
-    check(check_cached(&crate::image_watch::WATCH));
+    let mut switches: Vec<&dyn SwitchCheck> = vec![
+        &crate::modules::dsp::GAIN_SWITCH,
+        &crate::modules::gameinput::HOST_PADS,
+        &crate::image_watch::WATCH,
+    ];
     #[cfg(windows)]
     {
-        check(victory_gpu::validate_view_threads(lookup));
-        check(check_cached(&crate::modules::dstorage::IO));
-        check(check_cached(&crate::modules::dstorage::WALLS_TRACE));
-        check(check_cached(&crate::modules::dstorage::TRACE));
-        check(check_cached(&crate::modules::dstorage::RETRIES));
-        check(check_cached(&crate::modules::xmem::MAP_THREADS));
-        check(check_cached(&crate::runtime::PROCESS_PRIORITY));
-        check(match lookup {
-            Some(f) => crate::modules::umem::SO_PATH.check_with(f).map(|_| ()),
-            None => crate::modules::umem::SO_PATH.read_env().map(|_| ()),
-        });
+        switches.push(&crate::modules::dstorage::IO);
+        switches.push(&crate::modules::dstorage::WALLS_TRACE);
+        switches.push(&crate::modules::dstorage::TRACE);
+        switches.push(&crate::modules::dstorage::RETRIES);
+        switches.push(&crate::modules::xmem::MAP_THREADS);
+        switches.push(&crate::runtime::PROCESS_PRIORITY);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
-    check(check_cached(&crate::modules::gameinput::host::KEYS));
+    switches.push(&crate::modules::gameinput::host::KEYS);
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
-    }
+    let own = validate_switch_list(&switches, lookup);
+    let gpu = victory_gpu::validate_switches(lookup);
+    #[cfg(windows)]
+    let umem = match lookup {
+        Some(f) => crate::modules::umem::SO_PATH.check_with(f).map(|_| ()),
+        None => crate::modules::umem::SO_PATH.read_env().map(|_| ()),
+    };
+    #[cfg(not(windows))]
+    let umem: Result<(), String> = Ok(());
+    let errors: Vec<_> = [own, gpu, umem].into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 /// Validates and caches every parsed `victory-hle` environment switch eagerly
@@ -166,69 +83,6 @@ mod tests {
         lookup: impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<(), String> {
         run_validation(Some(&lookup))
-    }
-
-    #[test]
-    fn unset_returns_default() {
-        assert_eq!(
-            parse_var(
-                "VICTORY_TEST_SWITCH",
-                Err(VarError::NotPresent),
-                12u32,
-                str::parse
-            ),
-            Ok(12)
-        );
-    }
-
-    #[test]
-    fn trimmed_valid_value_parses() {
-        assert_eq!(
-            parse_var(
-                "VICTORY_TEST_SWITCH",
-                Ok("  42 \n".into()),
-                12u32,
-                str::parse
-            ),
-            Ok(42)
-        );
-    }
-
-    #[test]
-    fn invalid_value_returns_error() {
-        let err = parse_var(
-            "VICTORY_TEST_SWITCH",
-            Ok("not-a-number".into()),
-            12u32,
-            str::parse,
-        )
-        .unwrap_err();
-        assert!(err.contains("VICTORY_TEST_SWITCH"), "{err}");
-        assert!(err.contains("not-a-number"), "{err}");
-    }
-
-    #[test]
-    fn empty_value_returns_error() {
-        let err =
-            parse_var("VICTORY_TEST_SWITCH", Ok("   ".into()), 12u32, str::parse).unwrap_err();
-        assert!(err.contains("VICTORY_TEST_SWITCH"), "{err}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn non_utf8_value_returns_error() {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-        let bad = OsString::from_wide(&[0xD800]);
-        let err = parse_var(
-            "VICTORY_TEST_SWITCH",
-            Err(VarError::NotUnicode(bad)),
-            12u32,
-            str::parse,
-        )
-        .unwrap_err();
-        assert!(err.contains("VICTORY_TEST_SWITCH"), "{err}");
-        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]
