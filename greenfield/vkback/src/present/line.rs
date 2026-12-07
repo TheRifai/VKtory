@@ -7,22 +7,24 @@ use ash::vk;
 
 impl Presenter {
     /// Records the line "`text`" with its bar at `done`/`total` over `dst` (TRANSFER_DST_OPTIMAL,
-    /// left so). Nothing when the window is too small for the panel or the blend draw is missing.
+    /// left so), from blit slot `slot`'s pixel buffer (the slot is free: its last blit is done, ring.rs).
+    /// Nothing when the window is too small for the panel or the blend draw is missing.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn draw_line(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, text: &str, done: usize, total: usize) -> Result<(), String> {
+    pub(super) unsafe fn draw_line(&mut self, d: &Dev, cb: vk::CommandBuffer, slot: usize, idx: usize, dst: vk::Image, text: &str, done: usize, total: usize) -> Result<(), String> {
         let (ew, eh) = (self.extent.width, self.extent.height);
         let (pw, ph, px) = overlay::panel(text, done, total, eh);
         let (Some((x, y)), Some(bl)) = (overlay::place(pw, ph, ew, eh), self.blend.as_ref()) else {
             return Ok(());
         };
         let bytes = px.len() as u64 * 4;
-        if self.panel.as_ref().is_none_or(|b| b.size < bytes) {
-            if let Some(b) = self.panel.take() {
+        let panel = &mut self.slots[slot].panel;
+        if panel.as_ref().is_none_or(|b| b.size < bytes) {
+            if let Some(b) = panel.take() {
                 d.free_buf(b);
             }
-            self.panel = Some(d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
+            *panel = Some(d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
         }
-        let b = self.panel.as_ref().unwrap();
+        let b = panel.as_ref().unwrap();
         unsafe {
             std::ptr::copy_nonoverlapping(px.as_ptr().cast::<u8>(), b.ptr, bytes as usize);
             // What was recorded before wrote dst; the draw reads and blends it.
