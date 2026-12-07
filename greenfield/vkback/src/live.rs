@@ -309,6 +309,8 @@ impl Live {
     pub fn new(mut be: VulkanBackend, log: Box<dyn FnMut(&str) + Send>) -> Live {
         // VKB_DESC_ORDERED first: a bad value stops the start (descstage::mode).
         be.stage_init();
+        // VKB_FAST_BUFDESC=1: learn the buffer descriptor formulas (fastbuf.rs; phase 2 uses them).
+        be.fastbuf_init();
         crate::overlay::init();
         // The frame decoders' rule-32 errors (short struct reads) go where vkback's do.
         let _ = frame::rd::FAIL.set(|kind, detail| {

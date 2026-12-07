@@ -47,6 +47,10 @@ fxceless (BC7 rotation in BCPack).
   expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.
   The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
   case set.
+- Native-heap slot composer (`greenfield/vkback/src/fastbuf.rs`, `VKB_FAST_BUFDESC`, default off):
+  the start-up probe and composed buffer descriptors of `FastBufDesc`, from clankerVI by Some1sm
+  (4c20b51, `greenfield/vkback/src/descjob.rs`), GPL-3.0-or-later; adapted (range rounding learned,
+  live probe buffers, texel halves, null halves from the driver, the 32-byte slot).
 
 ## Prior art read
 

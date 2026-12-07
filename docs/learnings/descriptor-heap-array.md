@@ -118,3 +118,12 @@ validated in the game: the house scene renders and loads (the fixup chain F1-F4,
   and the search read half-written slots (faults).
 - The MUTABLE-typed get_descriptor header (6 bytes, varies per run) is dumped, not
   dispatched.
+- (2026-12-07, `fastbuf.rs`, port of clankerVI `FastBufDesc`) A composed raw (SSBO/UBO)
+  descriptor must round its record count up to 4 bytes, as RADV does
+  (`radv_write_buffer_descriptor` -> `ac_build_raw_buffer_descriptor`; vk-heapprobe cell 4,
+  822/822 bit-equal on the reference card, 2026-12-05). A start-up probe that learns a driver's
+  formula from ranges that are all multiples of 4 (clankerVI's two pairs: 0x1000 and 0x123450)
+  cannot tell "range as given" from "rounded up to 4", and the as-given guess writes a smaller
+  record count for every odd range (the last partial dword reads 0). `Formula::learn_raw` needs a
+  range off 4 bytes among its cases and refuses when two rules fit. *Rule:* a probe that learns a
+  formula includes a case for every branch of the formula it may hit (here: an odd range).
