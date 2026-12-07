@@ -136,6 +136,8 @@ pub(super) struct Taken {
     pub req: Option<PathBuf>,
     /// The shown frame's number, for the log lines.
     pub shown: u64,
+    /// The in-run A/B arm the frame was made under (`abflip::tag`; empty without `VKB_AB`), for its line.
+    pub ab: String,
     /// Renderer time this shot took (choose buffers, record the copies), in µs: in the shot's line.
     pub cost_us: f64,
 }
@@ -292,7 +294,7 @@ fn close_src(req: &Path) {
 
 /// One file job for `vkback-shotio`.
 enum File {
-    Shot { rgb: Arc<Vec<u8>>, w: u32, h: u32, out: Out, req: Option<PathBuf>, shown: u64, cost_us: f64, conv_ms: f64 },
+    Shot { rgb: Arc<Vec<u8>>, w: u32, h: u32, out: Out, req: Option<PathBuf>, shown: u64, ab: String, cost_us: f64, conv_ms: f64 },
     Src { raw: Vec<u8>, txt: String, path: PathBuf, req: PathBuf },
 }
 
@@ -316,7 +318,7 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
         let mut jobs = vec![];
         if let Some(rgb) = rgb {
             for out in t.outs {
-                jobs.push(File::Shot { rgb: rgb.clone(), w: t.w, h: t.h, out, req: t.req.clone(), shown: t.shown, cost_us: t.cost_us, conv_ms });
+                jobs.push(File::Shot { rgb: rgb.clone(), w: t.w, h: t.h, out, req: t.req.clone(), shown: t.shown, ab: t.ab.clone(), cost_us: t.cost_us, conv_ms });
             }
         }
         if let Some(s) = t.src {
@@ -373,11 +375,11 @@ fn write_files(rx: Receiver<File>) {
     while let Ok(f) = rx.recv() {
         let t0 = std::time::Instant::now();
         match f {
-            File::Shot { rgb, w, h, out: Out::Ppm { k, path, last }, req, shown, cost_us, conv_ms } => {
+            File::Shot { rgb, w, h, out: Out::Ppm { k, path, last }, req, shown, ab, cost_us, conv_ms } => {
                 let r = write_ppm(&path, &rgb, w, h);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 match r {
-                    Ok(()) => log(&format!("vkback shot {k}: shown frame {shown} -> {} (renderer {cost_us:.0} us; convert {conv_ms:.1} ms vkback-shot, write {ms:.1} ms vkback-shotio)", path.display())),
+                    Ok(()) => log(&format!("vkback shot {k}: shown frame {shown} -> {} (renderer {cost_us:.0} us; convert {conv_ms:.1} ms vkback-shot, write {ms:.1} ms vkback-shotio){ab}", path.display())),
                     Err(e) => log(&format!("vkback shot {k}: ERROR {} not written: {e}", path.display())),
                 }
                 if last {

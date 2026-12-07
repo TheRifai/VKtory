@@ -8,7 +8,8 @@
 #
 # Runtime column: `runtime` as the third word marks a switch that can change mid-run through
 # `<VKB_LIVE_SHOT>.toggle` (NAME=VALUE lines; vkback switches.rs, umem switches.rs says how to add
-# one; <scratch>/coord/toggle-ab.sh alternates arms in one session). Lines without it are read
+# one; <scratch>/coord/toggle-ab.sh alternates arms in one session; VKB_AB flips them on a timed
+# schedule, abflip.rs, and refuses any switch not marked here). Lines without it are read
 # once (at start, or when their pipelines/images are made). policy.rs checks it against the code.
 #
 # Kinds:
@@ -81,6 +82,7 @@ VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value 
 VKB_DXIL_PROBE         path   dxil-probe tool
 VKB_FILL               test   constant ramp into one R32_FLOAT texture
 VKB_LAT                debug  latency trace (lat.rs)
+VKB_AB                 debug  in-run A/B: <seconds>,<NAME>[=<a>/<b>],.. flips runtime switches on a timed schedule, arm per frame in VKB_LAT (abflip.rs, orchestra inrun_ab.py)
 VKB_DESC_REWRITE_CHECK debug  compare recorded descriptor words with title memory at execute (live/slots.rs); owner vkback (greenfield/main); reason: TASKS "Descriptors read at record time"; remove once answered
 VKB_FREC_ARM           debug  gpuprof on every frame of a window, slow frames kept (frec.rs)
 VKB_LIVE_CACHE         path   folder of the translations databases, one SQLite file per translator key (default <store>/db, without a store <VKB_LIVE_DIR>/shader-db; shaderdb.rs)

@@ -45,6 +45,13 @@ fxceless (BC7 rotation in BCPack).
   expected hashes are of the console SDK decompressor's output on synthetic inputs, no title data.
   The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
   case set.
+- In-run A/B flip (`greenfield/vkback/src/abflip.rs`, `VKB_AB`): the method (switches changed on a
+  timer at a present inside one run, each frame logged with its arm, the first frames after a change
+  left out) and the one-frame "pop" count per arm, from ReVIctory `crates/victory-gpu/src/ab.rs` and
+  `popwatch.rs` (ReTerryDavis/ReVIctory 1e86438 by zeex64), which carried `ab.rs` over from
+  Dxhiio/VIctory-Belobug-AMD 336f613; both GPL-3.0-or-later. Our version drives vkback's own runtime
+  switches and is our own code; the run reader that scores it (orchestra `inrun_ab.py`, outside this
+  tree) takes the pop count from our screenshot bursts.
 
 ## Prior art read
 
