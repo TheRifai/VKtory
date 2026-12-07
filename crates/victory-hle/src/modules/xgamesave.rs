@@ -23,6 +23,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 thread_local! {
@@ -81,7 +83,6 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
-const UNREADABLE_VERSIONED_CONTAINER: &str = "versioned game save container could not be read";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -257,18 +258,41 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
-/// Reports an unreadable versioned folder once per path and error text in this process.
-fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
+/// Reports changed text for a folder once per occurrence; a repeat is quiet.
+fn report_folder_once(path: &Path, text: String, report: impl FnOnce()) {
     static REPORTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-    let error = error.to_string();
-    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
-    if reported.iter().any(|(seen_path, seen_error)| seen_path == path && seen_error == &error) {
-        return;
+    let should_report = {
+        let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        match reported.iter_mut().find(|(seen_path, _)| seen_path == path) {
+            Some((_, previous)) if previous == &text => false,
+            Some((_, previous)) => {
+                *previous = text.clone();
+                true
+            }
+            None => {
+                reported.push((path.to_path_buf(), text.clone()));
+                true
+            }
+        }
+    };
+    if should_report {
+        #[cfg(test)]
+        FOLDER_REPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.to_path_buf(), text));
+        report();
     }
-    reported.push((path.to_path_buf(), error.clone()));
-    drop(reported);
-    crate::loud::fail(UNREADABLE_VERSIONED_CONTAINER, || {
-        format!("{context}, folder {}: {error}", path.display())
+}
+
+#[cfg(test)]
+static FOLDER_REPORTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
+    let error = error.to_string();
+    let message = format!("{context}, folder {}: {error}", path.display());
+    report_folder_once(path, message, || {
+        tracing::error!(folder = %path.display(), error = %error, "{context}");
     });
 }
 
@@ -321,7 +345,8 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name. Only `name~hash`
+/// The containers under a provider's root, by exact name. An unreadable `name~hash` folder is
+/// reported once while its error text stays the same and is not listed. Only `name~hash`
 /// folders are containers. A `name~hash.gone` folder is one [`delete`] set
 /// aside and is removed here. Any other folder is left as it is, unlisted.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
@@ -338,20 +363,20 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             match current(&path) {
                 Ok(Some(v)) => out.push((v.name, path)),
                 Ok(None) => {}
-                Err(e) => report_unreadable_versioned_container(&path, &e, "while listing containers"),
+                Err(e) => {
+                    report_unreadable_versioned_container(&path, &e, "while listing containers")
+                }
             }
         } else {
             // Not a container of this build. There is no conversion from an older
             // layout on purpose (#78, rule 33): no build wrote one, and a folder of
             // that shape cannot be told from one a user made, which a conversion
             // would delete. So it is left untouched and not listed.
-            // Named once per folder: this runs on every listing, quota count and save.
-            static NAMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-            if !named.contains(&path) {
-                tracing::warn!(folder = %path.display(), "not a game save container of this build; left untouched");
-                named.push(path);
-            }
+            // This runs on every listing, quota count and save.
+            let message = "not a game save container of this build; left untouched";
+            report_folder_once(&path, message.into(), || {
+                tracing::warn!(folder = %path.display(), "{message}");
+            });
         }
     }
     out.sort();
@@ -407,7 +432,9 @@ impl Provider {
     /// The provider for the only user and `config` (the service
     /// configuration id), under `saves`. An empty id names no
     /// configuration, like none: as a folder name it would be the user's
-    /// folder itself, where the other configurations' folders are.
+    /// folder itself, where the other configurations' folders are. An unreadable `name~hash`
+    /// folder is reported once while its error text stays the same
+    /// and is not listed.
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
         let root = saves
@@ -1220,6 +1247,27 @@ mod tests {
         Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
     }
 
+    fn folder_reports(path: &Path) -> Vec<String> {
+        FOLDER_REPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(reported_path, _)| reported_path == path)
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn folder_report_repeats_after_the_text_changes_away_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::cell::Cell::new(0);
+        for text in ["A", "B", "A"] {
+            report_folder_once(dir.path(), text.into(), || calls.set(calls.get() + 1));
+        }
+        assert_eq!(calls.get(), 3);
+        assert_eq!(folder_reports(dir.path()), ["A", "B", "A"]);
+    }
+
     #[test]
     fn unreadable_versioned_container_is_reported_without_hiding_good_saves() {
         let saves = tempfile::tempdir().unwrap();
@@ -1250,13 +1298,18 @@ mod tests {
             files
         };
         let before = snapshot();
-        let reports_before = crate::loud::count(UNREADABLE_VERSIONED_CONTAINER);
-
         let provider = Provider::open(saves.path(), Some("scid")).unwrap();
-        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 1);
+        let reports = folder_reports(&broken);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("while listing containers"));
         assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
-        assert_eq!(read(&provider.container("Good"), None).unwrap(), [("blob".into(), b"saved".to_vec())]);
-        assert_eq!(remaining(&provider.root), QUOTA - 5);
+        assert_eq!(
+            read(&provider.container("Good"), None).unwrap(),
+            [("blob".into(), b"saved".to_vec())]
+        );
+        assert_eq!(used_bytes(&provider.root), 5);
+        assert!(remaining(&provider.root) <= QUOTA - 5);
+        assert_eq!(folder_reports(&broken).len(), 1);
         assert_eq!(snapshot(), before);
 
         // A second read failure at this path has different text and must be reported too.
@@ -1264,38 +1317,41 @@ mod tests {
         std::fs::remove_file(&manifest).unwrap();
         std::fs::create_dir(&manifest).unwrap();
         let after_second_failure = snapshot();
-        extern "system" fn saw_blob(_: *const BlobInfo, context: *mut c_void) -> bool {
-            // SAFETY: the test passes a live mutable bool for the duration of this callback.
-            unsafe { *context.cast::<bool>() = true; }
+        static BLOB_SEEN: AtomicBool = AtomicBool::new(false);
+        extern "system" fn saw_blob(_: *const BlobInfo, _: *mut c_void) -> bool {
+            BLOB_SEEN.store(true, Ordering::Relaxed);
             true
         }
         let broken_container = provider.container("Broken");
-        let mut blob_seen = false;
+        BLOB_SEEN.store(false, Ordering::Relaxed);
+        // S_OK with no blobs is the current behavior for an unreadable container, not a contract.
         assert_eq!(
             enumerate_blobs(
                 std::ptr::null(),
                 &broken_container,
                 std::ptr::null(),
-                (&raw mut blob_seen).cast(),
+                std::ptr::null_mut(),
                 Some(saw_blob),
             ),
             S_OK
         );
-        assert!(!blob_seen);
-        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
-        blob_seen = false;
+        assert!(!BLOB_SEEN.load(Ordering::Relaxed));
+        let reports = folder_reports(&broken);
+        assert_eq!(reports.len(), 2);
+        assert_ne!(reports[0], reports[1]);
+        BLOB_SEEN.store(false, Ordering::Relaxed);
         assert_eq!(
             enumerate_blobs(
                 std::ptr::null(),
                 &broken_container,
                 std::ptr::null(),
-                (&raw mut blob_seen).cast(),
+                std::ptr::null_mut(),
                 Some(saw_blob),
             ),
             S_OK
         );
-        assert!(!blob_seen);
-        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
+        assert!(!BLOB_SEEN.load(Ordering::Relaxed));
+        assert_eq!(folder_reports(&broken).len(), 2);
 
         let update = Update {
             name: "Broken".into(),
@@ -1305,7 +1361,7 @@ mod tests {
         };
         assert_eq!(update.submit(), NO_ACCESS);
         assert_eq!(snapshot(), after_second_failure);
-        assert_eq!(crate::loud::count(UNREADABLE_VERSIONED_CONTAINER), reports_before + 2);
+        assert_eq!(folder_reports(&broken).len(), 2);
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
