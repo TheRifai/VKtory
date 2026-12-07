@@ -101,6 +101,15 @@ class Parse(unittest.TestCase):
         self.assertEqual(ls.split_kind(f"{COLON}: vkback: x", set()), COLON)
         self.assertEqual(ls.split_kind(f"{COLON}: x", {COLON}), COLON)
 
+    def test_prefixed_kinds_without_stats(self):
+        wait = "vkback live: a wait value cannot be read (counted as met)"
+        umem = "umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)"
+        with open(self.paths[0], "w") as f:
+            f.write(f"ERROR rule32 {wait}: address 0x1234, 8 bytes [at live.rs:1, thread live, hit 1]\n")
+            f.write(f"ERROR rule32 {umem}: 0x1234+0x40 [at mapping.rs:2, thread main, hit 1]\n")
+        kinds, _ = ls.parse([self.paths[0]])
+        self.assertEqual(list(kinds), [wait, umem])
+
 
 class Match(unittest.TestCase):
     KINDS = [SHORT, NULL, TAIL, LANES]
