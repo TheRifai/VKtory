@@ -7,6 +7,7 @@ use victory_core::env::parse_var;
 // Owner: victory-gpu descriptor heap sync. An override makes worker-count comparisons
 // reproducible. Remove it when heap mirroring no longer uses this worker pool.
 const VIEW_THREADS_ENV: &str = "VICTORY_VIEW_THREADS";
+// 16 is the earlier clamp's limit; nothing above it has been measured, so raise it only with a measurement.
 const MAX_VIEW_THREADS: usize = 16;
 
 fn parse_view_threads(raw: Result<String, VarError>) -> Result<usize, String> {
