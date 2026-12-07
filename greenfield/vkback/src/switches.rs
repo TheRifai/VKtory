@@ -6,7 +6,7 @@
 //! the reason; then the file is deleted. From the first toggle on, a `vkback live: toggle mark
 //! t=<unix s> present <n>` line follows once a second, so a parser (<scratch>/coord/toggle-seg.py)
 //! can cut each arm into segments with exact present counts and drop the first seconds after a
-//! switch.
+//! switch. `VKB_AB` (abflip.rs) sets the same switches on a timed schedule, for an A/B inside one run.
 use umem::switches::Switch;
 
 /// vkback's runtime switches (see umem/src/switches.rs for adding one).

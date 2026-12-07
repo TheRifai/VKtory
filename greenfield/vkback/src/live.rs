@@ -760,6 +760,8 @@ impl Live {
                 let t0 = crate::tick::Tick::now();
                 self.present(resources);
                 self.be.pf("present: total of present()", t0);
+                // `VKB_AB` (abflip.rs): the next phase of an in-run A/B begins after the shown frame.
+                crate::abflip::at_present(self.stats.presents, self.stats.shown, &mut *self.log);
                 crate::lat::ev("shown", self.stats.presents, 0);
                 let t0 = crate::tick::Tick::now();
                 crate::lat::flush();
