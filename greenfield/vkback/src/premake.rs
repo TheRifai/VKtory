@@ -23,6 +23,11 @@
 //! draws (menu, loading screens), [`WORLD_BUDGET`] in the world. Entries whose shaders are still
 //! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present.
 //!
+//! Nothing starts, and the hold does not step, until the store's start read is in: it brings the
+//! marks and the warm-up's list. Pipelines on that list are the warm-up's ([`Ahead::claim`]), also
+//! those created before it came. A key is built once a run: a second object with it waits for the
+//! first one's build and then leaves the line ([`Ahead::turn`]).
+//!
 //! The built mark: a pipeline let go is marked in the translations database (one per translator
 //! key) with this driver's id (`shaderdb::Write::Built`, `pipejob::driver_id`), and later runs read
 //! the marks at their start (`shaderstore::read_start`) and do not build those again. The hold: the
@@ -108,7 +113,7 @@ pub fn init(driver: Option<String>) -> Option<Ahead> {
     if !s.hold {
         HOLD_OVER.store(true, Relaxed);
     }
-    s.on.then(|| Ahead { marks_pending: driver.is_some(), driver, ..Ahead::new(s) })
+    Ahead::at_start(s, driver)
 }
 
 // ---- the book: jobs on the workers, and the choice to let one go (larp `release_if_unasked`) ----
@@ -228,6 +233,11 @@ impl Book {
         {
             b.counts.gone += 1;
         }
+    }
+
+    /// Whether `id`'s build is in the book: on the workers, or let go and not collected yet.
+    pub fn holds(&self, id: u64) -> bool {
+        self.lock().jobs.contains_key(&id)
     }
 
     pub fn counts(&self) -> Counts {
@@ -361,6 +371,18 @@ pub fn progress_line(done: u64, total: u64, elapsed: Duration, holding: bool) ->
 
 // ---- the renderer's part ----
 
+/// What to do with an object whose turn has come ([`Ahead::turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Build,
+    /// Not ours any more (counted): a draw or the warm-up has it, or it has no key.
+    Elsewhere,
+    /// Its key was built in this run or an earlier one (counted).
+    Built,
+    /// Its key is being built for another object: later, without using up a try.
+    Wait,
+}
+
 /// The renderer's build-ahead state (live, `VKB_BUILD_AHEAD=1`).
 pub struct Ahead {
     pub book: Arc<Book>,
@@ -385,9 +407,14 @@ pub struct Ahead {
     /// Left to someone else: a draw or the warm-up had the object (made, being made or failed)
     /// by the time its turn came. Done, as far as the counts go.
     taken: u64,
-    /// The store's marks are not read yet: nothing starts and the hold does not step, so that no
-    /// pipeline an earlier run built is started (or parked) before its mark is known.
-    marks_pending: bool,
+    /// The store's start read is not in: nothing starts and the hold does not step. It brings both
+    /// the marks (else a pipeline an earlier run built is built again) and the warm-up's list
+    /// (else a pipeline of the warm-up is built here too, and let go).
+    waiting: bool,
+    /// Left to the warm-up when its list came ([`Ahead::claim`]).
+    claimed: u64,
+    /// Keys whose build was started in this run, with the object it was started for.
+    started: FxMap<[u8; 16], u64>,
     began: Option<Instant>,
     last_draws: u64,
 }
@@ -407,10 +434,111 @@ impl Ahead {
             skipped_built: 0,
             skipped: 0,
             taken: 0,
-            marks_pending: false,
+            waiting: false,
+            claimed: 0,
+            started: FxMap::default(),
             began: None,
             last_draws: 0,
         }
+    }
+
+    /// The state at the start of a live run, if building ahead: waiting for the start read, with
+    /// or without marks.
+    fn at_start(s: Switches, driver: Option<String>) -> Option<Ahead> {
+        s.on.then(|| Ahead { waiting: true, driver, ..Ahead::new(s) })
+    }
+
+    /// Whether builds may start at this present.
+    fn may_start(&self) -> bool {
+        !self.waiting
+    }
+
+    /// The start read did not finish: no marks and no warm-up list in this run.
+    fn no_read(&mut self) {
+        self.waiting = false;
+    }
+
+    /// The hold's step at a present: not while waiting for the start read.
+    fn step_hold(&mut self, now: Instant, at_menu: bool, urgent: usize) -> HoldStep {
+        if self.waiting {
+            return HoldStep::Nothing;
+        }
+        let left = self.left();
+        self.hold.step(now, at_menu, left, urgent)
+    }
+
+    /// The warm-up's list came and takes these objects: they leave the line and the total.
+    pub fn claim(&mut self, ids: &[u64]) {
+        let ids: FxSet<u64> = ids.iter().copied().filter(|id| self.keys.contains_key(id)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let n = self.drop_unstarted(|id| ids.contains(id));
+        self.claimed += n;
+        self.listed -= n;
+        for id in &ids {
+            self.keys.remove(id);
+            self.infos.remove(id);
+        }
+    }
+
+    /// Takes the entries `out` names from the queued and the parked ones. How many.
+    fn drop_unstarted(&mut self, out: impl Fn(&u64) -> bool) -> u64 {
+        let before = self.todo.len() + self.parked.len();
+        self.todo.retain(|(id, _)| !out(id));
+        self.parked.retain(|(id, ..)| !out(id));
+        (before - self.todo.len() - self.parked.len()) as u64
+    }
+
+    /// `id`'s turn has come: what to do with it. `built`, `making` and `failed` are the renderer's
+    /// own maps by object: an object in one of them is a draw's or the warm-up's.
+    fn turn<B, M, F, S: std::hash::BuildHasher, T: std::hash::BuildHasher, U: std::hash::BuildHasher>(
+        &mut self,
+        id: u64,
+        built: &std::collections::HashMap<u64, B, S>,
+        making: &std::collections::HashMap<u64, M, T>,
+        failed: &std::collections::HashMap<u64, F, U>,
+    ) -> Turn {
+        if built.contains_key(&id) || making.contains_key(&id) || failed.contains_key(&id) {
+            self.done_with(id);
+            self.taken += 1;
+            return Turn::Elsewhere;
+        }
+        let Some(key) = self.keys.get(&id).copied() else {
+            self.give_up(id);
+            return Turn::Elsewhere;
+        };
+        // One build per key per run: another object's build of it is on the workers (wait for how
+        // it ends) or has ended (let go, kept or failed: nothing left to do for this one).
+        let other = self.started.get(&key).copied().filter(|&o| o != id);
+        if self.built.contains(&key) || other.is_some_and(|o| !self.book.holds(o)) {
+            self.done_with(id);
+            self.skipped_built += 1;
+            self.listed -= 1;
+            return Turn::Built;
+        }
+        if other.is_some() {
+            return Turn::Wait;
+        }
+        Turn::Build
+    }
+
+    /// `id`'s build is on the workers.
+    fn sent(&mut self, id: u64) {
+        if let Some(k) = self.keys.get(&id) {
+            self.started.insert(*k, id);
+        }
+    }
+
+    /// `id` could not be started (parked too often, or the start failed).
+    fn give_up(&mut self, id: u64) {
+        self.done_with(id);
+        self.skipped += 1;
+    }
+
+    fn done_with(&mut self, id: u64) {
+        self.keys.remove(&id);
+        self.infos.remove(&id);
     }
 
     /// The title created pipeline object `id` with `key` (a key the warm-up's list does not have).
@@ -429,7 +557,7 @@ impl Ahead {
     /// one of them leave the line. How many keys were read.
     pub fn loaded(&mut self, keys: Vec<[u8; 16]>) -> usize {
         let n = keys.len();
-        self.marks_pending = false;
+        self.waiting = false;
         self.built.extend(keys);
         let (built, keys_of) = (&self.built, &self.keys);
         let marked = |id: &u64| keys_of.get(id).is_some_and(|k| built.contains(k));
@@ -457,19 +585,16 @@ impl Ahead {
         n
     }
 
-    /// `id`'s turn came and it is not ours to build (`made_elsewhere`: a draw or the warm-up has
-    /// it): counted as done, its description is not needed any more.
-    fn take(&mut self, id: u64) {
-        self.infos.remove(&id);
-        self.taken += 1;
-    }
-
     /// The title released object `id`.
     pub fn gone(&mut self, id: u64) {
         self.infos.remove(&id);
-        if self.keys.remove(&id).is_some() {
-            self.todo.retain(|(t, _)| *t != id);
-            self.parked.retain(|(t, ..)| *t != id);
+        if let Some(key) = self.keys.remove(&id) {
+            // Not started yet: out of the total, which the book's `gone` does not do for it.
+            self.listed -= self.drop_unstarted(|t| *t == id);
+            // Its build was on the workers: another object with the key may build it.
+            if self.started.get(&key) == Some(&id) && self.book.holds(id) {
+                self.started.remove(&key);
+            }
         }
         self.book.gone(id);
     }
@@ -502,8 +627,8 @@ impl Ahead {
         let c = self.book.counts();
         let done = c.released + c.kept + c.failed + self.skipped + self.taken;
         let elapsed = self.began.map_or(Duration::ZERO, |b| b.elapsed());
-        format!(
-            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked, {} taken by draws or the warm-up",
+        let mut line = format!(
+            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked, {} taken by draws or the warm-up, {} claimed by the warm-up",
             progress_line(done, self.listed.saturating_sub(c.gone), elapsed, self.hold.holding()),
             c.released,
             c.kept,
@@ -512,8 +637,13 @@ impl Ahead {
             c.gone,
             self.skipped_built,
             self.parked.len(),
-            self.taken
-        )
+            self.taken,
+            self.claimed
+        );
+        if self.waiting {
+            line += ", waiting for the start read";
+        }
+        line
     }
 }
 
@@ -524,53 +654,66 @@ impl crate::VulkanBackend {
         let Some(a) = self.ahead.as_mut() else { return false };
         let at_menu = self.draws.saturating_sub(a.last_draws) < MENU_DRAWS;
         a.last_draws = self.draws;
-        if a.marks_pending {
+        if !a.may_start() {
             return false;
         }
         a.unpark(self.frame_no);
         let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
         let mut todo = std::mem::take(&mut a.todo);
-        let (mut parked, mut skipped, mut taken) = (vec![], 0, vec![]);
+        let mut parked = vec![];
         let began = crate::tick::Tick::now();
         while let Some((id, tries)) = todo.pop_front() {
             if began.elapsed() > budget {
                 todo.push_front((id, tries));
                 break;
             }
-            // Started by the warm-up, drawn already or failed: not ours to build.
-            if self.built.contains_key(&id) || self.making.contains_key(&id) || self.pipe_failed.contains_key(&id) {
-                taken.push(id);
-                continue;
+            let Some(a) = self.ahead.as_mut() else { break };
+            match a.turn(id, &self.built, &self.making, &self.pipe_failed) {
+                Turn::Build => {}
+                Turn::Elsewhere => continue,
+                Turn::Built => {
+                    // Parked before, so in the backend's tables, and never used: out again.
+                    if !self.built.contains_key(&id) && self.warm_inserted.remove(&id) {
+                        self.pipelines.remove(&id);
+                        self.warm_infos.remove(&id);
+                    }
+                    continue;
+                }
+                Turn::Wait => {
+                    parked.push((id, tries, self.frame_no + PARK_FRAMES));
+                    continue;
+                }
             }
             if !self.pipelines.contains_key(&id) {
                 // Not used yet: in as the warm-up puts its pipelines in, so that the object's
                 // making at the first use keeps what is built or being made (`create_object`).
                 let found = self.ahead.as_mut().and_then(|a| Some((*a.keys.get(&id)?, a.infos.remove(&id)?)));
                 let Some((k, info)) = found else {
-                    skipped += 1;
+                    if let Some(a) = self.ahead.as_mut() {
+                        a.give_up(id);
+                    }
                     continue;
                 };
                 self.warm_infos.insert(id, (k, info.clone()));
                 self.pipelines.insert(id, info);
                 self.warm_inserted.insert(id);
             }
-            match self.build_pipeline_lane(id, false, true) {
-                Ok(()) => {}
+            let made = self.build_pipeline_lane(id, false, true);
+            let Some(a) = self.ahead.as_mut() else { break };
+            match made {
+                Ok(()) => a.sent(id),
                 Err(crate::pipewait::NotMade::Being(b)) if b != crate::pipewait::Being::Stuck && tries < PARK_TRIES => parked.push((id, tries + 1, self.frame_no + PARK_FRAMES)),
-                Err(_) => skipped += 1,
+                Err(_) => a.give_up(id),
             }
         }
+        let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
         let a = self.ahead.as_mut().unwrap();
         a.began.get_or_insert_with(Instant::now);
         a.todo = todo;
         a.parked.extend(parked);
-        a.skipped += skipped;
-        for id in taken {
-            a.take(id);
-        }
+        let step = a.step_hold(Instant::now(), at_menu, urgent);
         let left = a.left();
-        let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
-        match a.hold.step(Instant::now(), at_menu, left, urgent) {
+        match step {
             HoldStep::Began => {
                 HOLDING.store(true, Relaxed);
                 log(&format!("vkback live: build ahead: menu held ({left} to build)"));
@@ -619,10 +762,10 @@ impl crate::VulkanBackend {
         self.ahead.as_mut().map(|a| a.loaded(keys))
     }
 
-    /// The start read did not finish: no marks in this run, builds start without them.
-    pub fn ahead_no_marks(&mut self) {
+    /// The start read did not finish ([`Ahead::no_read`]).
+    pub fn ahead_no_read(&mut self) {
         if let Some(a) = self.ahead.as_mut() {
-            a.marks_pending = false;
+            a.no_read();
         }
     }
 
@@ -701,7 +844,8 @@ mod tests {
     /// while its worker decides whether to let it go. Either the draw keeps it (the worker hands
     /// it over, nothing destroyed), or it was let go and its result is in the done list before
     /// the draw can see that, so the draw never waits for a result that will not come and never
-    /// gets a destroyed pipeline. Both orders must turn up over the rounds.
+    /// gets a destroyed pipeline. A quarter of the rounds force the draw first and a quarter the
+    /// worker first, so both outcomes are checked however the threads are scheduled; the rest race.
     #[test]
     fn a_draw_racing_the_release_keeps_it_or_finds_it_let_go() {
         let (mut kept, mut let_go) = (0, 0);
@@ -711,19 +855,32 @@ mod tests {
             let destroyed = Arc::new(AtomicU64::new(0));
             b.start(round, 1);
             let go = Arc::new(std::sync::Barrier::new(2));
+            let asked = Arc::new(std::sync::Barrier::new(2));
+            let (draw_first, worker_first) = (round % 4 == 0, round % 4 == 1);
             let worker = {
-                let (b, done, destroyed, go) = (b.clone(), done.clone(), destroyed.clone(), go.clone());
+                let (b, done, destroyed, go, asked) = (b.clone(), done.clone(), destroyed.clone(), go.clone(), asked.clone());
                 std::thread::spawn(move || {
                     go.wait();
+                    if draw_first {
+                        asked.wait();
+                    }
                     b.finish(round, 1, Ok(pipe(round + 1)), |p| destroyed.store(p.as_raw(), Relaxed), |d| done.lock().unwrap().push(d));
                 })
             };
             go.wait();
-            if round % 2 == 0 {
+            while worker_first && done.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+            if round % 4 == 2 {
                 std::thread::yield_now();
             }
             let ask = b.ask(round, 1);
             let seen_at_ask = done.lock().unwrap().clone();
+            if draw_first {
+                asked.wait();
+            }
+            assert!(!draw_first || ask == Ask::InFlight, "round {round}: asked first, not kept");
+            assert!(!worker_first || ask == Ask::Released, "round {round}: made first, not let go");
             worker.join().unwrap();
             let after = done.lock().unwrap().clone();
             match ask {
@@ -742,7 +899,7 @@ mod tests {
             let c = b.counts();
             assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64);
         }
-        assert!(kept > 0 && let_go > 0, "both orders seen ({kept} kept, {let_go} let go)");
+        assert!(kept >= 1000 && let_go >= 1000, "both orders seen ({kept} kept, {let_go} let go)");
     }
 
     #[test]
@@ -850,31 +1007,133 @@ mod tests {
         assert_eq!(a.released(4), None, "not queued: nothing to mark");
     }
 
+    fn on(hold: bool) -> Switches {
+        Switches { on: true, hold, hold_limit: Duration::from_secs(60) }
+    }
+
+    /// A state past its start read, with these (object, key byte) pairs queued.
+    fn queued(of: &[(u64, u8)]) -> Ahead {
+        let mut a = Ahead::new(on(false));
+        for &(id, k) in of {
+            a.created(id, [k; 16], info());
+        }
+        a
+    }
+
+    type Maps = (std::collections::HashMap<u64, ()>, std::collections::HashMap<u64, ()>, std::collections::HashMap<u64, ()>);
+
+    fn turn(a: &mut Ahead, id: u64, m: &Maps) -> Turn {
+        a.todo.retain(|(t, _)| *t != id);
+        a.turn(id, &m.0, &m.1, &m.2)
+    }
+
     /// Marks that arrive late also take out what is parked (waiting on translation): rebuilding
     /// those was thousands of builds a run (gate B arms, 2026-12-07).
     #[test]
     fn late_marks_take_parked_entries_out_too() {
-        let mut a = Ahead::new(Switches { on: true, hold: false, hold_limit: Duration::ZERO });
-        for (id, k) in [(1, 1u8), (2, 2), (3, 3)] {
-            a.created(id, [k; 16], info());
-        }
+        let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
         let first = a.todo.pop_front().unwrap();
         a.parked.push((first.0, 1, 30));
-        a.marks_pending = true;
         a.loaded(vec![[1; 16], [2; 16]]);
-        assert!(!a.marks_pending && a.parked.is_empty());
+        assert!(a.parked.is_empty());
         assert_eq!(a.todo, [(3, 0)]);
         assert_eq!((a.listed, a.skipped_built, a.left()), (1, 2, 1));
+        assert_eq!((a.keys.len(), a.infos.len()), (1, 1), "nothing kept of what left");
+    }
+
+    /// Until the start read is in (with marks or without, or dead) nothing starts and the hold
+    /// does not begin; the report says why.
+    #[test]
+    fn nothing_starts_before_the_start_read() {
+        assert!(Ahead::at_start(Switches { on: false, ..on(false) }, None).is_none());
+        for driver in [Some("gpu".to_string()), None] {
+            for died in [false, true] {
+                let mut a = Ahead::at_start(on(true), driver.clone()).unwrap();
+                a.created(1, [1; 16], info());
+                assert!(!a.may_start() && a.report().ends_with(", waiting for the start read"), "{}", a.report());
+                assert_eq!(a.step_hold(Instant::now(), true, 0), HoldStep::Nothing);
+                assert!(!a.hold.holding() && !a.hold.over());
+                if died {
+                    a.no_read();
+                } else {
+                    a.loaded(vec![]);
+                }
+                assert!(a.may_start() && !a.report().contains("waiting"), "{}", a.report());
+                assert_eq!(a.step_hold(Instant::now(), true, 0), HoldStep::Began);
+            }
+        }
+    }
+
+    #[test]
+    fn the_warm_ups_pipelines_leave_the_line_and_the_total() {
+        let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
+        a.parked.push((4, 1, 30));
+        a.keys.insert(4, [4; 16]);
+        a.listed += 1;
+        a.claim(&[2, 4, 9]);
+        assert_eq!(a.todo, [(1, 0), (3, 0)]);
+        assert!(a.parked.is_empty() && !a.keys.contains_key(&2) && !a.infos.contains_key(&2));
+        assert_eq!((a.listed, a.claimed), (2, 2));
+        assert!(a.report().ends_with("2 claimed by the warm-up"), "{}", a.report());
+    }
+
+    /// Two objects with one key: one build, whether the first is done or still on the workers.
+    #[test]
+    fn one_build_per_key() {
+        let m = Maps::default();
+        let mut a = queued(&[(1, 7), (2, 7), (3, 7), (4, 8), (5, 8)]);
+        assert_eq!(turn(&mut a, 1, &m), Turn::Build);
+        a.book.start(1, 10);
+        a.sent(1);
+        assert_eq!(turn(&mut a, 2, &m), Turn::Wait, "in flight for another object");
+        finish(&a.book, 1, 10, Ok(pipe(5)));
+        assert_eq!(turn(&mut a, 2, &m), Turn::Wait, "let go, not collected yet");
+        a.book.collected(1, 10);
+        assert_eq!(a.released(1), Some([7; 16]));
+        assert_eq!(turn(&mut a, 2, &m), Turn::Built);
+        a.created(6, [7; 16], info());
+        assert_eq!((turn(&mut a, 3, &m), a.skipped_built), (Turn::Built, 3), "and 6 was never listed");
+        // A build a draw kept is that key's build too.
+        assert_eq!(turn(&mut a, 4, &m), Turn::Build);
+        a.book.start(4, 11);
+        a.sent(4);
+        a.book.ask(4, 11);
+        finish(&a.book, 4, 11, Ok(pipe(6)));
+        assert_eq!(turn(&mut a, 5, &m), Turn::Built);
+        // But not one whose object went before it was done.
+        a.created(7, [9; 16], info());
+        a.created(8, [9; 16], info());
+        assert_eq!(turn(&mut a, 7, &m), Turn::Build);
+        a.book.start(7, 12);
+        a.sent(7);
+        a.gone(7);
+        assert_eq!(turn(&mut a, 8, &m), Turn::Build);
+    }
+
+    /// The title releases entries before their start: the line still reaches 100 %.
+    #[test]
+    fn released_before_the_start_leaves_the_total() {
+        let mut a = queued(&[(1, 1), (2, 2)]);
+        let first = a.todo.pop_front().unwrap();
+        a.parked.push((first.0, 1, 30));
+        a.gone(1);
+        a.gone(2);
+        assert_eq!((a.listed, a.left()), (0, 0));
+        assert!(a.report().starts_with("build ahead 0 / 0 (100 %)"), "{}", a.report());
     }
 
     /// An entry a draw or the warm-up got to first counts as done, not as left for ever.
     #[test]
-    fn entries_taken_elsewhere_count_as_done() {
-        let mut a = Ahead::new(Switches { on: true, hold: false, hold_limit: Duration::ZERO });
-        a.created(1, [1; 16], info());
-        a.todo.pop_front();
-        a.take(1);
-        assert!(a.report().starts_with("build ahead 1 / 1 (100 %)"), "{}", a.report());
-        assert!(a.report().ends_with("1 taken by draws or the warm-up"), "{}", a.report());
+    fn entries_made_elsewhere_count_as_done() {
+        let mut a = queued(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
+        let m: Maps = ([(1, ())].into(), [(2, ())].into(), [(3, ())].into());
+        for id in 1..=3 {
+            assert_eq!(turn(&mut a, id, &m), Turn::Elsewhere);
+        }
+        assert_eq!(turn(&mut a, 4, &m), Turn::Build);
+        a.give_up(4);
+        assert!(a.keys.is_empty() && a.infos.is_empty());
+        assert!(a.report().starts_with("build ahead 4 / 4 (100 %)"), "{}", a.report());
+        assert!(a.report().contains("1 not startable") && a.report().contains("3 taken by draws or the warm-up"), "{}", a.report());
     }
 }

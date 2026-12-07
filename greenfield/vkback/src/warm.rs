@@ -136,7 +136,12 @@ impl crate::VulkanBackend {
     /// meanwhile that are among them are started like the others. How many keys are known now.
     pub fn warm_loaded(&mut self, keys: Vec<[u8; 16]>) -> usize {
         let Some(w) = self.warm.as_mut() else { return 0 };
-        for (id, k, info) in w.loaded(keys) {
+        let late = w.loaded(keys);
+        // These were given to build ahead too (not judged yet): the warm-up's now.
+        if let Some(a) = self.ahead.as_mut() {
+            a.claim(&late.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
+        }
+        for (id, k, info) in late {
             w.pending.push(id);
             self.warm_infos.insert(id, (k, info));
         }
