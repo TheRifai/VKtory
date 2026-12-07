@@ -1,0 +1,34 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+// The zero-check (flatviews.rs): umem's zero dummy, which every hole of the always-bound title windows
+// is bound to (umem dummy.rs), must stay all zeros. A GPU write into a hole lands there and would show
+// in every hole at the same offset modulo 32 MiB.
+// mode 0: counts the non-zero dwords of `src` (`dwords` of them, a multiple of 4) into out.count and
+//         keeps the lowest dword index among them in out.first (set to 0xffffffff before).
+// mode 1: one invocation copies the dword at out.first into out.value, when out.count is not 0.
+// A grid-stride loop: any number of groups covers the buffer.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint count; uint first; uint value; };
+layout(push_constant) uniform P { Src src; Out o; uint dwords; uint mode; } p;
+layout(local_size_x = 256) in;
+void main() {
+    if (p.mode == 1u) {
+        if (gl_GlobalInvocationID.x == 0u && p.o.count != 0u) {
+            uint f = p.o.first;
+            p.o.value = p.src.v[f / 4u][f % 4u];
+        }
+        return;
+    }
+    uint n = p.dwords / 4u;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        uvec4 w = p.src.v[i];
+        uvec4 nz = uvec4(notEqual(w, uvec4(0u)));
+        uint c = nz.x + nz.y + nz.z + nz.w;
+        if (c != 0u) {
+            atomicAdd(p.o.count, c);
+            uint lane = nz.x != 0u ? 0u : nz.y != 0u ? 1u : nz.z != 0u ? 2u : 3u;
+            atomicMin(p.o.first, i * 4u + lane);
+        }
+    }
+}

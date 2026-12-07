@@ -64,7 +64,8 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 /// entries`: count, the id (`emit::translate`'s container id), a recent
 /// address), which the host reports per shader (rule 5/32: a 40-bit pointer
 /// past the window is a stale or corrupt one). A page nothing is bound to
-/// reads zeros through the window (residencyNonResidentStrict, flatva.md).
+/// reads zeros through the window (umem's zero dummy in always-bound windows;
+/// residencyNonResidentStrict with residency windows, flatva.md).
 /// A view, not a 64-bit address: DXIL has no per-lane 64-bit load (a buffer
 /// offset is 32 bits), so the slice picks the view; RADV makes a waterfall
 /// loop of the picked view, which runs once where a wave's lanes share one

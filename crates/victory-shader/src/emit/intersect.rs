@@ -381,8 +381,8 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // An address past the title window (the null view) reads zeros, which
         // are a child and a box: no child of it is hit. A page in the window
-        // that nothing is bound to reads zeros too (residencyNonResidentStrict)
-        // and is tested as such: the old "no copy yet" case, a page the host
+        // that nothing is bound to reads zeros too (umem's zero dummy, or
+        // residencyNonResidentStrict with residency windows) and is tested as such: the old "no copy yet" case, a page the host
         // would fetch, is gone (flatimpl 2026-11-29). Not proven: what the
         // console's GPU reads at an unmapped page (rule 6; a walker reaching
         // one follows a stale pointer, the title-crash lead). (The last two boxes of a 128-byte node are in
