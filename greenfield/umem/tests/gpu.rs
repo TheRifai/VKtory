@@ -9,7 +9,7 @@ fn commit_each_kind_cpu_gpu_roundtrip() {
     let h = harness(small_cfg());
     for kind in KINDS {
         println!("  kind {kind:?}");
-        let w = window(64 * MIB);
+        let w = window_low(64 * MIB);
         let a = h.mem.commit(kind, w, 4 * MIB).expect("commit a");
         let b = h.mem.commit(kind, w + 8 * MIB as usize, 4 * MIB).expect("commit b");
         assert_eq!(a.kind, kind);
@@ -45,7 +45,7 @@ fn views_repoint_unview_decommit_recommit() {
     let h = harness(small_cfg());
     for kind in KINDS {
         println!("  kind {kind:?}");
-        let w = window(32 * MIB);
+        let w = window_low(32 * MIB);
         let blk = h.mem.commit(kind, w, MIB).unwrap();
         let pool = |i: usize| w + (8 + i) * 64 * KIB as usize;
         unsafe {
@@ -108,7 +108,7 @@ fn views_repoint_unview_decommit_recommit() {
 #[test]
 fn gpu_address_of_boundaries() {
     let h = harness(small_cfg());
-    let w = window(64 * MIB);
+    let w = window_low(64 * MIB);
     let a = h.mem.commit(Kind::GttCached, w, 64 * KIB).unwrap();
     let b = h.mem.commit(Kind::GttCached, w + 64 * KIB as usize, 4096).unwrap(); // adjacent
     let c = h.mem.commit(Kind::GttCached, w + 2 * MIB as usize, 3 * MIB).unwrap(); // large aligned
@@ -152,7 +152,7 @@ fn gpu_address_of_boundaries() {
 fn large_commit_extents_and_chunk_reuse() {
     let cfg = Config { max_bo: 8 * MIB, ..small_cfg() };
     let h = harness(cfg);
-    let w = window(256 * MIB);
+    let w = window_low(256 * MIB);
     // 20 MiB with max_bo 8 MiB -> 3 extents, all dedicated (> chunk_size/2)
     let big = h.mem.commit(Kind::GttCached, w, 20 * MIB).unwrap();
     assert_eq!(big.extents.len(), 3);
@@ -199,7 +199,7 @@ fn large_commit_extents_and_chunk_reuse() {
 fn vram_full_spills_to_gtt_write_combined() {
     let cfg = Config { vram_limit: Some(32 * MIB), ..small_cfg() };
     let h = harness(cfg);
-    let w = window(256 * MIB);
+    let w = window_low(256 * MIB);
     let mut blocks = Vec::new();
     for i in 0..4 {
         blocks.push(h.mem.commit(Kind::Vram, w + i * 16 * MIB as usize, 16 * MIB).unwrap());
@@ -228,7 +228,7 @@ fn vram_full_spills_to_gtt_write_combined() {
 #[test]
 fn threads_commit_view_lookup() {
     let h = harness(small_cfg());
-    let w = window(512 * MIB);
+    let w = window_low(512 * MIB);
     let root = h.mem.commit(Kind::GttCached, w, 4 * MIB).unwrap();
     let mem = &h.mem;
     let root_ref = &root;
@@ -277,7 +277,7 @@ fn xbox_attributes() {
 #[test]
 fn protect_and_noaccess_commit() {
     let h = harness(small_cfg());
-    let w = window(16 * MIB);
+    let w = window_low(16 * MIB);
     // committed no-access (kind decided by attributes, not protection), opened later
     let b = h.mem.commit_prot(Kind::Vram, w, MIB, Prot::None).unwrap();
     assert_eq!(b.kind, Kind::Vram);
@@ -295,7 +295,7 @@ fn protect_and_noaccess_commit() {
 fn pool_backed_on_demand_with_spill() {
     let cfg = Config { vram_limit: Some(8 * MIB), ..small_cfg() };
     let h = harness(cfg);
-    let w = window(2048 * MIB);
+    let w = window_low(2048 * MIB);
     // 1 GiB of pool address space in 4 MiB chunks; only touched chunks get memory
     let pool = h.mem.create_pool(Kind::Vram, GIB, 4 * MIB).unwrap();
     assert_eq!(h.mem.budget(Kind::Vram).held, 0);
@@ -334,7 +334,7 @@ fn threads_back_one_pool_chunk_once() {
     // pool_view makes missing chunks without the state lock; threads racing for the same chunk
     // must end up with one backing (the others' chunks freed unused) and see the same bytes.
     let h = harness(small_cfg());
-    let w = window(1024 * MIB);
+    let w = window_low(1024 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
     let mem = &h.mem;
     for round in 0..8u64 {
@@ -359,7 +359,7 @@ fn threads_back_one_pool_chunk_once() {
 #[test]
 fn span_of_follows_view_changes() {
     let h = harness(small_cfg());
-    let w = window(32 * MIB);
+    let w = window_low(32 * MIB);
     let blk = h.mem.commit(Kind::GttCached, w, MIB).unwrap();
     let pool = |i: usize| w + (8 + i) * 64 * KIB as usize;
     let check = |what: &str| {
@@ -404,7 +404,7 @@ fn span_of_follows_view_changes() {
 #[test]
 fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     let h = harness(small_cfg());
-    let w = window(256 * MIB);
+    let w = window_low(256 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
     let (cpu, gpu) = (w, w + 128 * MIB as usize);
     h.mem.pool_view(pool, 0, 64 * KIB, cpu).unwrap();
