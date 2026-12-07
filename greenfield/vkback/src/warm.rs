@@ -85,7 +85,8 @@ impl crate::VulkanBackend {
     /// the file still starts the pipelines earlier runs drew with.
     pub fn warm_init(&mut self) {
         self.warm = Some(Warm::default());
-        self.ahead = crate::premake::init(crate::pipejob::driver_id(&unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }));
+        let driver = crate::pipejob::driver_id(&unsafe { self.d.instance.get_physical_device_properties(self.d.phys) });
+        self.ahead = crate::premake::init(crate::premake::mark_scope(&driver, std::env::var_os("MESA_SHADER_CACHE_DISABLE").as_deref(), std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref()));
     }
 
     /// Live: the title created pipeline `id` (at the event, before its first use): started early

@@ -86,8 +86,24 @@ pub fn parse(on: Option<&str>, hold: Option<&str>, limit: Option<&str>) -> Resul
     Ok(Switches { on, hold, hold_limit: Duration::from_secs(secs) })
 }
 
+/// What a built mark stands for: this driver (`pipejob::driver_id`) and the Mesa disk cache that
+/// holds the builds, named by its folder (`MESA_SHADER_CACHE_DIR`; unset: Mesa's default, "default").
+/// A run with another folder (a cold test) keeps marks of its own, so it neither trusts nor spoils
+/// the normal ones. `None`, no marks read or written, when Mesa's disk cache is off
+/// (`MESA_SHADER_CACHE_DISABLE` = true or 1): nothing would keep the builds.
+pub fn mark_scope(driver: &str, disable: Option<&std::ffi::OsStr>, dir: Option<&std::ffi::OsStr>) -> Option<String> {
+    if disable.is_some_and(|v| v == "true" || v == "1") {
+        return None;
+    }
+    let folder = match dir {
+        Some(d) => blake3::hash(d.as_encoded_bytes()).to_hex()[..16].to_string(),
+        None => "default".into(),
+    };
+    Some(format!("{driver}-mesa-{folder}"))
+}
+
 /// The live start: the build-ahead state if `VKB_BUILD_AHEAD=1` (a bad value stops the start).
-pub fn init(driver: String) -> Option<Ahead> {
+pub fn init(driver: Option<String>) -> Option<Ahead> {
     let s = parse(crate::envc!("VKB_BUILD_AHEAD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD_S").ok()).unwrap_or_else(|e| panic!("{e}"));
     if !s.hold {
         HOLD_OVER.store(true, Relaxed);
@@ -359,8 +375,8 @@ pub struct Ahead {
     /// Keys built ahead by this translator and driver: in this run, and in earlier runs as the
     /// store's `built` table says (`loaded`). The mark is written when a build is let go.
     built: FxSet<[u8; 16]>,
-    /// `pipejob::driver_id` of this device: part of the mark.
-    pub driver: String,
+    /// [`mark_scope`]: what the mark stands for; `None`: no marks.
+    pub driver: Option<String>,
     pub hold: Hold,
     listed: u64,
     /// Created again with a key built ahead already, and given up (parked too often or failed to start).
@@ -379,7 +395,7 @@ impl Ahead {
             keys: FxMap::default(),
             infos: FxMap::default(),
             built: FxSet::default(),
-            driver: String::new(),
+            driver: None,
             hold: Hold::new(s.hold, s.hold_limit),
             listed: 0,
             skipped_built: 0,
@@ -544,9 +560,8 @@ impl crate::VulkanBackend {
         }
         if let Some(a) = self.ahead.as_mut() {
             a.book.collected(id, n);
-            if let Some(key) = a.released(id) {
+            if let (Some(key), Some(driver)) = (a.released(id), a.driver.clone()) {
                 // The mark for later runs: on the store's writer thread.
-                let driver = a.driver.clone();
                 if let Err(e) = self.cfg.tools.store(crate::shaderdb::Write::Built { key, driver }) {
                     self.note("build ahead: mark not stored", || e);
                 }
@@ -561,7 +576,7 @@ impl crate::VulkanBackend {
 
     /// The store's start read asks for the marks of this driver, when building ahead.
     pub fn ahead_driver(&self) -> Option<String> {
-        self.ahead.as_ref().map(|a| a.driver.clone())
+        self.ahead.as_ref().and_then(|a| a.driver.clone())
     }
 
     /// The start read's marks (`Ahead::loaded`); `None` when not building ahead.
@@ -686,6 +701,18 @@ mod tests {
             assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64);
         }
         assert!(kept > 0 && let_go > 0, "both orders seen ({kept} kept, {let_go} let go)");
+    }
+
+    #[test]
+    fn a_mark_names_the_mesa_cache_it_relies_on() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(mark_scope("1002-7550-aa", None, None).as_deref(), Some("1002-7550-aa-mesa-default"));
+        let cold = mark_scope("1002-7550-aa", None, os("/tmp/cold")).unwrap();
+        assert!(cold.starts_with("1002-7550-aa-mesa-") && cold != "1002-7550-aa-mesa-default");
+        assert_ne!(mark_scope("d", None, os("/tmp/a")), mark_scope("d", None, os("/tmp/b")));
+        assert_eq!(mark_scope("d", os("true"), None), None, "no disk cache: no marks");
+        assert_eq!(mark_scope("d", os("1"), os("/x")), None);
+        assert!(mark_scope("d", os("false"), None).is_some());
     }
 
     #[test]

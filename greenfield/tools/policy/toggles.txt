@@ -135,6 +135,8 @@ OUT_DIR                          external  cargo: where build.rs puts the compil
 GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
 ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
+MESA_SHADER_CACHE_DIR            external  build-ahead marks are kept per Mesa cache folder (premake.rs mark_scope)
+MESA_SHADER_CACHE_DISABLE        external  no build-ahead marks without Mesa's disk cache (premake.rs mark_scope)
 MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 
