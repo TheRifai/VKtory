@@ -383,7 +383,7 @@ impl Backend for PassBuilder<'_> {
             p.reads.insert(Res::Obj(s.resource));
         }
     }
-    fn copy_resource(&mut self, d: Id, s: Id) {
+    fn copy_resource(&mut self, d: Id, s: Id, _flags: u32) {
         let p = self.pass(PassKind::Copy);
         p.copies += 1;
         p.writes.insert(Res::Obj(d));

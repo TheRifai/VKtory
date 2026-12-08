@@ -28,7 +28,7 @@ pub mod viewdesc;
 pub mod live;
 pub mod switches;
 mod triggers;
-mod remade; mod heldread; mod descstage;
+mod remade; mod heldread; mod descstage; mod copyx;
 mod selfread;
 pub mod present;
 pub mod hotkey;
@@ -3586,17 +3586,13 @@ impl Backend for VulkanBackend {
         self.copy_memory_range(cb, dst, src, len);
     }
 
-    fn copy_resource(&mut self, dst: Id, src: Id) {
+    fn copy_resource(&mut self, dst: Id, src: Id, flags: u32) {
         self.ensure_image(dst, true);
         self.ensure_image(src, true);
         self.used_now(src);
         self.twin_copy_use(dst, src);
-        if dst == src {
-            // D3D12 requires two different resources; a copy onto itself leaves the bytes as they were, so skipping it is the
-            // console's result (Vulkan rejects the overlap, VUID-vkCmdCopyImage-pRegions-00124). Loud: the title broke the rule.
-            self.fail("CopyResource onto itself (skipped: the result is unchanged bytes)", || format!("{dst:#x}"));
-            return;
-        }
+        // CopyResourceX's console flags (issue #77) and a copy onto itself: copyx.rs.
+        if self.copy_needs_nothing(dst, src, flags) { return; }
         let Some(cb) = self.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
         if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.buffers.get(&dst), self.buffers.get(&src)) {

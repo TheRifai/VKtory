@@ -179,7 +179,7 @@ impl Decoder {
         };
         let slots = self.take_slots();
         let targets = if self.pending_targets.is_empty() { Vec::new() } else { let v = self.pending_targets.clone(); self.pending_targets.clear(); v };
-        let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
+        let mut rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
         match e {
             Entry::ListReset => {
                 // The list's previous recording is gone with the reset (D3D12: a list is
@@ -198,10 +198,25 @@ impl Decoder {
                 self.closed.insert(this, Arc::new(v));
             }
             // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
-            // which victory-gpu runs itself, with its flags.) Only their console flags are new.
+            // which victory-gpu runs itself, with its flags.) Only their console flags are new. A
+            // CopyResourceX with flags goes on to the list for the backend's decision (issue #77),
+            // without slot reads and target records (dropped here before, and still).
             Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {
-                check_x_flags(entry, this, args);
-                self.give_back(rec);
+                let flags = check_x_flags(entry, this, args);
+                match self.open.get_mut(&this) {
+                    Some(v) if flags != 0 => {
+                        rec.targets.clear();
+                        let slots = std::mem::take(&mut rec.slots);
+                        v.push(rec);
+                        self.keep_slots(slots);
+                    }
+                    _ => {
+                        if flags != 0 {
+                            umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: CopyResourceX flags {flags:#x} on a list not open, {this:#x}"));
+                        }
+                        self.give_back(rec);
+                    }
+                }
             }
             _ => match self.open.get_mut(&this) {
                 Some(v) => v.push(rec),
@@ -293,18 +308,45 @@ impl Decoder {
 /// The console flags word of ListResetX, CopyResourceX and CopyTextureRegionX (victory-gpu list.rs
 /// `reset_x`, `copy_resource_x`, `copy_texture_region_x`): what they mean is not decoded, so a
 /// value other than 0, or a record that is not the plain call's arguments plus the flags, is a
-/// rule-32 error, never dropped unseen (TASKS "Silent defaults for title values").
-fn check_x_flags(entry: u16, this: u64, args: &[u8]) {
+/// rule-32 error, never dropped unseen (TASKS "Silent defaults for title values"). One exception
+/// is decided later: a well-formed CopyResourceX with nonzero flags returns its flags, to go on to the
+/// list (0: not forwarded); the backend accepts one proven case (`copyx.rs`, issue #77) and fails every other.
+/// Flags 0 stay dropped here (no cost on the list).
+fn check_x_flags(entry: u16, this: u64, args: &[u8]) -> u32 {
     match decode::decode_call(entry, this, args) {
-        Ok(decode::CallRec { call: Call::ListResetX { flags } | Call::CopyResourceX { flags } | Call::CopyTextureRegionX { flags }, leftover: 0, .. }) => {
+        Ok(decode::CallRec { call: Call::CopyResourceX { flags, .. }, leftover: 0, .. }) => flags,
+        Ok(decode::CallRec { call: Call::ListResetX { flags } | Call::CopyTextureRegionX { flags }, leftover: 0, .. }) => {
             if flags != 0 {
                 umem::loud::fail("console flags of a list call not decoded (nonzero)", || format!("vkback live: {:?} flags {flags:#x} list {this:#x}", Entry::from_u16(entry)));
             }
+            0
         }
         r => {
             umem::loud::fail("console X call record not its plain arguments plus flags", || format!("vkback live: entry {entry} list {this:#x}: {r:?} ({} bytes)", args.len()));
+            0
         }
     }
+}
+
+/// The flags of the CopyResourceX right before `calls[i]` (a plain CopyResource of `dst`, `src`) when
+/// it names the same resources; else 0. The recorder writes the X record, then the plain call, into
+/// the same list (victory-gpu list.rs `copy_resource_x`); a list is recorded by one thread.
+pub(super) fn x_flags_before(calls: &[Rec], i: usize, dst: u64, src: u64) -> u32 {
+    let Some(p) = i.checked_sub(1).and_then(|j| calls.get(j)) else { return 0 };
+    // Most plain copies follow a barrier or a draw: look at the entry before decoding anything.
+    if p.entry != Entry::CopyResourceX as u16 {
+        return 0;
+    }
+    match decode::decode_call(p.entry, p.this, &p.args) {
+        Ok(decode::CallRec { call: Call::CopyResourceX { dst: d, src: s, flags }, .. }) if d == dst && s == src => flags,
+        _ => 0,
+    }
+}
+
+/// Whether the record after a forwarded CopyResourceX of `dst`, `src` is its plain CopyResource.
+pub(super) fn x_then_plain(next: Option<&Rec>, dst: u64, src: u64) -> bool {
+    // The entry first, as in x_flags_before: decode only a record that can be the plain call.
+    next.is_some_and(|n| n.entry == Entry::CopyResource as u16 && matches!(decode::decode_call(n.entry, n.this, &n.args), Ok(decode::CallRec { call: Call::CopyResource { dst: d, src: s }, .. }) if d == dst && s == src))
 }
 
 #[cfg(test)]
@@ -449,6 +491,49 @@ mod tests {
             let result = Decoder::default().decode(partial);
             assert!(matches!(result, Err(e) if e.contains("partial record in event 2")));
         }
+    }
+
+    /// Issue #77: a CopyResourceX with flags 0 is dropped; with nonzero flags it goes on to its list
+    /// (without the slot reads before it), where the plain CopyResource after it finds its flags.
+    /// ListResetX and CopyTextureRegionX with flags, and a short X record, still fail here.
+    #[test]
+    fn copy_resource_x_with_flags_goes_to_the_list() {
+        let le32 = |v: u32| v.to_le_bytes().to_vec();
+        let pair = |d: u64, s: u64| [d.to_le_bytes(), s.to_le_bytes()].concat();
+        let (a, z) = (0xA0u64, 0x5705_31a0u64);
+        const FLAGS: &str = "console flags of a list call not decoded (nonzero)";
+        const SHAPE: &str = "console X call record not its plain arguments plus flags";
+        let (flags0, shape0) = (umem::loud::count(FLAGS), umem::loud::count(SHAPE));
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::CopyResourceX as u16, a, &[pair(0x11, 0x22), le32(0)].concat());
+        call(&mut s, 3, Entry::CopyResource as u16, a, &pair(0x11, 0x22));
+        slots(&mut s, 4, 2);
+        call(&mut s, 5, Entry::CopyResourceX as u16, a, &[pair(z, z), le32(0x10)].concat());
+        call(&mut s, 6, Entry::CopyResource as u16, a, &pair(z, z));
+        call(&mut s, 7, Entry::ListResetX as u16, a, &[pair(0, 0), le32(5)].concat());
+        let loc = [le32(4), vec![0; 4]].concat();
+        call(&mut s, 8, Entry::CopyTextureRegionX as u16, a, &[loc.clone(), le32(1), le32(2), le32(3), loc, le32(24), vec![0; 24], le32(7)].concat());
+        call(&mut s, 9, Entry::CopyResourceX as u16, a, &pair(z, z)[..12]);
+        call(&mut s, 10, Entry::ListClose as u16, a, &[]);
+        // With flags on a list that is not open: dropped, loudly.
+        call(&mut s, 11, Entry::CopyResourceX as u16, 0xB0, &[pair(z, z), le32(0x10)].concat());
+        execute(&mut s, 12, 0x900, &[a]);
+        let d = Decoder::default().decode(s).unwrap();
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("the Execute") };
+        let l = lists[0].as_ref().unwrap();
+        assert_eq!(l.iter().map(|r| (r.seq, r.slots.len())).collect::<Vec<_>>(), vec![(1, 0), (3, 0), (5, 0), (6, 0), (10, 0)]);
+        assert_eq!(umem::loud::count(FLAGS) - flags0, 3, "ListResetX 5, CopyTextureRegionX 7, the X on a list not open");
+        assert_eq!(umem::loud::count(SHAPE) - shape0, 1, "the short CopyResourceX");
+        // The plain call after the X finds its flags; the one without an X before it finds 0.
+        assert_eq!(x_flags_before(l, 3, z, z), 0x10);
+        assert_eq!(x_flags_before(l, 1, 0x11, 0x22), 0);
+        assert_eq!(x_flags_before(l, 0, 0, 0), 0);
+        assert_eq!(x_flags_before(l, 3, z, 0x22), 0, "another pair of resources");
+        assert!(x_then_plain(l.get(3), z, z));
+        assert!(!x_then_plain(l.get(3), z, 0x22));
+        assert!(!x_then_plain(l.get(4), z, z), "ListClose is not the plain call");
+        assert!(!x_then_plain(None, z, z), "the X is the list's last record");
     }
 
 }
