@@ -25,7 +25,10 @@ Also covered:
 - a title that ignores TERM, under a wineserver that ends nothing (the 20 s / 25 s fallback);
 - stdin kept through every level;
 - lock.sh build alone (a group Ctrl-C ends the whole command tree and frees the lock; its status passes through);
-- a title that ends by itself (its own rc, no signal line).
+- a title that ends by itself (its own rc, no signal line);
+- the helpers (HANG_CATCH=1, HANG_SCHED=1, the real hangcatch.sh and schedsamp.py): they end by themselves on the
+  EXIT line; a helper that does not end is stopped before the last wineserver -k; a signal with them on (the gate
+  form); and with both switches off neither starts.
 
 Every shell is started with INT and QUIT at their defaults (signals_at_default). bash cannot trap a signal that was
 ignored when it started, and a parent started in the background by a script (local CI's watcher) passes INT and
@@ -74,10 +77,20 @@ WINESERVER = (
     "  if /usr/bin/flock -n \"$VKTORY_LOCK_DIR/gpu.lock\" true; then held=no; else held=yes; fi\n"
     "fi\n"
     "echo \"k held=$held\" >> \"$STUBDIR/wineserver.log\"\n"
+    "if [ -f \"$STUBDIR/catch.pid\" ]; then\n"
+    "  if kill -0 \"$(cat \"$STUBDIR/catch.pid\")\" 2>/dev/null; then echo alive; else echo gone; fi"
+    " >> \"$STUBDIR/catch-at-k.log\"\n"
+    "fi\n"
     "[ -n \"${STUB_WS_NOKILL:-}\" ] && exit 0\n"
     "for f in game-sleep.pid game.pid; do [ -f \"$STUBDIR/$f\" ] && kill -TERM \"$(cat \"$STUBDIR/$f\")\" 2>/dev/null; done\n"
     "/bin/sleep 0.3\n"
     "exit 0\n"
+)
+# A catcher that never reads EXIT (it ends only on TERM), for the helper-stop case.
+CATCH_STUB = (
+    "#!/bin/bash\n"
+    "echo $$ > \"$STUBDIR/catch.pid\"\n"
+    "while :; do /bin/sleep 0.2; done\n"
 )
 # save.sh wrapper: with STUB_SLOW_RESTORE, `restore scene` drops a flag and takes 1 s before the real copy.
 SAVE_WRAP = (
@@ -105,8 +118,10 @@ class Signals(unittest.TestCase):
         tools = root / "tools"
         tools.mkdir()
         (root / "greenfield/tools/loud").mkdir(parents=True)
-        for name in ("play.sh", "lib.sh", "lock.sh"):
+        for name in ("play.sh", "lib.sh", "lock.sh", "hangcatch.sh"):
             shutil.copy2(ROOT / "tools" / name, tools / name)
+        (root / "greenfield/tools/frec").mkdir(parents=True)
+        shutil.copy2(ROOT / "greenfield/tools/frec/schedsamp.py", root / "greenfield/tools/frec/schedsamp.py")
         shutil.copy2(ROOT / "tools/save.sh", tools / "save-real.sh")
         (tools / "save.sh").write_text(SAVE_WRAP)
         (tools / "store-warm.sh").write_text("#!/bin/bash\nexit 0\n")
@@ -183,6 +198,25 @@ class Signals(unittest.TestCase):
                     os.kill(pid, signal.SIGKILL)
         return left
 
+    def helpers_left(self, root):
+        """hangcatch.sh / schedsamp.py processes of this tree still running (killed, and returned)."""
+        left = []
+        marks = (str(root / "tools/hangcatch.sh"), str(root / "greenfield/tools/frec/schedsamp.py"))
+        for proc in pathlib.Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                cmd = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if any(m in cmd for m in marks) and alive(int(proc.name)):
+                left.append(cmd.strip())
+                try:
+                    os.kill(int(proc.name), signal.SIGKILL)
+                except OSError:
+                    pass
+        return left
+
     def wait_up(self, p, stub, flag="game.pid"):
         for _ in range(300):
             if (stub / flag).exists():
@@ -204,7 +238,7 @@ class Signals(unittest.TestCase):
             self.fail(f"play.sh did not return within {timeout} s of the signal")
 
     def check_end(self, p, root, data, saves, stub, rc, signalled, lock, timeout=30, reader_gone=False,
-                  title_started=True):
+                  title_started=True, helpers=False):
         out = self.finish(p, timeout, reader_gone)
         self.assertEqual(p.returncode, rc, out)
         runs = list((data / "runs").iterdir())
@@ -230,6 +264,10 @@ class Signals(unittest.TestCase):
         self.assertEqual(list((data / "saves-backup").glob("before-run-*")), [], "a before-run copy is left")
         self.assertTrue((stub / "loud.ran").exists(), "loud-summary did not run")
         self.assertEqual(self.leftovers(stub), [], "a stub title process outlived play.sh")
+        self.assertEqual(self.helpers_left(root), [], "a helper (hangcatch.sh, schedsamp.py) outlived play.sh")
+        if not helpers:
+            for f in ("hangcatch.txt", "schedsamp.txt"):
+                self.assertFalse((run / f).exists(), f"{f} exists with HANG_CATCH and HANG_SCHED off")
         if signalled:
             self.assertTrue(end.startswith("SIG"), "no play-end.txt after a signal: " + out)
             if not reader_gone:
@@ -237,7 +275,7 @@ class Signals(unittest.TestCase):
         else:
             self.assertNotIn("play.sh: SIG", out)
             self.assertEqual(end, "", "play-end.txt written although no signal came")
-        return out, end
+        return out, end, run
 
     def send(self, p, sig, group):
         if group:
@@ -279,7 +317,7 @@ class Signals(unittest.TestCase):
         self.wait_up(p, stub)
         p.stdout.close()                        # the caller (abba.py's pipe) died first
         self.send(p, signal.SIGTERM, True)
-        _, end = self.check_end(p, root, data, saves, stub, 143, True, True, reader_gone=True)
+        _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, True, reader_gone=True)
         self.assertIn("loud summary", end, "loud-summary's output did not go to play-end.txt")
 
     def test_signal_during_save_step(self):
@@ -289,7 +327,7 @@ class Signals(unittest.TestCase):
                 p = self.start(root, env)
                 self.wait_up(p, stub, flag="restoring")
                 self.send(p, signal.SIGTERM, False)
-                _, end = self.check_end(p, root, data, saves, stub, 143, True, lock, title_started=False)
+                _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, lock, title_started=False)
                 self.assertIn("before the title started", end)
 
     def test_two_terms(self):
@@ -307,7 +345,7 @@ class Signals(unittest.TestCase):
         p = self.start(root, env)
         self.wait_up(p, stub)
         self.send(p, signal.SIGTERM, False)
-        _, end = self.check_end(p, root, data, saves, stub, 143, True, False, timeout=45)
+        _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, False, timeout=45)
         for step in ("still running at 5 s", "still running at 20 s", "still running at 25 s"):
             self.assertIn(step, end)
         self.assertGreaterEqual((stub / "wineserver.log").read_text().count("k held="), 3)
@@ -329,6 +367,45 @@ class Signals(unittest.TestCase):
                 root, data, saves, stub, env = self.setup_tree(lock, STUB_EXIT="3")
                 p = self.start(root, env)
                 self.check_end(p, root, data, saves, stub, 3, False, lock)
+
+    def test_helpers_end_by_themselves(self):
+        # H1: the real catcher and sampler see the EXIT line and end; play.sh waits for them, then stops the rest
+        for lock in (False, True):
+            with self.subTest(lock=lock):
+                root, data, saves, stub, env = self.setup_tree(lock, HANG_CATCH="1", HANG_SCHED="1", STUB_EXIT="7")
+                p = self.start(root, env)
+                _, _, run = self.check_end(p, root, data, saves, stub, 7, False, lock, helpers=True)
+                catch = (run / "hangcatch.txt").read_text().strip().splitlines()
+                self.assertTrue(catch and "no hang seen" in catch[-1], "hangcatch.txt: " + "\n".join(catch))
+                self.assertTrue((run / "schedsamp.txt").exists(), "schedsamp.py was not started")
+                self.assertEqual((run / "schedsamp.txt").read_text(), "", "schedsamp.py wrote a note or an error")
+
+    def test_helper_that_does_not_end_is_stopped(self):
+        # H2: a catcher that never reads EXIT is stopped after the 5 s grace, before the last wineserver -k
+        root, data, saves, stub, env = self.setup_tree(False, HANG_CATCH="1", STUB_EXIT="7")
+        (root / "tools/hangcatch.sh").write_text(CATCH_STUB)
+        (root / "tools/hangcatch.sh").chmod(0o755)
+        p = self.start(root, env)
+        self.wait_up(p, stub, flag="catch.pid")
+        catch_pid = int((stub / "catch.pid").read_text())
+        self.check_end(p, root, data, saves, stub, 7, False, False, timeout=15, helpers=True)
+        self.assertFalse(alive(catch_pid), "the catcher stub outlived play.sh")
+        at_k = (stub / "catch-at-k.log").read_text().split()
+        self.assertTrue(at_k, "wineserver -k never noted the catcher")
+        self.assertEqual(at_k[-1], "gone", "the last wineserver -k ran while the catcher still ran: " + " ".join(at_k))
+
+    def test_signal_with_helpers_on(self):
+        # H3: the gate form (RUN_SECS, lock, both helpers) ended by TERM to play.sh alone, then to its whole group
+        for group in (False, True):
+            with self.subTest(group=group):
+                root, data, saves, stub, env = self.setup_tree(True, RUN_SECS="600", HANG_CATCH="1", HANG_SCHED="1")
+                p = self.start(root, env)
+                self.wait_up(p, stub)
+                self.send(p, signal.SIGTERM, group)
+                _, _, run = self.check_end(p, root, data, saves, stub, 143, True, True, helpers=True)
+                if not group:   # a group TERM ends the catcher itself (seen in T169c), so it may write no end line
+                    catch = (run / "hangcatch.txt").read_text().strip().splitlines()
+                    self.assertTrue(catch and "no hang seen" in catch[-1], "hangcatch.txt: " + "\n".join(catch))
 
     def test_lock_build_alone(self):
         temp = pathlib.Path(tempfile.mkdtemp(prefix="lock-build-"))
