@@ -19,8 +19,8 @@ FAKE = ("import threading, time\n"
         "threading.Thread(target=live, daemon=True).start()\n"
         "time.sleep(60)\n")
 NOISE = b'x' * 20000 + b'\n'     # far more than the old 4 KB tail
-# play.sh's form: a brace group in the shell itself, the sampler started in the background (HANG_SCHED=1), its
-# output to a file in the run folder (play.sh: <run>/schedsamp.txt)
+# play.sh's form (play branches): a brace group in the shell itself, the sampler started in the background
+# (HANG_SCHED=1), its output to a file in the run folder (play.sh: <run>/schedsamp.txt)
 PLAY_FORM = '{ export VICTORY_EXE="$1"; OUTF="$2"; shift 2; "$@" > "$OUTF" 2>&1 & }; echo $!; read _'
 
 
