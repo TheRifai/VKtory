@@ -6,6 +6,9 @@ use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
 use umem::switches::{Kind, Switch};
 
+/// Refused slots and their retry (`drain_refused`).
+pub(crate) mod refused;
+
 /// `VKB_POOL_TRIM_MS` (debug, cmdpool-fault 2026-11-29): how often `trim_pool` gives the command pool's
 /// free list back; 0 = at every `retire`, the stress mode for the device loss of dstor/runs/m2 (a GPU
 /// read of command-buffer memory the trim had destroyed). Safe to change mid-run: the trim only drops
@@ -109,17 +112,31 @@ impl VulkanBackend {
         // GTT's line too refused VRAM textures whenever GTT was full, and GTT holds mostly title memory (13.3 of
         // 15.4 GB in GTT with 0.5 GB of it textures), so a full GTT refused textures with the card under its line.
         let room = self.over_line().is_none_or(|(v, _, _)| v < 0);
-        // Room again: the refused slots are forgotten in Live's slot cache and written again from
-        // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million). victory-gpu sends a slot only when the title writes it
-        // (`descriptor::sent`); without the retry they stayed null (heapsync/hs4: grass, trees).
-        if room && !self.room_at.1 {
-            let refused: Vec<u64> = self.refused_slots.drain().collect();
-            self.uncache.extend_from_slice(&refused);
-            self.retry_slots.extend(refused);
-        }
+        // Refused slots are written again by `drain_refused` (at either line), not here: retried only when the
+        // card's line regained room, they stayed null on a crowded desktop (refused.rs).
         self.room_at = (std::time::Instant::now(), room);
         room
+    }
+
+    /// Refused slots written again from title memory (refused.rs): once per present, when either line is more than
+    /// 2 % of the VRAM budget under, up to 32, uncached and put into `retry_slots` (`take_retry_slots`). Not before
+    /// an Execute: each refusal is a write (tex-r25 refused 3 million). victory-gpu sends a slot only when the title
+    /// writes it (`descriptor::sent`); without a retry refused slots stay null (heapsync/hs4: grass, trees).
+    pub(crate) fn drain_refused(&mut self) {
+        if !self.refused_slots.due(self.frame_no) {
+            return;
+        }
+        let line = self.over_line();
+        if !line.is_none_or(|(ov, og, budget)| refused::retry_open(ov, og, (budget / 100) as i64)) {
+            return;
+        }
+        let got = self.refused_slots.take();
+        self.uncache.extend_from_slice(&got);
+        self.retry_slots.extend(got);
+        // The retried textures ask `texture_place`: the card's room as just read, not up to 100 ms old.
+        if let Some((ov, _, _)) = line {
+            self.room_at = (std::time::Instant::now(), ov < 0);
+        }
     }
 
     /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present, for the

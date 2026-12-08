@@ -310,6 +310,7 @@ impl Live {
         // VKB_DESC_ORDERED first: a bad value stops the start (descstage::mode).
         be.stage_init();
         crate::overlay::init();
+        crate::present::init();
         // The frame decoders' rule-32 errors (short struct reads) go where vkback's do.
         let _ = frame::rd::FAIL.set(|kind, detail| {
             umem::loud::fail(kind, || detail);
@@ -498,6 +499,13 @@ impl Live {
                 self.stats.creates += 1;
                 match decode::decode_create(entry, this, made, addresses, args) {
                     Ok(c) => {
+                        let graphics_error = self.objects.create(e.seq, &c);
+                        self.known.remove(&c.made);
+                        if let Some(error) = graphics_error {
+                            crate::pipestate::report_invalid_graphics(error, || format!("pipeline {:#x} at event {}", c.made, e.seq));
+                            self.sync_shaders();
+                            return;
+                        }
                         if let Create::Pipeline { shaders, graphics } = &c.create {
                             let t0 = crate::tick::Tick::now();
                             // Hashed on a thread of their own (a burst of creations with new shaders
@@ -514,8 +522,6 @@ impl Live {
                             container_queue(Box::new(move || crate::shaderstore::write_created(&tools, record, jobs, state)));
                             self.be.pf("live: create: shader containers (queued)", t0);
                         }
-                        self.objects.create(e.seq, &c);
-                        self.known.remove(&c.made);
                         // A descriptor heap goes to the backend when it is made, not at its first bind:
                         // victory-gpu sends the slots the title writes from its creation on
                         // (`descriptor::sent`), and the backend refuses a slot of a heap it does not know

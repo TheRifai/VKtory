@@ -62,6 +62,7 @@ VICTORY_STACKS debug
 VICTORY_STACKS_REGS tune
 VICTORY_TEST_TITLES test
 VICTORY_TRANSLATE_ONLY test
+VICTORY_VIEW_PAST_COUNT ab 1 = translated compute programs count view indices past the heap (victory-shader shader.rs view_past_count_on; vkback pastcount.rs reports them); off by default, issue 17
 VICTORY_WARM_SECONDS test
 VICTORY_WARP test
 VICTORY_WATCH test
@@ -71,6 +72,7 @@ VICTORY_WAVE_WHY debug
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_OVERLAY            option 1 = the performance panel is shown from the start (default 0; F8 shows or hides it at any time) (overlay.rs); strict 0|1
 VKB_DESC_ORDERED       ab     1 (default) = a new image's slot bytes are staged into the setup buffer behind the batches before it; 0 = the old path, held null until they ran (kept one cycle, then removed) (descstage.rs, Goal H b''); strict 0|1
+VKB_BLIT_RING          ab     1 = three blit slots in flight, so a frame finished while the last blit still waits is shown; 0 (default) = one slot, as before (present/ring.rs, show every frame step 2); strict 0|1; removed one clean cycle after default-on, K = 3 stays
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_BUILD_AHEAD        ab     1 = build every pipeline the title creates ahead of its first draw, on an idle worker queue (premake.rs, M1 stage A)
 VKB_BUILD_AHEAD_HOLD   ab     1 = hold the menu until the builds ahead are done (premake.rs, M1 stage B; needs VKB_BUILD_AHEAD=1)

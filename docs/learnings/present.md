@@ -9,6 +9,9 @@
   **borderless full screen** on the primary monitor (victory-hle lifecycle.rs `full_screen`), so KWin turns VRR on and
   each frame is shown when it is ready (48-165 Hz on the LG; below that amdgpu repeats frames). No windowed mode any
   more. Details and numbers: "Pacing: vsync, full screen, VRR" below.
+- **Blit ring (2026-12-07, `VKB_BLIT_RING`, default 0 until its gate):** up to three blits in flight instead of one,
+  so a frame finished while the previous blit still waits behind the GPU is shown instead of dropped. See "The blit
+  ring" below.
 
 ## Earlier state (2026-11-27)
 
@@ -187,6 +190,8 @@ measurements below, full screen + VRR as the normal way the game runs.
   pair did not fire in that run (timing-dependent).
 - **What holds:** the renderer touches the fence and the swapchain only when `Out::queued` is 0 (comment at the check in
   `show`).
+  With the blit ring (2026-12-07) the fence in question is the newest slot's: older slots' fences are polled while a
+  present is queued, the newest one never (present/ring.rs).
 
 ## The compile line's blend read past its panel (2026-12-01)
 
@@ -196,3 +201,30 @@ measurements below, full screen + VRR as the normal way the game runs.
   the line, the world's start (Xid 13, 109, 31; `VK_EXT_device_fault` named the page after the
   panel's buffer). The coordinates are clamped to the panel now; 10 world runs since without a
   fault there.
+
+## The blit ring: why frames were made and not shown (show every frame step 2, 2026-12-07)
+
+- **Measurement:** per-reason skip counters (PR #60) in 12 scripted A/B/B/A runs (combo2, city70/prison/boat,
+  3840x2160 frame in a 1280x720 window, FIFO, 4 swapchain images, RX 9070 XT): "previous blit not done" was 92-98 % of
+  all skips (96-341 a run); "previous present queued" 0-11; "no free image" 0. Made minus shown fps was 0.2-1.5
+  (up to 5 % of frames). The present filter's own GPU time was 0.07 ms a frame, so the blit's cost does not decide it.
+- **Cause:** one command buffer and one fence for the blit, and the blit runs on the one queue behind its frame's GPU
+  work (about 30 ms). A frame whose present came while the previous frame's GPU work, and so its blit, was still
+  running found the fence unsignalled and was dropped; the swapchain had free images all along. How to recognise it:
+  the "blit" count in the F8 panel or the `present skips so far` line rises while "image" stays 0.
+- **What the ring changes:** K = 3 slots (command buffer, fence, acquire semaphore, the panels' pixel buffers, the
+  filter's set, view, intermediate and timestamps, the screenshot copy), used in turn and retired oldest first. Three
+  because the swapchain has four images: one on screen and three in flight; a fourth slot could never get an image.
+  A full ring still skips, before the acquire: an acquired image must be presented and a submitted blit cannot be
+  taken back, so "replace the oldest" fits only a present thread of its own (step 3).
+- **A fault found on the way:** a failed blit submission left its fence unsignalled for ever, and the presenter was
+  kept, so every later frame was skipped as "previous blit not done". A failed submission (and any error after a
+  successful acquire, which leaves the acquire semaphore with a pending signal) now ends the presenter; the next
+  frame makes a new one. `vkGetFenceStatus` errors are no longer read as "done" (a lost device would have handed
+  unread screenshot copies on).
+- **The present source needs no extra hold:** the title's frame image is freed only once the backend's timeline passes
+  the serial it was retired at, which is signalled by a submission that went to the queue after the blit, and a
+  semaphore signal waits for all earlier submitted work (comment at `record_blit` in present.rs). This holds for any
+  number of blits in flight.
+- **Status:** built and unit-tested; the GPU gate (A/B/B/A at 3840x2160 in city, prison and boat, a short 1280x720
+  leg for the filter path) decides the default.

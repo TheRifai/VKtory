@@ -32,7 +32,7 @@ runs later: write now").
   for the host list's `changed_something` (texture transitions, refreshes).
 - A pipeline's slot reads no longer depend on vkd3d accepting its root signature or on host mesh support: no
   pipeline is refused for a host reason now.
-- The translator settings the host device probed (view heap limit 2^21-1, raw twins at 2^21, waves of 64, RDNA)
+- The translator settings the host device probed (view heap limit, now the reserve slot 1,245,184 (cbv-twin-fault.md); raw twins at 2^21, waves of 64, RDNA)
   are one definition, `victory_shader::emit::set_vkback_host(lanes, rdna)`, used by the PE side and by translate-dir (which
   had a hand-kept copy of them).
 - Behaviour that changed on purpose: the PE side no longer starts translating last run's pipelines early

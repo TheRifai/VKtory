@@ -265,8 +265,8 @@ impl VulkanBackend {
             w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gap_seen.len()
         );
         format!(
-            "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
-            l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
+            "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}; refused slots pending {}, retried {}, refused again {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
+            l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, self.refused_slots.len(), self.refused_slots.retried, self.refused_slots.again, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
         ) + &parity
     }

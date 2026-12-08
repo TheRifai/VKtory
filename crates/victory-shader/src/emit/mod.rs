@@ -98,6 +98,8 @@ mod lds_bounds_tests;
 mod lds_init_tests;
 #[cfg(test)]
 mod memflat_tests;
+#[cfg(test)]
+mod view_clamp_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -129,12 +131,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_HOST, VKBACK_RAW_VIEWS};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_HEAP_SLOTS, VKBACK_HOST, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
     TITLE_ADDRESS_BITS, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    VIEW_PAST, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.

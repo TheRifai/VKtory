@@ -5,7 +5,7 @@
 
 use crate::d3d::ResourceDesc;
 use crate::decode::{Create, CreateRec};
-use crate::gfx::GraphicsState;
+use crate::gfx::{GraphicsState, GraphicsStateError};
 use std::collections::HashMap;
 use vicrec::event::Entry;
 
@@ -181,17 +181,18 @@ impl ObjectTable {
         i
     }
 
-    /// Adds the object a CREATE event made.
-    pub fn create(&mut self, seq: u64, c: &CreateRec<'_>) {
+    /// Adds the object a CREATE event made. Reports an invalid graphics-state blob to the caller.
+    pub fn create(&mut self, seq: u64, c: &CreateRec<'_>) -> Option<GraphicsStateError> {
         self.add_device(c.this, 0);
         if c.made == 0 {
             if self.window_start.is_some() {
                 self.made_nothing += 1;
             }
-            return;
+            return None;
         }
         let in_window = self.window_start.is_some();
         let addr0 = c.addresses.first().copied();
+        let mut graphics_error = None;
         let kind = match &c.create {
             Create::Queue { desc, extended } => Kind::Queue { desc_type: desc.map_or(0, |d| crate::rd::u32_at(d, 0)), extended: *extended },
             Create::Allocator { kind } => Kind::Allocator { kind: *kind },
@@ -225,10 +226,16 @@ impl ObjectTable {
                     let i = self.shader(stage, code);
                     list.push(((*stage).to_owned(), i));
                 }
-                let parsed = graphics.and_then(GraphicsState::parse);
+                let parsed = match graphics.map(GraphicsState::parse).transpose() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        graphics_error = Some(error);
+                        None
+                    }
+                };
                 Kind::Pipeline(PipelineInfo {
                     shaders: list,
-                    graphics_bad: graphics.is_some() && parsed.is_none(),
+                    graphics_bad: graphics_error.is_some(),
                     graphics: parsed.map(Box::new),
                 })
             }
@@ -242,6 +249,7 @@ impl ObjectTable {
             in_window,
             addresses: c.addresses.clone(),
         });
+        graphics_error
     }
 
     /// The object's last reference went.

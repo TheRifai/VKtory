@@ -381,8 +381,8 @@ impl VulkanBackend {
                         self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
                         self.note("texture refused (VRAM budget)", || format!("placed {address:#x} {}x{}", rd.width, rd.height));
                         self.write_null_slot(index);
-                        self.refused_slots.insert(addr);
-                        return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
+                        self.refused_slots.refused(addr, self.frame_no);
+                        return Exit::Own("refused_slots: uncached and written again when there is room (drain_refused)");
                     }
                     self.lazy.remove(&id);
                     let t1 = crate::tick::Tick::now();
@@ -426,8 +426,8 @@ impl VulkanBackend {
                 residency::Ensured::Made => {}
                 residency::Ensured::NoRoom => {
                     self.write_null_slot(index);
-                    self.refused_slots.insert(addr);
-                    return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
+                    self.refused_slots.refused(addr, self.frame_no);
+                    return Exit::Own("refused_slots: uncached and written again when there is room (drain_refused)");
                 }
                 // Not for want of room: `refused_slots` waits for room to come back, which it
                 // may never have lacked (noted in `ensure_image_or`).
@@ -603,6 +603,10 @@ impl VulkanBackend {
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the
     /// words out of live's cache, or nothing.
     fn slot_exit(&mut self, addr: u64, known_index: Option<u32>, exit: Exit) {
+        // Written otherwise (or null for another cause): no longer a refused slot waiting for room.
+        if !self.refused_slots.is_empty() && !matches!(exit, Exit::Own(w) if w.starts_with("refused_slots")) {
+            self.refused_slots.done(addr);
+        }
         match exit.after() {
             After::Retry => {
                 if crate::tlcap::on() {
@@ -636,6 +640,7 @@ impl VulkanBackend {
     /// retry is over; the title's next write of the slot is an ordinary one.
     pub fn retry_dropped(&mut self, addr: u64, why: &str) {
         self.slot_retry_done(addr);
+        self.refused_slots.done(addr);
         self.note(why, || format!("{addr:#x}"));
     }
 

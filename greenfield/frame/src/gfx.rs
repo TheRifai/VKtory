@@ -10,11 +10,21 @@
 //!
 //! The formats in the middle are the PE side's host formats: victory-gpu `pc_format` (D16S8,
 //! 118-120, becomes D24S8, 45-47) and `target_format` (86/115 -> 28, 67 -> 10 on a host that
-//! cannot render to them). vkback makes its images in the title's formats, so `rt_formats` and
-//! `depth_format` are the title's own; the host ones are not kept. Older recordings: without the
-//! depth bounds flag it reads as `false`; without the title's formats the host ones stand in.
+//! cannot render to them). vkback makes its images in the title's formats, so `rt_formats`,
+//! `rt_count` and `depth_format` are the title's own; the host ones are not kept. Older recordings:
+//! without the depth bounds flag it reads as `false`; without the title's formats the host ones
+//! stand in.
 
 use crate::rd::*;
+
+/// D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT is 8 (d3d12.h).
+const RENDER_TARGETS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsStateError {
+    Malformed,
+    RenderTargetCount(u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtBlend {
@@ -45,7 +55,7 @@ pub struct InputElement {
 pub struct GraphicsState {
     pub alpha_to_coverage: bool,
     pub independent_blend: bool,
-    pub blend: [RtBlend; 8],
+    pub blend: [RtBlend; RENDER_TARGETS],
     pub sample_mask: u32,
     /// Fill, cull, front-ccw, bias, bias clamp, slope bias, depth clip,
     /// multisample, aa line, forced samples, conservative raster.
@@ -75,7 +85,8 @@ pub struct GraphicsState {
     /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
     pub topology: u32,
     /// The title's own target formats (the host ones in recordings that lack them).
-    pub rt_formats: [u32; 8],
+    pub rt_formats: [u32; RENDER_TARGETS],
+    /// The count of the same record as `rt_formats`.
     pub rt_count: u32,
     /// The title's own depth format (the host one in recordings that lack it).
     pub depth_format: u32,
@@ -87,7 +98,7 @@ pub struct GraphicsState {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RtFormatArray {
-    formats: [u32; 8],
+    formats: [u32; RENDER_TARGETS],
     count: u32,
 }
 
@@ -135,11 +146,13 @@ impl Tail {
 }
 
 impl GraphicsState {
-    pub fn parse(b: &[u8]) -> Option<GraphicsState> {
-        const BLEND: usize = 8 + 8 * 40;
+    pub fn parse(b: &[u8]) -> Result<GraphicsState, GraphicsStateError> {
+        use GraphicsStateError::{Malformed, RenderTargetCount};
+
+        const BLEND: usize = 8 + RENDER_TARGETS * 40;
         let fixed = BLEND + 4 + 44 + 52 + 4;
         if b.len() < fixed {
-            return None;
+            return Err(Malformed);
         }
         let mut blend = [RtBlend {
             blend_enable: false,
@@ -152,7 +165,7 @@ impl GraphicsState {
             op_alpha: 0,
             logic_op: 0,
             write_mask: 0,
-        }; 8];
+        }; RENDER_TARGETS];
         for (i, rt) in blend.iter_mut().enumerate() {
             let o = 8 + 40 * i;
             *rt = RtBlend {
@@ -178,15 +191,15 @@ impl GraphicsState {
         let n = u32_at(b, at) as usize;
         at += 4;
         if n > 64 {
-            return None;
+            return Err(Malformed);
         }
         let mut inputs = Vec::with_capacity(n);
         for _ in 0..n {
             let len = u32_at(b, at) as usize;
             at += 4;
-            let name = String::from_utf8_lossy(b.get(at..at + len)?).into_owned();
+            let name = String::from_utf8_lossy(b.get(at..at + len).ok_or(Malformed)?).into_owned();
             at += len;
-            let e = b.get(at..at + 32)?;
+            let e = b.get(at..at + 32).ok_or(Malformed)?;
             at += 32;
             inputs.push(InputElement {
                 name,
@@ -198,13 +211,19 @@ impl GraphicsState {
                 step_rate: u32_at(e, 28),
             });
         }
-        let tail = Tail::read(b.get(at..)?)?;
-        let (rt_formats, depth_format) = match tail.title {
-            Some(t) => (t.0.formats, t.1),
-            None => (tail.fixed.targets.formats, tail.fixed.depth_format),
+        let tail = b.get(at..).and_then(Tail::read).ok_or(Malformed)?;
+        for targets in std::iter::once(tail.fixed.targets).chain(tail.title.map(|(targets, _)| targets)) {
+            if targets.count as usize > targets.formats.len() {
+                return Err(RenderTargetCount(targets.count));
+            }
+        }
+        // The count comes from the same record as the formats it counts (#76).
+        let (targets, depth_format) = match tail.title {
+            Some(t) => t,
+            None => (tail.fixed.targets, tail.fixed.depth_format),
         };
         let face = |o: usize| [u32_at(b, d + o), u32_at(b, d + o + 4), u32_at(b, d + o + 8), u32_at(b, d + o + 12)];
-        Some(GraphicsState {
+        Ok(GraphicsState {
             alpha_to_coverage: u32_at(b, 0) != 0,
             independent_blend: u32_at(b, 4) != 0,
             blend,
@@ -231,8 +250,8 @@ impl GraphicsState {
             inputs,
             strip_cut: tail.fixed.strip_cut,
             topology: tail.fixed.topology,
-            rt_formats,
-            rt_count: tail.fixed.targets.count,
+            rt_formats: targets.formats,
+            rt_count: targets.count,
             depth_format,
             samples: tail.fixed.samples[0],
             sample_quality: tail.fixed.samples[1],
@@ -278,6 +297,48 @@ mod tests {
         let older = GraphicsState::parse(&b[..b.len() - 44]).unwrap();
         assert!(!older.depth_bounds);
         assert_eq!((older.rt_formats[0], older.depth_format), (28, 45));
-        assert!(GraphicsState::parse(&b[..b.len() - 2]).is_none(), "a torn tail");
+        assert_eq!(GraphicsState::parse(&b[..b.len() - 2]), Err(GraphicsStateError::Malformed), "a torn tail");
+    }
+
+    #[test]
+    fn the_count_comes_from_the_record_of_the_formats() {
+        let mut b = blob();
+        let title_count = b.len() - 8;
+        let host_count = b.len() - 44 - size_of::<FixedTail>() + std::mem::offset_of!(FixedTail, targets.count);
+        b[title_count..title_count + 4].copy_from_slice(&1u32.to_le_bytes());
+        let g = GraphicsState::parse(&b).unwrap();
+        assert_eq!((g.rt_count, g.rt_formats[0]), (1, 86), "the title record's count with its formats");
+        // Without the title record the host record gives both.
+        let old = GraphicsState::parse(&b[..b.len() - 40]).unwrap();
+        assert_eq!((old.rt_count, old.rt_formats[0]), (2, 28));
+        b[host_count..host_count + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(GraphicsState::parse(&b).unwrap().rt_count, 1, "the host count is not used beside the title record");
+    }
+
+    #[test]
+    fn refuses_oversized_render_target_counts_in_all_recording_layouts() {
+        let complete = blob();
+        let fixed = complete.len() - size_of::<FixedTail>() - 44;
+        let host_count = fixed + std::mem::offset_of!(FixedTail, targets.count);
+        let title_count = complete.len() - 8;
+        for (len, count_at) in [
+            (complete.len() - 44, host_count),
+            (complete.len() - 40, host_count),
+            (complete.len(), host_count),
+            (complete.len(), title_count),
+        ] {
+            let mut b = complete[..len].to_vec();
+            for count in [0u32, RENDER_TARGETS as u32] {
+                b[host_count..host_count + 4].copy_from_slice(&count.to_le_bytes());
+                if len == complete.len() {
+                    b[title_count..title_count + 4].copy_from_slice(&count.to_le_bytes());
+                }
+                assert_eq!(GraphicsState::parse(&b).unwrap().rt_count, count);
+            }
+            for count in [RENDER_TARGETS as u32 + 1, u32::MAX] {
+                b[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+                assert_eq!(GraphicsState::parse(&b), Err(GraphicsStateError::RenderTargetCount(count)));
+            }
+        }
     }
 }

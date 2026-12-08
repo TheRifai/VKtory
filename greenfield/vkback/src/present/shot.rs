@@ -14,12 +14,13 @@
 //! How (AGENTS.md rule 31: a screenshot costs the renderer under 1 ms): the presenter keeps a ring of
 //! readback buffers in host-cached memory, made with the swapchain. A frame that is shot gets its
 //! swapchain image copied into a free one inside its own present submission (present.rs), with a
-//! TRANSFER -> HOST barrier. No fence is waited for: the next present that finds the blit's fence done
-//! hands the copy to the `vkback-shot` thread, which converts it to RGB in memory and frees the buffer at
-//! once; the `vkback-shotio` thread writes the files (PPM for requests: no compression, what gate.py and the
-//! see/probe scripts read; PNG for marks). Only one blit is in flight at a time (present.rs `in_flight`), so
-//! the buffer of shot K is free again long before shot K+2 of a burst needs it; a frame that finds no free
-//! buffer is not shot (the burst goes on at the next frame shown; said once per request with the count).
+//! TRANSFER -> HOST barrier. No fence is waited for: the first present that finds the blit's fence done
+//! (its slot retired, present/ring.rs: oldest first, so shots go out in the order they were taken) hands the
+//! copy to the `vkback-shot` thread, which converts it to RGB in memory and frees the buffer at once; the
+//! `vkback-shotio` thread writes the files (PPM for requests: no compression, what gate.py and the see/probe
+//! scripts read; PNG for marks). Up to K blits are in flight (the blit ring's slots), so the ring holds K + 1
+//! buffers (`ring_len`): K under copies plus one the converter is reading; a frame that finds no free buffer
+//! is not shot (the burst goes on at the next frame shown; said once per request with the count).
 //! If the file thread falls behind, finished images are dropped and counted, never waited for.
 //!
 //! Before (until 2026-11-29): each shot allocated a write-combined buffer, waited for the blit's fence on
@@ -32,9 +33,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acq
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Readback buffers in the ring. Two suffice (one blit in flight at a time, the converter frees a buffer
-/// in a few ms); a third would only cover a converter stalled for a whole frame, at 14.7 MB a buffer.
-pub(super) const RING: usize = 2;
+/// Readback buffers in the ring for `slots` blit slots: one per blit in flight plus one for the converter,
+/// which frees a buffer in a few ms (with one slot: two, as before the blit ring). Another would only cover
+/// a converter stalled for a whole frame, at 14.7 MB a buffer.
+pub(super) fn ring_len(slots: usize) -> usize {
+    slots + 1
+}
 
 /// Finished images the file thread may hold before new ones are dropped (one 8-shot burst plus a mark;
 /// ~11 MB each at 2520x1412).
@@ -252,7 +256,7 @@ pub(super) fn done(t: Taken) {
 }
 
 /// A shot that is not written: buffers released, requests closed (so scripts do not wait for it), said.
-fn give_up(t: Taken, why: &str) {
+pub(super) fn give_up(t: Taken, why: &str) {
     if let Some(b) = &t.buf {
         b.busy.store(false, Release);
     }

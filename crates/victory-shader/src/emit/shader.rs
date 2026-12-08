@@ -169,21 +169,76 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
-/// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
-/// it is set read that slot for any view index at or past it. A read past a heap's end is
+/// The reserve slot every descriptor family of the host's view heap keeps, null, just past the
+/// title's views (0: no limit). Shaders translated while it is set read that slot for any view
+/// index at or past it, and count such indices ([`VIEW_PAST`]). A read past a heap's end is
 /// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
-/// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
-/// RDNA3 took a page fault and removed the device.
+/// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), AMD
+/// RDNA3 took a page fault and removed the device, and so did RDNA2 when the clamp aimed past
+/// vkback's image array (issue 17 on GitHub: slot 2^21 - 1 of 64-byte image descriptors lies
+/// 1 MiB past the end of the descriptor buffer). With the old clamp (to 2^21 - 1), an image index
+/// between the image family's end and 2^21 read the buffer family's descriptors as an image, which
+/// on RDNA4 can fault in the texture unit. Views the host addresses itself, at slots
+/// past the reserve (the views over title memory, the counts), come bounded
+/// ([`Shader::heap_handle_at`]): the clamp would send them to the reserve (PR #1 on disroot).
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
+#[cfg(test)]
+thread_local! {
+    /// A test's view heap limit, for its thread alone ([`set_view_heap_limit`] is the process's).
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VIEW_LIMIT`]: `null_slot` is the reserve slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(null_slot) = VIEW_LIMIT_HERE.get() {
+        return null_slot;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The slot, counted from the view heap's limit ([`set_view_heap_limit`]), of the count of view
+/// indices at or past the limit: a raw buffer the host keeps in its buffer family, in the layout
+/// of the [`FLAT_PAST`] count (dword 0 the count, dword 1 a recent index, dword 2 zero; from byte
+/// [`FLAT_PAST_TABLE`] on, [`FLAT_PAST_ENTRIES`] entries of four dwords by container id: count,
+/// id, a recent index, zero). A view index past the title's heap is one the console would have
+/// read some other memory for (its heap is plain memory): a stale or garbage index, which the
+/// host reports per shader (rule 5/9: the clamp is counted, not silent). Every lane that makes
+/// the handle counts, including lanes the console's EXEC would have left out (it reads no
+/// descriptor for those), so the count is an upper bound.
+pub const VIEW_PAST: u32 = 1;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`view_past_count_on`] for this thread only.
+    pub(crate) static VIEW_PAST_COUNT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether compute programs count their view indices past the heap ([`VIEW_PAST`];
+/// `VICTORY_VIEW_PAST_COUNT=1`; off by default). Read only by `Lower::heap_view`. Part of the
+/// translation: the value keys the shader cache (`translation_fingerprint`, as every `VICTORY_*`
+/// switch of this crate).
+///
+/// Kind `ab` (toggles.txt). Owner: the view clamp (GitHub issue 17, fix-view-clamp-reserve).
+/// Reason: the count adds a compare per view handle and a branch per block that makes one (compute
+/// code grows by about a fifth), its cost is unmeasured, and whether it fires in normal play (lanes
+/// EXEC leaves out count too) was not known. It is: one city run (2026-12-07, T126b) counted about
+/// 23,600 past-heap image indices from 5-7 shaders, most of them the title's "-1" index, so the count
+/// fires in normal play and stays a diagnostic switch. Removed, or made cheap (one count per
+/// program), when the past-index lead is closed (which shaders make the indices that are not -1).
+pub fn view_past_count_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_PAST_COUNT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_PAST_COUNT").is_some_and(|v| v == "1"))
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -248,6 +303,16 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Per view (not sampler) heap handle, the slot its index was clamped to (`None`: bounded, or no
+    /// limit), for tests.
+    #[cfg(test)]
+    pub view_clamps: Vec<Option<u32>>,
+    /// The largest title view index a raw twin clamped to (`Lower::raw_twin`), for tests.
+    #[cfg(test)]
+    pub twin_limit: Option<u32>,
+    /// Counts of view indices past the heap emitted (`Lower::count_views_past`), for tests.
+    #[cfg(test)]
+    pub views_counted: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The host's thread group where it is not `threads` (two console lanes a thread, `Lower::pairs`).
@@ -309,6 +374,12 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            view_clamps: Vec::new(),
+            #[cfg(test)]
+            twin_limit: None,
+            #[cfg(test)]
+            views_counted: 0,
             threads: None,
             host_threads: None,
             wave_size: None,
@@ -490,21 +561,11 @@ impl Shader {
         )
     }
 
-    /// A descriptor heap handle, annotated with `props`; `nonuniform` when
-    /// the index may differ between lanes (`NonUniformResourceIndex`).
-    pub fn heap_handle(
-        &mut self,
-        block: usize,
-        index: V,
-        sampler: bool,
-        nonuniform: bool,
-        props: (u32, u32),
-    ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
-    }
-
-    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
-    /// ([`raw_views`]).
+    /// A descriptor heap handle, annotated with `props`; `nonuniform` when the index may differ
+    /// between lanes (`NonUniformResourceIndex`); `bounded`: the index is inside the host's heap
+    /// already (a raw twin, [`raw_views`]; a slot the host addresses itself past the reserve, such as
+    /// the views over title memory and the counts, [`TITLE_ADDRESS_BITS`] and [`VIEW_PAST`]), else a
+    /// view index is clamped to the heap's reserve slot ([`set_view_heap_limit`]).
     pub fn heap_handle_at(
         &mut self,
         block: usize,
@@ -515,8 +576,13 @@ impl Shader {
         bounded: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        // (the raw twins of buffer views and the host's own views past the reserve lie past it:
+        // such an index comes bounded)
+        let limit = if bounded { 0 } else { view_heap_limit() };
+        #[cfg(test)]
+        if !sampler {
+            self.view_clamps.push((limit != 0).then_some(limit));
+        }
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);

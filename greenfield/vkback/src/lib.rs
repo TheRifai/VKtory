@@ -52,6 +52,7 @@ pub mod tick;
 mod exact;
 mod texcheck;
 mod flatviews;
+mod pastcount;
 mod clear;
 mod placed;
 mod targets;
@@ -411,7 +412,7 @@ pub struct VulkanBackend {
     pub superseded: Vec<u64>,
     /// Slot rewrites vkback started itself, and those with a submission in flight (remade.rs).
     pub remade: remade::Remade,
-    refused_slots: HashSet<u64>,
+    refused_slots: crate::residency::refused::Refused,
     img_slots: HashMap<u64, Vec<u32>>,
     pub placed_gone: u64,
     /// Placed textures filled again from a lower level for a view that starts lower (`hold_from`).
@@ -449,8 +450,10 @@ pub struct VulkanBackend {
     clamp: (vk::Pipeline, vk::PipelineLayout),
     /// The clamp's report of records it changed (clampreport.rs) and the ops' tags.
     clamp_rep: Option<dev::Buf>,
-    /// The past-the-window count and the zero-check (`flatviews.rs`).
+    /// The zero-check (`flatviews.rs`).
     flat: flatviews::Flat,
+    /// The counts shaders keep (`pastcount.rs`).
+    past: pastcount::Past,
     clamp_tags: clampreport::Tags,
     /// The live present count (set by live.rs at each present): the frame in reports.
     pub(crate) present_no: u64,
@@ -801,7 +804,7 @@ impl VulkanBackend {
                 slot_retry: Default::default(),
                 superseded: vec![],
                 remade: Default::default(),
-                refused_slots: HashSet::new(),
+                refused_slots: Default::default(),
                 img_slots: HashMap::new(),
                 held_refills: 0,
                 base_images: 0,
@@ -814,7 +817,7 @@ impl VulkanBackend {
                 sentinel: None,
                 buffers: HashMap::new(),
                 view_addr: Default::default(),
-                mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
+                mem_base: layout::flat_base(n),
                 rec: listrec::ListRec::new(),
                 pstate: Default::default(),
                 last_vb_slots: Default::default(),
@@ -830,6 +833,7 @@ impl VulkanBackend {
                 clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 clamp_rep: None,
                 flat: Default::default(),
+                past: Default::default(),
                 clamp_tags: clampreport::Tags::default(),
                 present_no: 0,
                 detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
@@ -1031,6 +1035,7 @@ impl VulkanBackend {
         self.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
         self.strides = Some(st);
         self.write_flat_views();
+        self.write_view_past();
         Ok(())
     }
 
@@ -1711,7 +1716,7 @@ impl VulkanBackend {
         match self.pipelines.get(&id) {
             Some(p) => {
                 let shaders: Vec<String> = p.shaders.iter().map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str()))).collect();
-                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..(g.rt_count as usize).min(8)], g.blend[0], g.depth_clip));
+                let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..g.rt_count as usize], g.blend[0], g.depth_clip));
                 format!("{shaders:?} {g:?}")
             }
             None => "unknown".into(),
@@ -2180,7 +2185,7 @@ impl VulkanBackend {
             }
             return self.wait_made(id);
         }
-        let info = self.pipelines.get(&id).ok_or("pipeline object unknown")?.clone();
+        let info = pipejob::build_info(self.pipelines.get(&id))?.clone();
         // Live: shaders not translated yet are translated on background threads (translate-dir and
         // dxil-spirv are processes, 0.1-1 s each). A draw waits for them until they are done
         // (pipewait.rs: no drops): victory-gpu translates on the worker that makes the pipeline
@@ -4010,6 +4015,7 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(b);
             }
             self.flat_free();
+            self.free_past_counts();
             if let Some(b) = self.scratch.take() {
                 self.d.free_buf(b);
             }

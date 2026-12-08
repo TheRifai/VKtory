@@ -54,15 +54,18 @@ fn sparse_window_aliases_title_pages() {
             }
         }
         // real aliasing test: one commit at a plain title address, two sparse windows showing it.
-        let w = window(64 * MIB);
+        let w = window_low(64 * MIB);
         let kind = Kind::GttCached;
         let blk = h.mem.commit(kind, w, 4 * MIB).unwrap();
         let ext = blk.extents[0];
         let req = h.mem.device().get_buffer_memory_requirements({
             let (b, _) = sparse_buffer(&h, MIB, 0).unwrap(); b });
         println!("  sparse buffer alignment {} KiB, memory_type_bits {:#x}, block memory_offset {:#x}", req.alignment >> 10, req.memory_type_bits, ext.memory_offset);
-        let t1 = bias + 0x10_0000_0000u64;
-        let t2 = bias + 0x20_0000_0000u64;
+        // The commit above creates umem's window 0 at `bias`, spanning one title window.
+        // Keep these capture-replay sparse windows in unused umem window slots 2 and 3.
+        let title_window_size = 1u64 << TITLE_ADDRESS_BITS;
+        let t1 = bias + 2 * title_window_size;
+        let t2 = bias + 3 * title_window_size;
         let (s1, a1) = sparse_buffer(&h, GIB, t1).unwrap();
         let (s2, a2) = sparse_buffer(&h, GIB, t2).unwrap();
         println!("  windows at {a1:#x} and {a2:#x}");

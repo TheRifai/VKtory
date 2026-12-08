@@ -27,16 +27,6 @@ pub fn small_cfg() -> Config {
     Config { chunk_size: 16 * MIB, vram_headroom: 256 * MIB, log: std::sync::Arc::new(|s| println!("    [log] {s}")), ..Default::default() }
 }
 
-/// A fresh 64 GiB-aligned reserved window of `len` bytes at a fixed address, between 2^44 and 2^45: a
-/// window's device address is bias + address, and from 32 TiB (2^45) above the bias on it has the bit
-/// RADV clears on scalar loads (an always-bound window would be read at an unmapped address there;
-/// victory-hle umem.rs `reserve_window`). 64 pids x 128 GiB plus 64 calls x 64 GiB stay below 2^45.
-pub fn window(len: u64) -> usize {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst) % 64;
-    let at = 0x1000_0000_0000usize + n * 0x10_0000_0000 + (std::process::id() as usize % 64) * 0x20_0000_0000;
-    reserve(Some(at), len).expect("reserve window")
-}
-
 impl Harness {
     pub fn gpu<F: FnOnce(&ash::Device, vk::CommandBuffer)>(&self, f: F) {
         let d = self.mem.device();

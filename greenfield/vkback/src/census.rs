@@ -10,7 +10,7 @@ impl VulkanBackend {
         let pipe = self.rec.cur_pipeline;
         let formats = self.pipelines.get(&pipe).and_then(|p| p.graphics.as_deref()).map(|g| (g.rt_count, g.rt_formats, g.depth_format));
         if let Some((count, rt_formats, depth_format)) = formats {
-            let n = (count as usize).min(8);
+            let n = count as usize;
             let vkf = |f: u32, depth: bool| fmt::dxgi(f, depth).map_or(vk::Format::UNDEFINED, |f| f.0);
             for (i, t) in self.rec.targets.clone().iter().enumerate().take(n) {
                 let have = self.target_sub(t).map(|s| s.1).unwrap_or(vk::Format::UNDEFINED);

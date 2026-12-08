@@ -61,6 +61,7 @@ STAMP = re.compile(r"\b(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d(?:\.\d+)?)Z\b")
 PRESENT = re.compile(r"\bpresent (\d+)\b")
 QUOTE = re.compile(r'"([^"]{3,300})"|“([^”]{3,300})”|`([^`]{3,300})`')
 VKB_PREFIX = re.compile(r": vkback(?: live)?: ")
+PREFIXED_KINDS = ("vkback live: ", "umem: ", "audio DSP: ")
 
 
 def norm(s):
@@ -84,7 +85,8 @@ class Kind:
 def split_kind(rest, known):
     """`<kind>: <detail>` -> kind. Kinds may hold ': ' themselves ("address 0 handed to the GPU: root view ..."), so:
     the longest kind a stats line named that is followed by ':'; else the text before vkback's detail
-    prefix; else the text up to the first ': '."""
+    prefix; else, for a kind starting with a known prefix (`PREFIXED_KINDS`), the text up to the next ': ';
+    else the text up to the first ': '."""
     best = None
     for k in known:
         if rest.startswith(k + ":") and (best is None or len(k) > len(best)):
@@ -94,6 +96,10 @@ def split_kind(rest, known):
     parts = VKB_PREFIX.split(rest, maxsplit=1)
     if len(parts) == 2:
         return parts[0]
+    for prefix in PREFIXED_KINDS:
+        if rest.startswith(prefix):
+            end = rest.find(": ", len(prefix))
+            return rest[:end] if end >= 0 else rest.rstrip(":")
     return rest.split(": ", 1)[0].rstrip(":")
 
 
