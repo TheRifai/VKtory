@@ -76,6 +76,13 @@ fn old_mesa(driver: vk::DriverId, version: u32, info: &str) -> Option<String> {
     })
 }
 
+/// Whether `phys` is driven by RADV (build ahead's marks rely on what RADV hashes, premake.rs).
+pub(crate) fn is_radv(instance: &Instance, phys: vk::PhysicalDevice) -> bool {
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    unsafe { instance.get_physical_device_properties2(phys, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver)) };
+    driver.driver_id == vk::DriverId::MESA_RADV
+}
+
 /// Logs [`old_mesa`]'s warning for the device `phys` (once, where the device is set up).
 fn warn_old_mesa(instance: &Instance, phys: vk::PhysicalDevice) {
     let mut driver = vk::PhysicalDeviceDriverProperties::default();

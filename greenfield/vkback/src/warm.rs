@@ -87,6 +87,10 @@ impl crate::VulkanBackend {
         self.warm = Some(Warm::default());
         let driver = crate::pipejob::driver_id(&unsafe { self.d.instance.get_physical_device_properties(self.d.phys) });
         self.ahead = crate::premake::init(crate::premake::mark_scope(&driver, std::env::var_os("MESA_SHADER_CACHE_DISABLE").as_deref(), std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref()));
+        let radv = crate::dev::is_radv(&self.d.instance, self.d.phys);
+        if let Some(a) = self.ahead.as_mut() {
+            a.radv = radv;
+        }
     }
 
     /// Live: the title created pipeline `id` (at the event, before its first use): started early
@@ -101,7 +105,7 @@ impl crate::VulkanBackend {
             self.warm_infos.insert(id, (k, info.clone()));
             self.warm.as_mut().unwrap().pending.push(id);
         } else if let Some(a) = self.ahead.as_mut() {
-            a.created(id, crate::premake::mark_key(info, &self.cfg.shaders, k), info.clone());
+            a.title_created(id, k, info, &self.cfg.shaders);
         }
     }
 
@@ -125,11 +129,10 @@ impl crate::VulkanBackend {
     }
 
     /// A draw wanted the pipeline with `key`: known for the rest of this run (the next run has
-    /// it from the store's record of the pipeline, `store_used`).
-    pub(crate) fn warm_used(&mut self, key: [u8; 16]) {
-        if let Some(w) = self.warm.as_mut() {
-            w.used(key);
-        }
+    /// it from the store's record of the pipeline, `store_used`). Whether it was new: neither on
+    /// the list of earlier runs nor drawn before in this one.
+    pub(crate) fn warm_used(&mut self, key: [u8; 16]) -> bool {
+        self.warm.as_mut().is_some_and(|w| w.used(key))
     }
 
     /// The start read brought the keys of the store's pipelines: pipelines the title created

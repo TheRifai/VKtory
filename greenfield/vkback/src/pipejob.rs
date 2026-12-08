@@ -177,6 +177,11 @@ pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk
 /// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
 /// flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
 pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
+    make_fed(dev, cache, job, extra, None)
+}
+
+/// [`make_with`]; `feedback` takes the driver's creation feedback of a graphics pipeline (tests).
+fn make_fed(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags, feedback: Option<&mut vk::PipelineCreationFeedback>) -> Result<vk::Pipeline, String> {
     unsafe {
         let mut modules = vec![];
         let mut uses = crate::pipestate::SpirvUses::default();
@@ -232,7 +237,7 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
             sci.push(ci);
         }
         let r = match &job.gfx {
-            Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
+            Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses, feedback),
             None => {
                 let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
                 dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
@@ -303,7 +308,7 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
-fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
+fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses, feedback: Option<&mut vk::PipelineCreationFeedback>) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
     let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&gx.vbinds).vertex_attribute_descriptions(&gx.vattrs);
@@ -446,6 +451,14 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
     let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
+    let mut fed;
+    let ci = match feedback {
+        Some(f) => {
+            fed = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(f);
+            ci.push_next(&mut fed)
+        }
+        None => ci,
+    };
     unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
 }
 
@@ -722,6 +735,71 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
 
 #[cfg(test)]
 mod tests {
+    /// A vertex shader that writes position 0 (spirv-as; SPIR-V 1.6).
+    const VS: [u32; 55] = [
+        0x07230203, 0x00010600, 0x00070000, 0x0000000a, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+        0x00000000, 0x00000001, 0x0006000f, 0x00000000, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002,
+        0x00040047, 0x00000002, 0x0000000b, 0x00000000, 0x00020013, 0x00000003, 0x00030021, 0x00000004,
+        0x00000003, 0x00030016, 0x00000005, 0x00000020, 0x00040017, 0x00000006, 0x00000005, 0x00000004,
+        0x00040020, 0x00000007, 0x00000003, 0x00000006, 0x0004003b, 0x00000007, 0x00000002, 0x00000003,
+        0x0003002e, 0x00000006, 0x00000008, 0x00050036, 0x00000003, 0x00000001, 0x00000000, 0x00000004,
+        0x000200f8, 0x00000009, 0x0003003e, 0x00000002, 0x00000008, 0x000100fd, 0x00010038,
+    ];
+
+    /// The fact `premake::mark_key` rests on: RADV's cache entry for a graphics pipeline does not
+    /// depend on the depth bias numbers, nor on whether bias is on. Made in order through the
+    /// renderer's own `make_gfx` with an empty pipeline cache; the driver's creation feedback says
+    /// whether the cache had it. Run again after every Mesa update:
+    /// `MESA_SHADER_CACHE_DISABLE=true cargo test -p vkback --locked --lib radv_does_not_hash_depth_bias -- --ignored --nocapture`
+    #[test]
+    #[ignore = "GPU"]
+    fn radv_does_not_hash_depth_bias() {
+        use ash::vk;
+        use std::sync::atomic::Ordering::Relaxed;
+        let off = std::env::var("MESA_SHADER_CACHE_DISABLE").unwrap_or_default();
+        assert!(off == "true" || off == "1", "run with MESA_SHADER_CACHE_DISABLE=true");
+        let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { chunk_size: 16 << 20, ..Default::default() }).expect("umem"));
+        let d = crate::dev::Dev::from_umem(mem).expect("device");
+        assert!(crate::dev::is_radv(&d.instance, d.phys), "a fact about RADV");
+        let layout = unsafe { d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+        let cache = unsafe { d.dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.unwrap();
+        let mut base = frame::gfx::GraphicsState::parse(&[0u8; 328 + 4 + 44 + 52 + 4 + 56]).unwrap();
+        // Solid, back faces culled, depth test and write (less), D32_FLOAT_S8X24, one sample.
+        (base.fill_mode, base.cull_mode, base.depth_clip) = (3, 3, true);
+        (base.depth_enable, base.depth_write_mask, base.depth_func) = (true, 1, 2);
+        (base.depth_format, base.samples, base.sample_mask, base.topology) = (20, 1, u32::MAX, 3);
+        let stand_in = crate::fmt::D16S8_AS_D32.load(Relaxed);
+        let hit = |name: &str, bias: i32, clamp: f32, slope: f32, cull: u32, depth_format: u32| {
+            let mut g = base.clone();
+            (g.depth_bias, g.depth_bias_clamp, g.slope_scaled_bias, g.cull_mode, g.depth_format) = (bias, clamp, slope, cull, depth_format);
+            // The 16-bit formats take the bias representation path (`depth_bias`) with the stand-in on.
+            crate::fmt::D16S8_AS_D32.store(stand_in || depth_format == 118, Relaxed);
+            let gfx = super::Gfx { g, vbinds: vec![], vattrs: vec![] };
+            let job = super::Job { id: 1, n: 1, stages: vec![(vk::ShaderStageFlags::VERTEX, super::Code::Words(VS.to_vec()), None)], layout, gfx: Some(gfx), ahead: None };
+            let mut fed = vk::PipelineCreationFeedback::default();
+            let p = super::make_fed(&d.dev, cache, &job, vk::PipelineCreateFlags::empty(), Some(&mut fed)).expect(name);
+            unsafe { d.dev.destroy_pipeline(p, None) };
+            assert!(fed.flags.contains(vk::PipelineCreationFeedbackFlags::VALID), "{name}: no feedback");
+            let hit = fed.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+            println!("{name}: bias ({bias}, {clamp}, {slope}) cull {cull} depth format {depth_format}: {} ({} us)", if hit { "hit" } else { "miss" }, fed.duration / 1000);
+            hit
+        };
+        let got = [
+            hit("P0", 0, 0.0, 0.0, 3, 20),
+            hit("P1", 0, 0.0015, 1.132_812_5, 3, 20),
+            hit("P2", 0, 0.00225, 2.084_375, 3, 20),
+            hit("P3", 1, 0.0, 1.0, 3, 20),
+            hit("P4", 1, 0.0, 1.0, 3, 118),
+            hit("P5", 0, 0.0, 0.0, 2, 20),
+        ];
+        crate::fmt::D16S8_AS_D32.store(stand_in, Relaxed);
+        unsafe {
+            d.dev.destroy_pipeline_cache(cache, None);
+            d.dev.destroy_pipeline_layout(layout, None);
+        }
+        assert_eq!(got, [false, true, true, true, true, false], "P0..P5 hit");
+    }
+
     /// Draws first, the warm-up next, builds ahead last; a waited-for build ahead jumps the line;
     /// inactive workers take nothing.
     #[test]

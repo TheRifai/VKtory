@@ -2089,7 +2089,8 @@ impl VulkanBackend {
 
     fn build_pipeline(&mut self, id: u64) -> Result<(), pipewait::NotMade> {
         use pipewait::{Being, NotMade};
-        if self.warm_started.remove(&id) {
+        let early = self.warm_started.remove(&id);
+        if early {
             self.pf_count("warm: a draw's pipeline was started early (built or being made)");
         }
         if self.built.contains_key(&id) {
@@ -2100,9 +2101,11 @@ impl VulkanBackend {
             return self.stuck_draw(id);
         }
         // A draw wants it: its key goes on the warm-up list for the next run.
+        let mut first = false;
         if let Some(k) = self.pipelines.get(&id).and_then(|info| warm::key(info, &self.cfg.shaders)) {
-            self.warm_used(k);
+            first = self.warm_used(k);
         }
+        self.hold.note_wanted(id, first, early);
         self.store_used(id);
         self.hold_want(id);
         let t0 = crate::tick::Tick::now();

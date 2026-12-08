@@ -103,6 +103,10 @@ impl From<&str> for NotMade {
 const OVERLAY_AFTER: Duration = Duration::from_millis(200);
 /// How long the line stays over the title's frames after a wait that showed it.
 const LINGER: Duration = Duration::from_millis(1500);
+/// A stall this long is written to the log, with the pipelines waited for.
+const LOG_STALL: Duration = Duration::from_millis(100);
+/// The most pipelines one stall's line names.
+const LOG_NAMED: usize = 8;
 /// The line is shown again at most this often: about the display rate, so a long wait keeps the
 /// window presenting (a present whose last blit is not done yet is skipped, `Presenter::show`).
 const OVERLAY_EVERY: Duration = Duration::from_millis(16);
@@ -119,6 +123,10 @@ pub struct Hold {
     pub window: crate::present::Window,
     /// Pipelines a draw or dispatch asked for since the last frame shown.
     batch: FxSet<u64>,
+    /// Of those: whose key no draw had used (this run or earlier), and which a warm-up had started
+    /// before the draw asked (for the stall's line).
+    first: FxSet<u64>,
+    early: FxSet<u64>,
     /// Draws and dispatches of this frame given up on (`STUCK`).
     dropped: u64,
     /// The first pipeline wait since the last frame shown.
@@ -152,6 +160,17 @@ impl Hold {
     /// Whether pipeline `id` was given up as stuck and is not made yet.
     pub(crate) fn is_stuck(&self, id: u64) -> bool {
         self.stuck.contains_key(&id)
+    }
+
+    /// A draw wants pipeline `id`, not built yet: `first`, no draw had used its key; `early`, a
+    /// warm-up had started it.
+    pub(crate) fn note_wanted(&mut self, id: u64, first: bool, early: bool) {
+        if first {
+            self.first.insert(id);
+        }
+        if early {
+            self.early.insert(id);
+        }
     }
 
     /// The title released object `id`.
@@ -210,6 +229,32 @@ impl VulkanBackend {
     fn hold_counts(&self) -> (usize, usize) {
         let done = self.hold.batch.iter().filter(|id| self.built.contains_key(id) || self.pipe_failed.contains_key(id)).count();
         (done, self.hold.batch.len())
+    }
+
+    /// The frame's pipelines, at most [`LOG_NAMED`], for a stall's line: object, own key, whether
+    /// this was the key's first draw ever, whether a warm-up had started it, where build ahead
+    /// stands with it, and whether it has depth bias. Worked out only when a stall is written.
+    fn stall_names(&self) -> String {
+        let mut ids: Vec<u64> = self.hold.batch.iter().copied().collect();
+        ids.sort_unstable();
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let mut out = String::new();
+        for &id in ids.iter().take(LOG_NAMED) {
+            let info = self.pipelines.get(&id);
+            let own = info.and_then(|i| crate::warm::key(i, &self.cfg.shaders));
+            let key = own.map_or_else(|| "?".into(), |k| k.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let ahead = match (self.ahead.as_ref(), info, own) {
+                (Some(a), Some(i), Some(k)) => a.standing(id, crate::premake::mark_key(i, &self.cfg.shaders, k, a.radv)),
+                (Some(_), ..) => "?",
+                (None, ..) => "off",
+            };
+            let bias = info.and_then(|i| i.graphics.as_deref()).is_some_and(crate::premake::biased);
+            out += &format!(" [{id:#x} key={key} first-draw={} warm-started={} build-ahead={ahead} depth-bias={}]", yes(self.hold.first.contains(&id)), yes(self.hold.early.contains(&id)), yes(bias));
+        }
+        if ids.len() > LOG_NAMED {
+            out += &format!(" and {} more", ids.len() - LOG_NAMED);
+        }
+        out
     }
 
     /// The line's text and numbers: the batch's plus those of the earlier waits it still counts.
@@ -370,9 +415,10 @@ impl VulkanBackend {
             self.hold.stats.0 += 1;
             self.hold.stats.3 += stalled;
             self.hold.stats.4 = self.hold.stats.4.max(stalled);
-            if self.hold.last_line.is_some() {
+            if stalled >= LOG_STALL || self.hold.last_line.is_some() {
                 let (done, total) = self.hold_counts();
-                log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up)", stalled.as_secs_f64()));
+                let named = self.stall_names();
+                log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up){named}", stalled.as_secs_f64()));
             }
         }
         // The line lingers after a wait that showed it; a wait while it lingers adds to it.
@@ -386,6 +432,8 @@ impl VulkanBackend {
             self.hold.line_until = None;
         }
         self.hold.batch.clear();
+        self.hold.first.clear();
+        self.hold.early.clear();
         self.hold.last_line = None;
         self.frame_no += 1;
         if self.live {

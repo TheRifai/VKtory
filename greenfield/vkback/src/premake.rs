@@ -27,7 +27,7 @@
 //! marks and the warm-up's list. Pipelines on that list are the warm-up's ([`Ahead::claim`]), also
 //! those created before it came. A key is built once a run: a second object with it waits for the
 //! first one's build and then leaves the line ([`Ahead::turn`]).
-//! "Key" here is [`mark_key`]: the pipeline's key without the depth bias numbers.
+//! "Key" here is [`mark_key`]: on RADV, the pipeline's key without the depth bias numbers.
 //!
 //! The built mark: a pipeline let go is marked in the translations database (one per translator
 //! key) with this driver's id (`shaderdb::Write::Built`, `pipejob::driver_id`), and later runs read
@@ -384,14 +384,23 @@ enum Turn {
     Wait,
 }
 
+/// Whether any of the three depth bias numbers is not zero.
+pub(crate) fn biased(g: &frame::gfx::GraphicsState) -> bool {
+    g.depth_bias != 0 || g.depth_bias_clamp.to_bits() != 0 || g.slope_scaled_bias.to_bits() != 0
+}
+
 /// The key build-ahead goes by (the line, the marks): the pipeline's own key (`warm::key`, here
 /// `own`) with the three depth bias numbers taken as zero. They are static state in our Vulkan
 /// pipeline, but RADV leaves them out of what it hashes and compiles (`radv_graphics_pipeline_hash`,
-/// Mesa 26.3), so one build fills the driver's cache for every value. The title computes them at
-/// run time (shadow passes): with them in the key, a run with new values built thousands again.
-pub(crate) fn mark_key(info: &PipelineInfo, shaders: &[(String, String)], own: [u8; 16]) -> [u8; 16] {
+/// Mesa 26.3.1, not the enable bit either), so one build fills the driver's cache for every value.
+/// The title computes them at run time (shadow passes): with them in the key, a run with new values
+/// built thousands again.
+///
+/// A fact about one driver, so only where `radv`; elsewhere the pipeline's own key. Shown on the
+/// GPU by `pipejob::tests::radv_does_not_hash_depth_bias`, to run again after every Mesa update.
+pub(crate) fn mark_key(info: &PipelineInfo, shaders: &[(String, String)], own: [u8; 16], radv: bool) -> [u8; 16] {
     let Some(g) = info.graphics.as_deref() else { return own };
-    if g.depth_bias == 0 && g.depth_bias_clamp.to_bits() == 0 && g.slope_scaled_bias.to_bits() == 0 {
+    if !radv || !biased(g) {
         return own;
     }
     let mut g = g.clone();
@@ -434,6 +443,12 @@ pub struct Ahead {
     started: FxMap<[u8; 16], u64>,
     began: Option<Instant>,
     last_draws: u64,
+    /// The device's driver is RADV ([`mark_key`]).
+    pub radv: bool,
+    /// Pipelines the title created whose mark key is not their own (depth bias).
+    with_bias: u64,
+    /// Keys whose build was let go in this run (`built` also has earlier runs' marks).
+    let_go: FxSet<[u8; 16]>,
 }
 
 impl Ahead {
@@ -456,6 +471,9 @@ impl Ahead {
             started: FxMap::default(),
             began: None,
             last_draws: 0,
+            radv: false,
+            with_bias: 0,
+            let_go: FxSet::default(),
         }
     }
 
@@ -558,6 +576,28 @@ impl Ahead {
         self.infos.remove(&id);
     }
 
+    /// The title created pipeline object `id` with its own key `own`.
+    pub fn title_created(&mut self, id: u64, own: [u8; 16], info: &PipelineInfo, shaders: &[(String, String)]) {
+        let key = mark_key(info, shaders, own, self.radv);
+        self.with_bias += u64::from(key != own);
+        self.created(id, key, info.clone());
+    }
+
+    /// Where build ahead stands with object `id`, whose mark key is `key`, for the stall's line.
+    pub fn standing(&self, id: u64, key: [u8; 16]) -> &'static str {
+        if self.todo.iter().any(|(t, _)| *t == id) || self.parked.iter().any(|(t, ..)| *t == id) {
+            "waiting"
+        } else if self.let_go.contains(&key) {
+            "let-go"
+        } else if self.built.contains(&key) {
+            "marked"
+        } else if self.started.get(&key) == Some(&id) {
+            "building-or-kept"
+        } else {
+            "never"
+        }
+    }
+
     /// The title created pipeline object `id` with `key` (a key the warm-up's list does not have).
     pub fn created(&mut self, id: u64, key: [u8; 16], info: PipelineInfo) {
         if self.built.contains(&key) {
@@ -619,6 +659,7 @@ impl Ahead {
     /// `id`'s build ahead was let go: its key is built (the key, if new, for the store's mark).
     pub fn released(&mut self, id: u64) -> Option<[u8; 16]> {
         let k = self.keys.remove(&id)?;
+        self.let_go.insert(k);
         self.built.insert(k).then_some(k)
     }
 
@@ -645,7 +686,7 @@ impl Ahead {
         let done = c.released + c.kept + c.failed + self.skipped + self.taken;
         let elapsed = self.began.map_or(Duration::ZERO, |b| b.elapsed());
         let mut line = format!(
-            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked, {} taken by draws or the warm-up, {} claimed by the warm-up",
+            "{}: {} let go, {} kept for draws, {} failed, {} not startable, {} gone, {} already built, {} parked, {} taken by draws or the warm-up, {} claimed by the warm-up, {} with depth bias",
             progress_line(done, self.listed.saturating_sub(c.gone), elapsed, self.hold.holding()),
             c.released,
             c.kept,
@@ -655,7 +696,8 @@ impl Ahead {
             self.skipped_built,
             self.parked.len(),
             self.taken,
-            self.claimed
+            self.claimed,
+            self.with_bias
         );
         if self.waiting {
             line += ", waiting for the start read";
@@ -1037,7 +1079,8 @@ mod tests {
             (g.depth_bias, g.depth_bias_clamp, g.slope_scaled_bias, g.cull_mode) = (bias, clamp, slope, cull);
             let i = PipelineInfo { shaders: vec![("pixel".into(), 0)], graphics: Some(Box::new(g)), graphics_bad: false };
             let own = crate::warm::key(&i, &shaders).unwrap();
-            (mark_key(&i, &shaders, own), own)
+            assert_eq!(mark_key(&i, &shaders, own, false), own, "another driver: the own key");
+            (mark_key(&i, &shaders, own, true), own)
         };
         let (plain, own) = with(0, 0.0, 0.0, 1);
         assert_eq!(plain, own);
@@ -1046,6 +1089,27 @@ mod tests {
         assert_ne!(a_own, b_own);
         assert_eq!((a, b), (plain, plain));
         assert_ne!(with(-4, 0.0015, 1.13, 2).0, plain, "other state still counts");
+    }
+
+    /// What a stall's line says of a pipeline, and the count of those the bias rule touches.
+    #[test]
+    fn where_a_pipeline_stands() {
+        let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
+        a.loaded(vec![[3; 16]]);
+        a.sent(2);
+        a.todo.retain(|(t, _)| *t != 2);
+        assert_eq!((a.standing(1, [1; 16]), a.standing(2, [2; 16]), a.standing(3, [3; 16]), a.standing(9, [9; 16])), ("waiting", "building-or-kept", "marked", "never"));
+        a.released(2);
+        assert_eq!(a.standing(2, [2; 16]), "let-go");
+
+        let mut g = frame::gfx::GraphicsState::parse(&[0u8; 328 + 4 + 44 + 52 + 4 + 56]).unwrap();
+        g.slope_scaled_bias = 1.0;
+        let i = PipelineInfo { shaders: vec![], graphics: Some(Box::new(g)), graphics_bad: false };
+        let own = crate::warm::key(&i, &[]).unwrap();
+        a.radv = true;
+        a.title_created(7, own, &i, &[]);
+        a.title_created(8, [8; 16], &info(), &[]);
+        assert!(a.report().ends_with("1 with depth bias"), "{}", a.report());
     }
 
     fn on(hold: bool) -> Switches {
@@ -1115,7 +1179,7 @@ mod tests {
         assert_eq!(a.todo, [(1, 0), (3, 0)]);
         assert!(a.parked.is_empty() && !a.keys.contains_key(&2) && !a.infos.contains_key(&2));
         assert_eq!((a.listed, a.claimed), (2, 2));
-        assert!(a.report().ends_with("2 claimed by the warm-up"), "{}", a.report());
+        assert!(a.report().contains("2 claimed by the warm-up"), "{}", a.report());
     }
 
     /// Two objects with one key: one build, whether the first is done or still on the workers.
