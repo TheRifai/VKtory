@@ -52,13 +52,15 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-shader` | Xbox shader containers → DXIL (then dxil-spirv → SPIR-V in vkback) |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
+| `victory-game` | the title-specific formats, build identities |
+| `victory-sites` | facts about the title's binary, per build: build keys, code patches, hook sites (data only; `victory-loader` applies them) |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+Everything except `victory-game` and `victory-sites` is platform-level and can be
+tested with any Xbox Series title. The loader code that applies `victory-sites`' patches is
+platform-level too: with a build it does not know, it applies none.
 
 ## Import resolution
 
