@@ -82,6 +82,17 @@
   every 4 s until the log shows at least 1000 draws per frame three times in a
   row, lets the world run, then ends the run by killing its own `timeout`
   process.
+- Keys file lines (diagnostics builds; `gameinput/script.rs`), run one at a time in file order:
+  - `<key> [<seconds>]`: a key held that long (0.2 s by default), then a 0.2 s gap. Key names: a letter, a digit,
+    `F1`-`F12`, `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`; the stand-in pad's table maps them.
+  - `pad set [lx=] [ly=] [rx=] [ry=] [lt=] [rt=] [buttons=A+X+...|none] [for <s>]`: the named fields of the
+    scripted pad at once (sticks -1..1, up positive; triggers 0..1; buttons `A B X Y Menu View Up Down Left
+    Right LB RB LS RS`). With `for <s>` (0.05-30) the named fields go back to the values they had just before,
+    then the 0.2 s gap; without it the line takes no time and no gap and the values stay.
+  - `pad release`: the scripted pad back to zero.
+  - The scripted pad merges into the pad the title sees: the one pad (default), or with `VICTORY_ONE_PAD=0`
+    host slot 0 when a pad is there, else the stand-in. log.txt: `VICTORY_KEYS_FILE: key pressed`, `pad
+    applied`, `pad fields restored`; a refused line `not a key` or `bad pad line` (never applied in part).
 - Run-folder template: `inner.sh` from a recent live run, for example
   `<tmp>/live-play/inner.sh` (env switches, Proton prefix
   `$VKTORY_DATA/proton-capture`, keys file).
