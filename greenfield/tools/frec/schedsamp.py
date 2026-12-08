@@ -8,20 +8,45 @@ Writes <run-dir>/sched.txt:
   S <clock_monotonic_ns> <tid>:<cpu_us>:<wait_us> ...    (threads that ran or waited since the last sample)
 Off-CPU time of a thread in a sample = period - cpu - wait (sleeping, blocked on a lock, IO, a fault).
 Waits for the title process (VKTORY_TITLE_EXE) with VICTORY_EXE of this run and a vkback-live thread (as
-<scratch>/vram3/tsamp.py, which samples ticks and faults every 0.5 s); ends when the run's log.txt has EXIT."""
-import os, sys, time, glob, re
+<scratch>/vram3/tsamp.py, which samples ticks and faults every 0.5 s). Ends when the run's log.txt has play.sh's
+"\nEXIT <rc>\n" line (read from a kept offset, so any amount written after it cannot hide it), when its parent
+(play.sh) is gone, or, still waiting for the title, after SCHEDSAMP_FIND_S seconds (default 900). Without these an
+orphan would scan /proc every second and disturb later runs."""
+import glob, math, os, re, sys, time
 
 D = os.path.realpath(sys.argv[1]); P = (float(sys.argv[2]) if len(sys.argv) > 2 else 20.0) / 1000
 exe = os.path.join(D, 'victory.exe')
 TITLE = os.path.basename(os.environ['VKTORY_TITLE_EXE']).encode()  # tools/vktory.conf
+try:
+    FIND_S = float(os.environ.get('SCHEDSAMP_FIND_S', '900'))
+except ValueError:
+    FIND_S = float('nan')
+if not (math.isfinite(FIND_S) and FIND_S > 0):
+    sys.exit(f"schedsamp: bad SCHEDSAMP_FIND_S={os.environ.get('SCHEDSAMP_FIND_S')!r} (want a finite number > 0)")
+EXIT_LINE = re.compile(rb'\nEXIT [0-9]+\n')   # play.sh writes it as printf '\nEXIT %s\n': a line of its own
+PPID = os.getppid()
+_log = {'off': 0, 'carry': b'\n', 'exit': False}   # the carry starts as a line start
 
 
 def ended():
-    try:
-        with open(os.path.join(D, 'log.txt'), 'rb') as f:
-            f.seek(0, 2); n = f.tell(); f.seek(max(0, n - 4096)); return re.search(rb'EXIT [0-9]', f.read()) is not None
-    except OSError:
-        return False
+    """EXIT seen in log.txt (read on from the last offset; the carry joins a line cut between reads), or else the
+    parent gone (this process re-parented, or started already orphaned): then a note on stderr, since the run ended
+    without its EXIT line."""
+    if not _log['exit']:
+        try:
+            with open(os.path.join(D, 'log.txt'), 'rb') as f:
+                f.seek(_log['off']); chunk = f.read(); _log['off'] = f.tell()
+            buf = _log['carry'] + chunk
+            _log['exit'] = EXIT_LINE.search(buf) is not None
+            _log['carry'] = buf[-64:]
+        except OSError:
+            pass
+    if _log['exit']:
+        return True
+    if os.getppid() != PPID or PPID == 1:
+        print('schedsamp: parent gone without an EXIT line; stopping', file=sys.stderr, flush=True)
+        return True
+    return False
 
 
 def find():
@@ -37,8 +62,11 @@ def find():
 
 
 pid = None
+t_find = time.monotonic()
 while pid is None:
     if ended(): sys.exit(0)
+    if time.monotonic() - t_find > FIND_S:
+        print(f'schedsamp: no title after {FIND_S:.0f} s; giving up', file=sys.stderr); sys.exit(1)
     pid = find()
     if pid is None: time.sleep(1)
 out = open(os.path.join(D, 'sched.txt'), 'w', buffering=1 << 20)

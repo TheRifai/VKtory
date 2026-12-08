@@ -93,4 +93,5 @@ jobs:
           python3 -I tools/test_play_world_at.py
           python3 -I tools/testcount/test_testcount.py
           python3 -I greenfield/tools/frec/test_wincov.py
+          python3 -I greenfield/tools/frec/test_schedsamp.py
           python3 -I greenfield/tools/loud/test_loud_summary.py
