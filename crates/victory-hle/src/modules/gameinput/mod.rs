@@ -1564,8 +1564,8 @@ mod tests {
         hub.poll();
         let p = pad(current(hub, GAMEPAD_KIND, 2).unwrap());
         assert_eq!((p.left_y, p.right_x), (1.0, 0.25));
-        assert!(current(hub, GAMEPAD_KIND, 0).is_none());
-        assert!(current(hub, GAMEPAD_KIND, FALLBACK).is_none());
+        assert!(current(hub, GAMEPAD_KIND, 0).is_err(), "slot 0 has no pad");
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
         // A pad arriving in slot 1 takes it over: still one pad gets it, the first present.
         host.lock().unwrap().pads[1] = Some(PadState::default());
         hub.poll();
