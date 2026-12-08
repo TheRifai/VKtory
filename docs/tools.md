@@ -498,7 +498,10 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   line, no run). After a signal, play.sh writes one line to its own output and the rest of the end (and
   loud-summary's output) to `<run>/play-end.txt`, since the reader may be gone. lock.sh passes the signal on and keeps
   the lock until the command has ended; a Ctrl-C still reaches a build's whole tree. Only SIGKILL still leaves a
-  `before-run-*` copy and Wine processes behind. Test: `tools/test_play_signals.py`.
+  `before-run-*` copy and Wine processes behind. A signal that play.sh was started with ignored (bash cannot trap
+  it) still does nothing, as before: a script that starts it in the background without job control passes INT and
+  QUIT down ignored. Queue runs get INT (only QUIT is ignored there) and are stopped with TERM anyway. Test:
+  `tools/test_play_signals.py`.
 - Each launch creates its own timestamped run directory with a unique suffix, including when two
   launches start in the same second. The directory name also identifies its pre-run save backup.
 

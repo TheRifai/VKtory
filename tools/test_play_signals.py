@@ -27,6 +27,10 @@ Also covered:
 - lock.sh build alone (a group Ctrl-C ends the whole command tree and frees the lock; its status passes through);
 - a title that ends by itself (its own rc, no signal line).
 
+Every shell is started with INT and QUIT at their defaults (signals_at_default). bash cannot trap a signal that was
+ignored when it started, and a parent started in the background by a script (local CI's watcher) passes INT and
+QUIT down ignored: without this the INT cases would pass or fail by who launched the test.
+
 Run: python3 -I tools/test_play_signals.py (about 90 s; it starts no game and uses no GPU)."""
 
 import os
@@ -38,6 +42,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+
+
+def signals_at_default():
+    """preexec_fn: INT and QUIT at their defaults in the started shell, whatever this test inherited."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TITLE_ID = "7952987A"
@@ -149,7 +159,8 @@ class Signals(unittest.TestCase):
 
     def start(self, root, env, stdin=subprocess.DEVNULL):
         p = subprocess.Popen(["bash", str(root / "tools/play.sh")], cwd=root, env=env, text=True, stdin=stdin,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                             preexec_fn=signals_at_default)
         self.addCleanup(self.reap, p)
         return p
 
@@ -333,7 +344,8 @@ class Signals(unittest.TestCase):
         env.pop("CMD_EXIT", None)
         # a group Ctrl-C ends the whole command tree, and the lock is free afterwards
         p = subprocess.Popen(["bash", str(temp / "lock.sh"), "build", "t", str(cmd)], env=env,
-                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             preexec_fn=signals_at_default)
         self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
         for _ in range(200):
             if (temp / "sleep.pid").exists():
