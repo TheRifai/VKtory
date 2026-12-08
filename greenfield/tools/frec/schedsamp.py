@@ -34,6 +34,7 @@ def ended():
     without its EXIT line."""
     if not _log['exit']:
         try:
+            # play.sh only appends to log.txt after its one truncate at the start, so the kept offset never passes the end
             with open(os.path.join(D, 'log.txt'), 'rb') as f:
                 f.seek(_log['off']); chunk = f.read(); _log['off'] = f.tell()
             buf = _log['carry'] + chunk
