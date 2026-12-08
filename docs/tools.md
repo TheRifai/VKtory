@@ -424,7 +424,10 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
 - **Run:** `python3 -I tools/testcount/testcount.py run <suite> [--log FILE]` runs the suite's command from
   `tools/testcount/counts.toml` and fails when a test binary ran (passed + failed) fewer tests than its floor;
   `check <suite> <log>...` does the same on saved output, `count <log>...` prints the counts as floor lines, `list`
-  the suites. CI's suites: root, gpu-lib, greenfield, policy, x11 (ci.yml runs them so). GPU suites: vkback-gpu,
+  the suites. On Linux, run `python3 -I tools/testcount/testcount.py run loader-windows` with Proton
+  configured in `vktory.conf`. The Proton runner builds the loader's synthetic DLL fixture on the host
+  before starting the integration test. CI does not provision Proton or run this suite.
+  CI's suites: root, gpu-lib, greenfield, policy, x11 (ci.yml runs them so). GPU suites: vkback-gpu,
   vkback-twinslots (under `tools/lock.sh gpu`). A suite may set `max_skipped` (the most lines saying "skipped",
   with `--nocapture` in its command). Exit 0 ok, 1 a floor missed, the command's status when it failed, 2 usage.
 - **Where:** `tools/testcount/{testcount.py,counts.toml,test_testcount.py}`.

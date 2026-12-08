@@ -23,6 +23,17 @@ cmd = "cargo test -p victory-gpu --lib --locked"
 [gpu-lib.floor]
 "victory_gpu src/lib.rs" = 57
 
+# Explicit Proton check on Linux with vktory.conf. CI does not provision Proton.
+[loader-windows]
+dir = "."
+cmd = "cargo xwin test -p victory-loader --target x86_64-pc-windows-msvc --locked"
+[loader-windows.env]
+CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER = "{root}/tools/proton-run.sh"
+[loader-windows.floor]
+"victory_loader src/lib.rs" = 43
+"load_probe tests/load_probe.rs" = 2
+"title_dlls tests/title_dlls.rs" = 1
+
 [greenfield]
 dir = "greenfield"
 cmd = "cargo test -p umem -p frame -p vkback --lib --locked"
