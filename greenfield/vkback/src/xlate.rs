@@ -64,6 +64,9 @@ pub(crate) type Jobs = Arc<Mutex<HashMap<String, Job>>>;
 /// Jobs that panicked, and running jobs found past `STUCK` (each counted once), since the start.
 pub static PANICS: AtomicU64 = AtomicU64::new(0);
 pub static STUCK_JOBS: AtomicU64 = AtomicU64::new(0);
+/// Keyed jobs (translations, rectangle stages) ended since the start, however they ended: a
+/// waiter reads from it whether the pool is getting anywhere (premake.rs).
+pub(crate) static ENDED: AtomicU64 = AtomicU64::new(0);
 static FIRST_PANIC: OnceLock<String> = OnceLock::new();
 
 /// "background jobs panicked N (first: ..), translation jobs found running past 60 s M" for the
@@ -188,6 +191,7 @@ fn run(jobs: &Jobs, key: &str, work: impl FnOnce() -> Result<(), String>) {
             st.insert(key.to_owned(), Job::Failed(format!("translation job panicked: {msg}")));
         }
     }
+    ENDED.fetch_add(1, Relaxed);
 }
 
 /// A queued job `key` (queued by the warm-up) is first in line now; nothing if a thread has it.

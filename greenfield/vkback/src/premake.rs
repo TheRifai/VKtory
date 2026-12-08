@@ -21,7 +21,9 @@
 //! `VkPipelineCache` (RADV's own device and disk caches keep the result; our cache file only
 //! grows). Up to [`MENU_BUDGET`] of renderer time a present while a frame has under [`MENU_DRAWS`]
 //! draws (menu, loading screens), [`WORLD_BUDGET`] in the world. Entries whose shaders are still
-//! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present.
+//! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present. A try
+//! counts towards [`PARK_TRIES`] only while no translation job has ended lately: on the first run
+//! after an update thousands of shaders are queued and the last waits many minutes for its turn.
 //!
 //! Nothing starts, and the hold does not step, until the store's start read is in: it brings the
 //! marks and the warm-up's list. Pipelines on that list are the warm-up's ([`Ahead::claim`]), also
@@ -44,6 +46,7 @@
 //! Removal: the switch goes (on for good, or the code goes) when that gate is ruled on.
 use crate::fx::{FxMap, FxSet};
 use crate::pipejob::Done;
+use crate::pipewait::{Being, NotMade};
 use ash::vk;
 use frame::objects::PipelineInfo;
 use std::collections::VecDeque;
@@ -56,7 +59,8 @@ pub const MENU_DRAWS: u64 = 1000;
 /// Renderer time a present for starting builds: at the menu and loading screens, and in the world.
 pub const MENU_BUDGET: Duration = Duration::from_millis(25);
 pub const WORLD_BUDGET: Duration = Duration::from_millis(1);
-/// Presents a parked entry (shaders still translating) waits before it is tried again, and tries.
+/// Presents a parked entry (shaders still translating) waits before it is tried again, and the
+/// tries in a row without any translation job ending before it is given up.
 pub const PARK_FRAMES: u64 = 30;
 pub const PARK_TRIES: u16 = 40;
 /// The hold ends this long after the last build ahead and the last draw's job are done
@@ -256,6 +260,29 @@ pub fn released(r: &Result<vk::Pipeline, String>) -> bool {
     matches!(r, Ok(p) if *p == vk::Pipeline::null())
 }
 
+/// Why an entry was given up ("not startable").
+#[derive(Debug, Clone, PartialEq)]
+enum GiveUp {
+    /// Still being made after [`PARK_TRIES`] tries with no translation job ending.
+    Waited,
+    /// Its translation job runs past `pipewait::STUCK`.
+    Stuck,
+    /// The start failed: the reason.
+    Failed(String),
+    /// Its key or its description is gone: not expected.
+    Lost,
+}
+
+/// The given up entries by cause, and the first failure's reason.
+#[derive(Debug, Default)]
+struct GivenUp {
+    waited: u64,
+    stuck: u64,
+    failed: u64,
+    lost: u64,
+    first: Option<String>,
+}
+
 // ---- the hold and its counts (takeone `premake.rs`) ----
 
 static HOLDING: AtomicBool = AtomicBool::new(false);
@@ -430,6 +457,11 @@ pub struct Ahead {
     /// Created again with a key built ahead already, and given up (parked too often or failed to start).
     pub skipped_built: u64,
     pub skipped: u64,
+    /// `skipped` by cause.
+    why: GivenUp,
+    /// `xlate::ENDED` as last read, and the present at which it was last seen to have moved.
+    ended: u64,
+    moved: Option<u64>,
     /// Left to someone else: a draw or the warm-up had the object (made, being made or failed)
     /// by the time its turn came. Done, as far as the counts go.
     taken: u64,
@@ -465,6 +497,9 @@ impl Ahead {
             listed: 0,
             skipped_built: 0,
             skipped: 0,
+            why: GivenUp::default(),
+            ended: 0,
+            moved: None,
             taken: 0,
             waiting: false,
             claimed: 0,
@@ -540,7 +575,7 @@ impl Ahead {
             return Turn::Elsewhere;
         }
         let Some(key) = self.keys.get(&id).copied() else {
-            self.give_up(id);
+            self.give_up(id, GiveUp::Lost);
             return Turn::Elsewhere;
         };
         // One build per key per run: another object's build of it is on the workers (wait for how
@@ -565,10 +600,48 @@ impl Ahead {
         }
     }
 
-    /// `id` could not be started (parked too often, or the start failed).
-    fn give_up(&mut self, id: u64) {
+    /// `id` could not be started.
+    fn give_up(&mut self, id: u64, why: GiveUp) {
         self.done_with(id);
         self.skipped += 1;
+        match why {
+            GiveUp::Waited => self.why.waited += 1,
+            GiveUp::Stuck => self.why.stuck += 1,
+            GiveUp::Lost => self.why.lost += 1,
+            GiveUp::Failed(e) => {
+                self.why.failed += 1;
+                self.why.first.get_or_insert(e);
+            }
+        }
+    }
+
+    /// At present `frame`: `ended` translation jobs have ended since the start.
+    fn jobs_ended(&mut self, ended: u64, frame: u64) {
+        if ended != self.ended {
+            self.ended = ended;
+            self.moved = Some(frame);
+        }
+    }
+
+    /// The start of `id` at present `frame`, its `tries`th, gave `no`: the parked entry to try
+    /// again, or `None` when it is given up (counted).
+    fn not_made(&mut self, id: u64, tries: u16, frame: u64, no: NotMade) -> Option<(u64, u16, u64)> {
+        let why = match no {
+            NotMade::Failed(e) => GiveUp::Failed(e),
+            NotMade::Being(Being::Stuck) => GiveUp::Stuck,
+            NotMade::Being(_) => {
+                // A job ended since this entry was last tried: its own may be further back.
+                if self.moved.is_some_and(|m| frame.saturating_sub(m) <= PARK_FRAMES) {
+                    return Some((id, 0, frame + PARK_FRAMES));
+                }
+                if tries < PARK_TRIES {
+                    return Some((id, tries + 1, frame + PARK_FRAMES));
+                }
+                GiveUp::Waited
+            }
+        };
+        self.give_up(id, why);
+        None
     }
 
     fn done_with(&mut self, id: u64) {
@@ -699,6 +772,13 @@ impl Ahead {
             self.claimed,
             self.with_bias
         );
+        if self.skipped > 0 {
+            let w = &self.why;
+            line += &format!("; not startable by cause: {} waited with no translation done, {} stuck translation, {} failed, {} lost", w.waited, w.stuck, w.failed, w.lost);
+            if let Some(e) = &w.first {
+                line += &format!(" (first: {e})");
+            }
+        }
         if self.waiting {
             line += ", waiting for the start read";
         }
@@ -716,6 +796,7 @@ impl crate::VulkanBackend {
         if !a.may_start() {
             return false;
         }
+        a.jobs_ended(crate::xlate::ENDED.load(Relaxed), self.frame_no);
         a.unpark(self.frame_no);
         let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
         let mut todo = std::mem::take(&mut a.todo);
@@ -749,7 +830,7 @@ impl crate::VulkanBackend {
                 let found = self.ahead.as_mut().and_then(|a| Some((*a.keys.get(&id)?, a.infos.remove(&id)?)));
                 let Some((k, info)) = found else {
                     if let Some(a) = self.ahead.as_mut() {
-                        a.give_up(id);
+                        a.give_up(id, GiveUp::Lost);
                     }
                     continue;
                 };
@@ -763,8 +844,7 @@ impl crate::VulkanBackend {
             let Some(a) = self.ahead.as_mut() else { break };
             match made {
                 Ok(()) => a.sent(id),
-                Err(crate::pipewait::NotMade::Being(b)) if b != crate::pipewait::Being::Stuck && tries < PARK_TRIES => parked.push((id, tries + 1, self.frame_no + PARK_FRAMES)),
-                Err(_) => a.give_up(id),
+                Err(no) => parked.extend(a.not_made(id, tries, self.frame_no, no)),
             }
         }
         let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
@@ -1236,9 +1316,47 @@ mod tests {
             assert_eq!(turn(&mut a, id, &m), Turn::Elsewhere);
         }
         assert_eq!(turn(&mut a, 4, &m), Turn::Build);
-        a.give_up(4);
+        a.give_up(4, GiveUp::Lost);
         assert!(a.keys.is_empty() && a.infos.is_empty());
         assert!(a.report().starts_with("build ahead 4 / 4 (100 %)"), "{}", a.report());
         assert!(a.report().contains("1 not startable") && a.report().contains("3 taken by draws or the warm-up"), "{}", a.report());
+    }
+
+    /// Translating entries are not given up while translation jobs go on ending, however long.
+    #[test]
+    fn waiting_while_translations_progress_costs_no_try() {
+        let mut a = queued(&[(1, 1)]);
+        let no = || NotMade::Being(Being::Translating);
+        let (mut tries, mut frame) = (0, 100);
+        for ended in 1..=3 * u64::from(PARK_TRIES) {
+            a.jobs_ended(ended, frame);
+            let p = a.not_made(1, tries, frame, no()).expect("parked");
+            assert_eq!((p.1, p.2), (0, frame + PARK_FRAMES));
+            (tries, frame) = (p.1, p.2);
+        }
+        // No job ends any more: past the window after the last one, PARK_TRIES tries count,
+        // and the next gives up.
+        frame += 1;
+        for want in 1..=PARK_TRIES {
+            a.jobs_ended(a.ended, frame);
+            tries = a.not_made(1, tries, frame, NotMade::Being(Being::RectStage)).expect("parked").1;
+            assert_eq!(tries, want);
+            frame += PARK_FRAMES;
+        }
+        assert_eq!(a.not_made(1, tries, frame, no()), None);
+        assert_eq!((a.skipped, a.why.waited), (1, 1));
+    }
+
+    /// A stuck or failed translation ends the entry at once, progress or not, and says why.
+    #[test]
+    fn a_give_up_says_why() {
+        let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
+        a.jobs_ended(1, 10);
+        assert_eq!(a.not_made(1, 0, 10, NotMade::Being(Being::Stuck)), None);
+        assert_eq!(a.not_made(2, 0, 10, NotMade::Failed("no such stage".into())), None);
+        assert_eq!(a.not_made(3, 0, 10, NotMade::Failed("later".into())), None);
+        let r = a.report();
+        assert!(r.contains("3 not startable"), "{r}");
+        assert!(r.contains("0 waited with no translation done, 1 stuck translation, 2 failed, 0 lost (first: no such stage)"), "{r}");
     }
 }
