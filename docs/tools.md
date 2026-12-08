@@ -490,6 +490,10 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   from the same point every time.
 - With `VKTORY_LOCK=1`, the GPU lock covers the backup and both restores, so a second
   run cannot replace the shared prefix's saves while the first run is using them.
+- A TERM, HUP or INT while the title runs (gamescope closed with Alt+F4, the terminal closed, Ctrl-C, a group kill)
+  ends the run cleanly: play.sh ends the title with `wineserver -k`, writes `EXIT 128+N` (Ctrl-C shows as TERM, 143),
+  puts the saves back and runs loud-summary; lock.sh passes the signal on and keeps the GPU lock until the run has
+  ended. Only SIGKILL still leaves a `before-run-*` copy and Wine processes behind. Test: `tools/test_play_signals.py`.
 - Each launch creates its own timestamped run directory with a unique suffix, including when two
   launches start in the same second. The directory name also identifies its pre-run save backup.
 

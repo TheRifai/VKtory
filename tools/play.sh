@@ -201,8 +201,15 @@ autopress() {
     done
 }
 
+# running <pid>: the process exists and is not a zombie (kill -0 is true for a zombie until it is reaped).
+running() {
+    local st
+    st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ $st != *") Z "* ]]
+}
+
 run() {
-    local autopress_pid= rc=0
+    local autopress_pid= rc=0 gp sig= i
     # Append mode: gamescope children that outlive the title share log.txt's descriptor; with a plain '>' their last
     # writes land at the old offset, on top of the EXIT line below. Truncated once here, then every writer appends,
     # so a late write lands after EXIT. EXIT is then not always the last line: readers grep for it.
@@ -211,12 +218,35 @@ run() {
         autopress > "$D/autopress.txt" 2>&1 &
         autopress_pid=$!
     fi
+    # The title runs in the background and this shell waits for it, so a TERM, HUP or INT (gamescope closing on
+    # Alt+F4, the terminal closed, Ctrl-C, the queue stopping) is handled here at once: the title is ended through its
+    # prefix's wineserver and the end below still runs (EXIT line, wineserver -k; run_with_save's save restore).
+    # Before 2026-12-08 such a signal killed this shell while it waited: no EXIT line, and Wine processes
+    # (winedevice.exe) left running after every Alt+F4 owner session.
+    trap 'sig=${sig:-TERM}' TERM
+    trap 'sig=${sig:-HUP}' HUP
+    trap 'sig=${sig:-INT}' INT
     if [ -n "${RUN_SECS:-}" ] && [ "$RUN_SECS" != 0 ]; then
-        timeout "$RUN_SECS" "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" >> "$D/log.txt" 2>&1 || rc=$?
+        timeout "$RUN_SECS" "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" >> "$D/log.txt" 2>&1 <&0 &
     else
-        "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" >> "$D/log.txt" 2>&1 || rc=$?
+        "$VKTORY_ROOT/tools/proton-run.sh" "$B/victory.exe" run "$VKTORY_GAME_DIR/$VKTORY_TITLE_EXE" --execute --console "$VKTORY_CONSOLE" >> "$D/log.txt" 2>&1 <&0 &
     fi
-    # On a line of its own: a killed run leaves the last log line cut.
+    gp=$!
+    while running "$gp" && [ -z "$sig" ]; do
+        wait "$gp"                      # returns early when a trapped signal comes
+    done
+    if [ -n "$sig" ]; then
+        echo "play.sh: SIG$sig at $(date +%T); ending the title (wineserver -k)" >&2
+        WINEPREFIX=$VKTORY_PREFIX/pfx "$VKTORY_PROTON/files/bin/wineserver" -k || true
+        for ((i = 0; i < 200; i++)); do running "$gp" || break; sleep 0.1; done
+        if running "$gp"; then
+            echo "play.sh: the title's launcher did not end 20 s after wineserver -k; killed" >&2
+            kill -KILL "$gp" 2>/dev/null
+        fi
+    fi
+    wait "$gp"; rc=$?
+    [ -n "$sig" ] && rc=$((128 + $(kill -l "$sig")))
+    # On a line of its own: a killed run leaves the last log line cut. A run ended by a signal says 128+N.
     printf '\nEXIT %s\n' "$rc" >> "$D/log.txt"
     if [ -n "$autopress_pid" ]; then
         kill "$autopress_pid" 2>/dev/null || true
@@ -226,9 +256,10 @@ run() {
     return "$rc"
 }
 
-# The backup, title run and restore share one GPU lock. The subshell keeps the
-# restore trap inside that lock and retains the backup if a restore fails.
-run_with_save() (
+# The backup, title run and restore share one GPU lock. run_with_save runs as its own `bash -c` (below), so the
+# restore trap stays inside that lock, ends with that shell, and the backup is retained if a restore fails. It is the
+# shell that run()'s signal traps belong to: a TERM passed on to it ends the run cleanly, restore included.
+run_with_save() {
     if [ -n "${VKTORY_SAVE:-}" ]; then
         before=before-run-$(basename "$D")-$$
         "$VKTORY_ROOT/tools/save.sh" backup "$before" || exit $?
@@ -236,20 +267,28 @@ run_with_save() (
         "$VKTORY_ROOT/tools/save.sh" restore "$VKTORY_SAVE" || exit $?
     fi
     run
-)
+}
 
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
+export -f run running autopress world_at sleep_world_at stop_world_at_timer
+export -f run_with_save
+# The run goes in a fresh shell (under the lock or not). Keep the resolved
+# launcher path and options even when they came from the sourced config.
+export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS WORLD_AT
+# This shell waits for the run in the background: a TERM, HUP or INT that reaches only this shell (gamescope ends its
+# own child) is passed on as TERM (lock.sh passes it to the run shell), and this shell waits for the run's own end, so
+# loud-summary runs and the caller gets control back only once the title is gone and the save is back.
+inner=
+trap '[ -n "$inner" ] && kill -TERM "$inner" 2>/dev/null' TERM HUP INT
 if [ "${VKTORY_LOCK:-0}" = 1 ]; then
-    export -f run autopress world_at sleep_world_at stop_world_at_timer
-    export -f run_with_save
-    # The lock runs the exported functions in a fresh shell. Keep the resolved
-    # launcher path and options even when they came from the sourced config.
-    export B D VKTORY_ROOT VKTORY_SAVE RUN_SECS AUTOPRESS WORLD_AT
-    "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run_with_save || rc=$?
+    "$VKTORY_ROOT/tools/lock.sh" gpu play bash -c run_with_save <&0 &    # <&0: keep stdin, as before
 else
-    run_with_save || rc=$?
+    bash -c run_with_save <&0 &
 fi
+inner=$!
+while running "$inner"; do wait "$inner" || true; done     # set -e: an interrupted wait is not an error
+wait "$inner" || rc=$?
 # Loud errors (AGENTS.md rule 9) and their owners go in <run>/loud.txt.
 # LOUD_ISSUES=1 also checks open project issues on git.disroot.org.
 python3 -I "$VKTORY_ROOT/greenfield/tools/loud/loud-summary.py" "$D" ${LOUD_ISSUES:+--issues} || true
