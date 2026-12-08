@@ -348,6 +348,13 @@ fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, co
     });
 }
 
+fn warn_foreign_folder_once(path: &Path) {
+    let message = "not a game save container of this build; left untouched";
+    report_folder_once(path, message.into(), || {
+        tracing::warn!(folder = %path.display(), "{message}");
+    });
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -414,10 +421,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if container_folder_shape(base) && matches_container_name(root, &path, true) {
                 let _ = std::fs::remove_dir_all(&path);
             } else {
-                let message = "not a game save container of this build; left untouched";
-                report_folder_once(&path, message.into(), || {
-                    tracing::warn!(folder = %path.display(), "{message}");
-                });
+                warn_foreign_folder_once(&path);
             }
         } else if container_folder_shape(&file) && matches_container_name(root, &path, false) {
             match current(&path) {
@@ -428,11 +432,10 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
                 }
             }
         } else {
-            // A foreign tilde folder is just as user-owned as an older layout.
-            let message = "not a game save container of this build; left untouched";
-            report_folder_once(&path, message.into(), || {
-                tracing::warn!(folder = %path.display(), "{message}");
-            });
+            // No conversion from the older layout: no build wrote it, and such a folder cannot be
+            // distinguished from user data (#78, rule 33). The same holds for tilde folders that
+            // fail the shape or manifest-name check; leave them untouched and unlisted.
+            warn_foreign_folder_once(&path);
         }
     }
     out.sort();
@@ -1638,14 +1641,20 @@ mod tests {
 
         let real = container_dir(&root, "Slot");
         commit(&real, 1, "Slot", "real", &[("blob", Source::Data(b"real save"))]).unwrap();
+        let old_gone = container_dir(&root, "Old").with_extension("gone");
+        let old_version = old_gone.join("v1");
+        std::fs::create_dir_all(&old_version).unwrap();
+        std::fs::write(old_version.join(MANIFEST), manifest("Old", "set aside", &["blob"])).unwrap();
+        std::fs::write(old_version.join("0"), b"canonical set-aside save").unwrap();
 
         let foreign = [
             root.join("Player~333dc56ddffd8ea0 - Copy"),
             root.join("saves~2026"),
             root.join("saves~2026.gone"),
             root.join("Slot~0000000000000000"),
+            root.join("Slot~0000000000000000.gone"),
         ];
-        let names = ["Player", "saves", "saves", "Slot"];
+        let names = ["Player", "saves", "saves", "Slot", "Slot"];
         for (dir, name) in foreign.iter().zip(names) {
             for number in [1, 2] {
                 let version = dir.join(format!("v{number}"));
@@ -1686,6 +1695,7 @@ mod tests {
         let before = snapshot();
 
         let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(!old_gone.exists(), "canonical set-aside folder was not removed");
         assert_eq!(snapshot(), before);
         assert_eq!(containers(&provider.root), [("Slot".into(), real.clone())]);
         assert_eq!(snapshot(), before);
