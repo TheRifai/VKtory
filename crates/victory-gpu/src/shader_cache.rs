@@ -44,6 +44,11 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
 
+/// Validates the cache key setting before the offline precompiler scans its inputs.
+pub fn validate_shader_key() -> Result<(), String> {
+    crate::switch::SHADER_KEY.init().map(|_| ())
+}
+
 /// Whether a run translates entries of an earlier build again
 /// (`VICTORY_SHADER_FRESH=1`; [`precompile`] always does).
 fn refresh_in_runs() -> bool {
