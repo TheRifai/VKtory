@@ -22,6 +22,10 @@
 #                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to finish
 #                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
 #                   A shot while another is open is skipped with a warning.
+#   HANG_CATCH=1    start tools/hangcatch.sh beside autopress: on a load hang (no host line for 12 s while the
+#                   title still logs) it saves thread states, log tails and a winedbg backtrace to <run>/hang/ and
+#                   ends the run (see that file; HANG_CATCH_TEST=N, HANG_CATCH_WINEDBG=0); its lines: <run>/hangcatch.txt
+#   HANG_SCHED=1    also sample the title's threads with schedsamp.py (<run>/sched.txt)
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -242,7 +246,7 @@ end_title() {
 }
 
 run() {
-    local autopress_pid= rc=0 gp got
+    local autopress_pid= catch_pid= sched_pid= rc=0 gp got p i
     # Append mode: gamescope children that outlive the title share log.txt's descriptor; with a plain '>' their last
     # writes land at the old offset, on top of the EXIT line below. Truncated once here, then every writer appends,
     # so a late write lands after EXIT. EXIT is then not always the last line: readers grep for it.
@@ -260,6 +264,9 @@ run() {
         autopress > "$D/autopress.txt" 2>&1 &
         autopress_pid=$!
     fi
+    [ "${HANG_CATCH:-0}" = 1 ] && { "$VKTORY_ROOT/tools/hangcatch.sh" "$D" > "$D/hangcatch.txt" 2>&1 & catch_pid=$!; }
+    # schedsamp.py finds this run's title by VICTORY_EXE=<run>/victory.exe in its environment (a marker only).
+    [ "${HANG_SCHED:-0}" = 1 ] && { export VICTORY_EXE=$D/victory.exe; python3 -I "$VKTORY_ROOT/greenfield/tools/frec/schedsamp.py" "$D" > "$D/schedsamp.txt" 2>&1 & sched_pid=$!; }
     # The title runs in the background and this shell waits for it, so a TERM, HUP or INT (gamescope closing on
     # Alt+F4, the terminal closed, Ctrl-C, the queue stopping) is handled here at once: the title is ended through its
     # prefix's wineserver and the end below still runs (EXIT line, wineserver -k; run_with_save's save restore).
@@ -283,10 +290,17 @@ run() {
     [ -n "$got" ] && rc=$((128 + $(kill -l "$got")))
     # On a line of its own: a killed run leaves the last log line cut. A run ended by a signal says 128+N.
     printf '\nEXIT %s\n' "$rc" >> "$D/log.txt"
-    if [ -n "$autopress_pid" ]; then
-        kill "$autopress_pid" 2>/dev/null || true
-        wait "$autopress_pid" 2>/dev/null || true
-    fi
+    # The helpers end by themselves on the EXIT line (hangcatch and schedsamp within about 1 s; schedsamp writes
+    # sched.txt as it ends, so it gets up to 5 s before TERM). Stopped before the last wineserver -k, so a hang dump
+    # still in progress cannot start a wineserver again during the save restore.
+    for ((i = 0; i < 50; i++)); do
+        running "${catch_pid:-0}" || running "${sched_pid:-0}" || break
+        sleep 0.1
+    done
+    for p in $autopress_pid $catch_pid $sched_pid; do
+        kill "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
+    done
     WINEPREFIX=$VKTORY_PREFIX/pfx "$VKTORY_PROTON/files/bin/wineserver" -k || true
     return "$rc"
 }

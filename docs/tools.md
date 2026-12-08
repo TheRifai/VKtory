@@ -528,14 +528,21 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `<run>/perf.leaf.txt` from perf.data, ~30 s for a 150 s run). victory.exe addresses are named from the PDB in the run
   dir (`FREC_PDB_DIR=<bin>` for older runs), the title's code as `[title +offset]`. Older runs without frec/sched/perf
   still get the lat-trace part; runs before boat30-2 have no own times (groups then count nested labels twice).
-- **schedsamp.py stops** (started by a runner script beside play.sh; a play.sh that has `HANG_SCHED=1` starts it
-  itself, on the play branches, not on main yet): on play.sh's `EXIT <rc>` line (a whole line of
+- **schedsamp.py stops** (play.sh starts it with `HANG_SCHED=1`, or a runner script beside play.sh): on play.sh's `EXIT <rc>` line (a whole line of
   log.txt, read on from a kept offset, so any amount written after it is fine); when its parent is gone (play.sh died
   with no EXIT line: a note on stderr); while waiting for the title, after `SCHEDSAMP_FIND_S` seconds (default 900,
   a finite number > 0; "giving up" on stderr, exit 1). Evidence check for a run: `<run>/sched.txt` not empty and
   schedsamp's own output (`<run>/schedsamp.txt` when play.sh starts it) empty, and no schedsamp.py left after play.sh
   returns. Whatever starts it must stay alive for the whole run: if the starter exits first, the sampler stops with
   the parent-gone note.
+- **Load-hang catcher** (`HANG_CATCH=1` in play.sh's environment, default off; `tools/hangcatch.sh`, ruling
+  reviews/fable-gate1-point2-20261205.md): arms after 3 `victory_gpu::host` lines; fires once when no host line came
+  for `HANG_CATCH_SECS` (12) s while log.txt still grows and has no EXIT line. It writes `<run>/hang/` (thread
+  states twice 2 s apart, log tails, winedbg backtraces; `when.txt` ends with `HANG` once complete), then ends the
+  run with `wineserver -k`. Its own lines: `<run>/hangcatch.txt`, ending "no hang seen" on a normal run. It disarms
+  once a `texcheck` event is asked (that stalls the renderer by design). `HANG_CATCH_TEST=N` fires at world + N s
+  on a healthy run without ending it; `HANG_CATCH_WINEDBG=0` skips winedbg. play.sh stops it (and schedsamp)
+  after the EXIT line, before its last `wineserver -k`.
 - **Drill in (armed gpuprof):** `VKB_FREC_ARM=<from_s>,<to_s>[,<min_ms>]` in the run env: gpuprof (see below) on every
   frame whose present step falls between from_s and to_s seconds after the FIRST present (the frec line's clock, not
   world seconds: take it from run 1's frames.py output), reports logged only for frames >= min_ms (`gpuprof: frame of
