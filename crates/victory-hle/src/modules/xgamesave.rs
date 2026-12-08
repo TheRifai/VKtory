@@ -228,14 +228,17 @@ fn version_entries(dir: &Path) -> std::io::Result<Vec<VersionEntry>> {
 
 /// Reads names from committed manifests without calling `current`, which can
 /// remove `.new` folders and superseded versions before the path is validated.
-fn readable_container_names(dir: &Path, entries: &[VersionEntry]) -> Vec<String> {
+fn committed_versions(entries: &[VersionEntry]) -> Vec<u64> {
     let mut versions: Vec<_> = entries
         .iter()
         .filter_map(|entry| entry.number.filter(|_| entry.is_dir))
         .collect();
     versions.sort_unstable_by(|a, b| b.cmp(a));
-
     versions
+}
+
+fn readable_container_names(dir: &Path, entries: &[VersionEntry]) -> Vec<String> {
+    committed_versions(entries)
         .into_iter()
         .filter_map(|number| load(&dir.join(format!("v{number}"))).ok().flatten())
         .map(|(name, _, _)| name)
@@ -286,19 +289,15 @@ fn current_with_entries(
     dir: &Path,
     entries: Vec<VersionEntry>,
 ) -> std::io::Result<Option<Version>> {
-    let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in entries {
+    for entry in &entries {
         if entry.name.ends_with(".new") {
             std::fs::remove_dir_all(&entry.path)?;
         } else if let Some(n) = entry.number {
             highest = highest.max(n);
-            if entry.is_dir {
-                committed.push(n);
-            }
         }
     }
-    committed.sort_unstable_by(|a, b| b.cmp(a));
+    let committed = committed_versions(&entries);
     if committed.is_empty() {
         return Ok(None);
     }
@@ -454,48 +453,51 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if let Some(base) = file.strip_suffix(".gone") {
             if !container_folder_shape(base) {
                 warn_foreign_folder_once(&path, None);
-            } else {
-                match version_entries(&path) {
-                    Ok(entries) => {
-                        let mismatch = mismatched_container_name(root, &path, &entries, true);
-                        if mismatch.is_none() {
-                            let _ = std::fs::remove_dir_all(&path);
-                        } else {
-                            warn_foreign_folder_once(&path, mismatch.as_deref());
-                        }
+                continue;
+            }
+            match version_entries(&path) {
+                Ok(entries) => {
+                    let mismatch = mismatched_container_name(root, &path, &entries, true);
+                    if mismatch.is_none() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        warn_foreign_folder_once(&path, mismatch.as_deref());
                     }
-                    Err(_) => warn_foreign_folder_once(&path, None),
+                }
+                Err(e) => report_unreadable_versioned_container(
+                    &path,
+                    &e,
+                    "while checking set-aside container",
+                ),
+            }
+            continue;
+        }
+        if !container_folder_shape(&file) {
+            warn_foreign_folder_once(&path, None);
+            continue;
+        }
+        match version_entries(&path) {
+            Ok(entries) => {
+                let mismatch = mismatched_container_name(root, &path, &entries, false);
+                if let Some(name) = mismatch {
+                    warn_foreign_folder_once(&path, Some(&name));
+                } else {
+                    match current_with_entries(&path, entries) {
+                        Ok(Some(v)) => out.push((v.name, path)),
+                        Ok(None) => {}
+                        Err(e) => report_unreadable_versioned_container(
+                            &path,
+                            &e,
+                            "while listing containers",
+                        ),
+                    }
                 }
             }
-        } else {
-            if !container_folder_shape(&file) {
-                warn_foreign_folder_once(&path, None);
-            } else {
-                match version_entries(&path) {
-                    Ok(entries) => {
-                        let mismatch =
-                            mismatched_container_name(root, &path, &entries, false);
-                        if let Some(name) = mismatch {
-                            warn_foreign_folder_once(&path, Some(&name));
-                        } else {
-                            match current_with_entries(&path, entries) {
-                                Ok(Some(v)) => out.push((v.name, path)),
-                                Ok(None) => {}
-                                Err(e) => report_unreadable_versioned_container(
-                                    &path,
-                                    &e,
-                                    "while listing containers",
-                                ),
-                            }
-                        }
-                    }
-                    Err(e) => report_unreadable_versioned_container(
-                        &path,
-                        &e,
-                        "while listing containers",
-                    ),
-                }
-            }
+            Err(e) => report_unreadable_versioned_container(
+                &path,
+                &e,
+                "while listing containers",
+            ),
         }
     }
     out.sort();
