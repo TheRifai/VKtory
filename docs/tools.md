@@ -516,6 +516,14 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `<run>/perf.leaf.txt` from perf.data, ~30 s for a 150 s run). victory.exe addresses are named from the PDB in the run
   dir (`FREC_PDB_DIR=<bin>` for older runs), the title's code as `[title +offset]`. Older runs without frec/sched/perf
   still get the lat-trace part; runs before boat30-2 have no own times (groups then count nested labels twice).
+- **schedsamp.py stops** (started by a runner script beside play.sh; a play.sh that has `HANG_SCHED=1` starts it
+  itself, on the play branches, not on main yet): on play.sh's `EXIT <rc>` line (a whole line of
+  log.txt, read on from a kept offset, so any amount written after it is fine); when its parent is gone (play.sh died
+  with no EXIT line: a note on stderr); while waiting for the title, after `SCHEDSAMP_FIND_S` seconds (default 900,
+  a finite number > 0; "giving up" on stderr, exit 1). Evidence check for a run: `<run>/sched.txt` not empty and
+  schedsamp's own output (`<run>/schedsamp.txt` when play.sh starts it) empty, and no schedsamp.py left after play.sh
+  returns. Whatever starts it must stay alive for the whole run: if the starter exits first, the sampler stops with
+  the parent-gone note.
 - **Drill in (armed gpuprof):** `VKB_FREC_ARM=<from_s>,<to_s>[,<min_ms>]` in the run env: gpuprof (see below) on every
   frame whose present step falls between from_s and to_s seconds after the FIRST present (the frec line's clock, not
   world seconds: take it from run 1's frames.py output), reports logged only for frames >= min_ms (`gpuprof: frame of
@@ -524,7 +532,7 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   (called from `pf_span`, lib.rs), counters in pipejob.rs `make`, xlate.rs `run`, vkback-unix `live_events`/
   `live_frame` (`OP_LIVE_FRAME`, codes.rs); PE side victory-gpu vklive.rs `frame_note` (queue.rs present),
   `FRAME_SYNC_US` (descriptor/sync.rs), `FRAME_IO` (victory-hle dstorage `enqueue_request`);
-  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}`. Grown from <scratch>/spikes/frames.py (stream-spikes).
+  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
 - **Cost (measured, boat30-2):** the frec line itself: 6 perf samples of `Rec::at_present` over a whole 150 s run
   (~12 ms in all); own time per label 2.8 ns (3.5M in 9.9 ms; ~0.1 ms a frame at ~35k labels); perf at 500 Hz with
   frame-pointer chains moved a synthetic 8-thread load by <1 % (36.9M against 36.5-36.8M iterations in 8 s,
