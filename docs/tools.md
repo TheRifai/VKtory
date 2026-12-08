@@ -490,6 +490,18 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   from the same point every time.
 - With `VKTORY_LOCK=1`, the GPU lock covers the backup and both restores, so a second
   run cannot replace the shared prefix's saves while the first run is using them.
+- A TERM, HUP or INT while the title runs (gamescope closed with Alt+F4, the terminal closed, Ctrl-C, a group kill)
+  ends the run cleanly: play.sh ends the title with `wineserver -k` (again at 5 s; TERM at 20 s, KILL at 25 s, each
+  step logged), writes `EXIT 128+N`, puts the saves back and runs loud-summary, then exits 128+N itself (a Python
+  caller sees 143, not -15). Ctrl-C shows as TERM (143): the shells play.sh starts in the background ignore INT, so
+  it passes the signal on as TERM. A signal during the save steps waits for that step, then starts no title (an EXIT
+  line, no run). After a signal, play.sh writes one line to its own output and the rest of the end (and
+  loud-summary's output) to `<run>/play-end.txt`, since the reader may be gone. lock.sh passes the signal on and keeps
+  the lock until the command has ended; a Ctrl-C still reaches a build's whole tree. Only SIGKILL still leaves a
+  `before-run-*` copy and Wine processes behind. A signal that play.sh was started with ignored (bash cannot trap
+  it) still does nothing, as before: a script that starts it in the background without job control passes INT and
+  QUIT down ignored. Queue runs get INT (only QUIT is ignored there) and are stopped with TERM anyway. Test:
+  `tools/test_play_signals.py`.
 - Each launch creates its own timestamped run directory with a unique suffix, including when two
   launches start in the same second. The directory name also identifies its pre-run save backup.
 

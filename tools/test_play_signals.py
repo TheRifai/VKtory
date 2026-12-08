@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Offline check that play.sh ends a run cleanly when it is signalled, and that lock.sh keeps its lock until then.
+
+An owner closing gamescope (Alt+F4), a closed terminal, Ctrl-C or the queue stopping sends TERM, HUP or INT to
+play.sh, to its whole process group, or both. Before 2026-12-08 the shell running the title died at once: no EXIT
+line in log.txt and no `wineserver -k`, so Wine processes (winedevice.exe) outlived every such session; lock.sh died
+too and let the GPU lock go while the run still ended.
+
+Each case starts play.sh in a session of its own with:
+- a stub title (a script that runs until it is killed);
+- a stub wineserver whose -k ends that title and notes whether the GPU lock was held at that moment;
+- the real save.sh (VKTORY_SAVE set) and the real lock.sh (with VKTORY_LOCK=1).
+Then it sends the signal and checks:
+- play.sh returns 128+N, and log.txt has one EXIT line, EXIT 128+N;
+- wineserver -k ran, with the lock on while the GPU lock was still held, and the lock is free afterwards;
+- the saves from before the run are back and no before-run-* copy is left;
+- loud-summary ran;
+- no stub title process is left.
+
+Also covered:
+- a timed run (RUN_SECS: timeout puts the title in its own process group, so only wineserver -k ends it);
+- the reader of play.sh's output gone before the signal;
+- a signal during the save step (no title is started);
+- two TERMs;
+- a title that ignores TERM, under a wineserver that ends nothing (the 20 s / 25 s fallback);
+- stdin kept through every level;
+- lock.sh build alone (a group Ctrl-C ends the whole command tree and frees the lock; its status passes through);
+- a title that ends by itself (its own rc, no signal line).
+
+Every shell is started with INT and QUIT at their defaults (signals_at_default). bash cannot trap a signal that was
+ignored when it started, and a parent started in the background by a script (local CI's watcher) passes INT and
+QUIT down ignored: without this the INT cases would pass or fail by who launched the test.
+
+Run: python3 -I tools/test_play_signals.py (about 90 s; it starts no game and uses no GPU)."""
+
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+def signals_at_default():
+    """preexec_fn: INT and QUIT at their defaults in the started shell, whatever this test inherited."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TITLE_ID = "7952987A"
+
+# The stub title: notes its pid, its stdin and its sleep's pid, then runs until it is killed (STUB_EXIT: ends by
+# itself; STUB_STUBBORN: ignores TERM and sleeps in short steps, so only KILL ends it).
+STUB = (
+    "#!/bin/bash\n"
+    "echo 'title up'\n"
+    "readlink /proc/$$/fd/0 > \"$STUBDIR/stdin\"\n"
+    "echo $$ > \"$STUBDIR/game.pid\"\n"
+    "if [ -n \"${STUB_EXIT:-}\" ]; then /bin/sleep 1; exit \"$STUB_EXIT\"; fi\n"
+    "if [ -n \"${STUB_STUBBORN:-}\" ]; then trap '' TERM; while :; do /bin/sleep 0.2; done; fi\n"
+    "/bin/sleep 600 & echo $! > \"$STUBDIR/game-sleep.pid\"\n"
+    "wait\n"
+)
+# The stub wineserver: -k ends the stub title (as the real one ends every Wine process of the prefix) after noting
+# whether the GPU lock is held then. STUB_WS_NOKILL: it ends nothing.
+WINESERVER = (
+    "#!/bin/bash\n"
+    "[ \"${1:-}\" = -k ] || exit 0\n"
+    "held=n/a\n"
+    "if [ -e \"$VKTORY_LOCK_DIR/gpu.lock\" ]; then\n"
+    "  if /usr/bin/flock -n \"$VKTORY_LOCK_DIR/gpu.lock\" true; then held=no; else held=yes; fi\n"
+    "fi\n"
+    "echo \"k held=$held\" >> \"$STUBDIR/wineserver.log\"\n"
+    "[ -n \"${STUB_WS_NOKILL:-}\" ] && exit 0\n"
+    "for f in game-sleep.pid game.pid; do [ -f \"$STUBDIR/$f\" ] && kill -TERM \"$(cat \"$STUBDIR/$f\")\" 2>/dev/null; done\n"
+    "/bin/sleep 0.3\n"
+    "exit 0\n"
+)
+# save.sh wrapper: with STUB_SLOW_RESTORE, `restore scene` drops a flag and takes 1 s before the real copy.
+SAVE_WRAP = (
+    "#!/bin/bash\n"
+    "if [ \"${1:-}\" = restore ] && [ \"${2:-}\" = scene ] && [ -n \"${STUB_SLOW_RESTORE:-}\" ]; then\n"
+    "  : > \"$STUBDIR/restoring\"; /bin/sleep 1\n"
+    "fi\n"
+    "exec \"$(dirname \"$0\")/save-real.sh\" \"$@\"\n"
+)
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return b") Z " not in f.read()
+    except OSError:
+        return False
+
+
+class Signals(unittest.TestCase):
+    def setup_tree(self, lock, **extra):
+        temp = tempfile.mkdtemp(prefix="play-signals-")
+        self.addCleanup(shutil.rmtree, temp, True)
+        root = pathlib.Path(temp)
+        tools = root / "tools"
+        tools.mkdir()
+        (root / "greenfield/tools/loud").mkdir(parents=True)
+        for name in ("play.sh", "lib.sh", "lock.sh"):
+            shutil.copy2(ROOT / "tools" / name, tools / name)
+        shutil.copy2(ROOT / "tools/save.sh", tools / "save-real.sh")
+        (tools / "save.sh").write_text(SAVE_WRAP)
+        (tools / "store-warm.sh").write_text("#!/bin/bash\nexit 0\n")
+        stub = root / "stub"
+        stub.mkdir()
+        (root / "greenfield/tools/loud/loud-summary.py").write_text(
+            "#!/usr/bin/env python3\nimport os\nopen(os.path.join(os.environ['STUBDIR'], 'loud.ran'), 'w').close()\n"
+            "print('loud summary')\n")
+        (tools / "proton-run.sh").write_text(STUB)
+        for path in (tools / "save.sh", tools / "store-warm.sh", tools / "proton-run.sh",
+                     root / "greenfield/tools/loud/loud-summary.py"):
+            path.chmod(0o755)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        for name in ("victory.exe", "libvkback_unix.so", "rect-gs"):
+            (bin_dir / name).touch()
+        (bin_dir / "translate-dir").mkdir()
+        game = root / "game"
+        game.mkdir()
+        (game / "title.exe").touch()
+        proton = root / "proton/files/bin"
+        proton.mkdir(parents=True)
+        (proton / "wineserver").write_text(WINESERVER)
+        (proton / "wineserver").chmod(0o755)
+        data = root / "data"
+        (data / "vkback").mkdir(parents=True)
+        (data / "vkback/dxil-probe").touch()
+        # the saves: "home" in the prefix before the run, "scene" stored as the run's VKTORY_SAVE
+        saves = root / f"prefix/pfx/drive_c/users/steamuser/AppData/Local/victory/data/{TITLE_ID}/saves"
+        saves.mkdir(parents=True)
+        (saves / "slot").write_text("home\n")
+        (data / "saves-backup/scene").mkdir(parents=True)
+        (data / "saves-backup/scene/slot").write_text("scene\n")
+        config = root / "vktory.conf"
+        config.write_text(
+            f"VKTORY_GAME_DIR={game}\nVKTORY_TITLE_EXE=title.exe\n"
+            f"VKTORY_PROTON={root / 'proton'}\nVKTORY_DATA={data}\n"
+            f"VKTORY_PREFIX={root / 'prefix'}\nVKTORY_RUNS={data / 'runs'}\n"
+            f"VKTORY_BIN={bin_dir}\nVKTORY_JOBS=1\nVKTORY_LOCK={1 if lock else 0}\n"
+        )
+        env = os.environ.copy()
+        for k in ("RUN_SECS", "WORLD_AT", "VKB_DXIL_PROBE", "HANG_CATCH", "HANG_SCHED", "D", "EXTRA_ENV",
+                  "VKTORY_CONSOLE", "LOUD_ISSUES", "STUB_EXIT", "STUB_STUBBORN", "STUB_WS_NOKILL",
+                  "STUB_SLOW_RESTORE", "MEASURE"):
+            env.pop(k, None)
+        env.update(VKTORY_CONFIG=str(config), AUTOPRESS="0", VKTORY_LOCK="1" if lock else "0", VKTORY_SAVE="scene",
+                   VKTORY_LOCK_DIR=str(root / "locks"), STUBDIR=str(stub))
+        env.update(extra)
+        return root, data, saves, stub, env
+
+    def start(self, root, env, stdin=subprocess.DEVNULL):
+        p = subprocess.Popen(["bash", str(root / "tools/play.sh")], cwd=root, env=env, text=True, stdin=stdin,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                             preexec_fn=signals_at_default)
+        self.addCleanup(self.reap, p)
+        return p
+
+    def reap(self, p):
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+        try:
+            p.communicate(timeout=5)
+        except (ValueError, subprocess.TimeoutExpired):
+            p.wait()
+
+    def leftovers(self, stub):
+        left = []
+        for f in ("game.pid", "game-sleep.pid"):
+            path = stub / f
+            if path.exists():
+                pid = int(path.read_text())
+                if alive(pid):
+                    left.append(pid)
+                    os.kill(pid, signal.SIGKILL)
+        return left
+
+    def wait_up(self, p, stub, flag="game.pid"):
+        for _ in range(300):
+            if (stub / flag).exists():
+                time.sleep(0.2)          # let the title's own setup (its sleep) start
+                return
+            if p.poll() is not None:
+                self.fail("play.sh ended before the stub was up")
+            time.sleep(0.05)
+        self.fail(f"the stub never wrote {flag}")
+
+    def finish(self, p, timeout=30, reader_gone=False):
+        try:
+            if reader_gone:
+                p.wait(timeout=timeout)
+                return ""
+            out, _ = p.communicate(timeout=timeout)
+            return out
+        except subprocess.TimeoutExpired:
+            self.fail(f"play.sh did not return within {timeout} s of the signal")
+
+    def check_end(self, p, root, data, saves, stub, rc, signalled, lock, timeout=30, reader_gone=False,
+                  title_started=True):
+        out = self.finish(p, timeout, reader_gone)
+        self.assertEqual(p.returncode, rc, out)
+        runs = list((data / "runs").iterdir())
+        self.assertEqual(len(runs), 1, out)
+        run = runs[0]
+        log = (run / "log.txt").read_text(errors="replace")
+        end = (run / "play-end.txt").read_text(errors="replace") if (run / "play-end.txt").exists() else ""
+        self.assertEqual(re.findall(r"^EXIT [0-9]+$", log, re.M), [f"EXIT {rc}"], log + out + end)
+        ws = (stub / "wineserver.log").read_text() if (stub / "wineserver.log").exists() else ""
+        if title_started:
+            self.assertIn("k held=", ws, "wineserver -k never ran")
+            if lock:
+                self.assertEqual(ws.splitlines()[0], "k held=yes",
+                                 "wineserver -k ran after the GPU lock was let go:\n" + ws)
+        else:
+            self.assertFalse((stub / "game.pid").exists(), "a title was started after a signal in the save step")
+        if lock:
+            holder = root / "locks/gpu.holder"
+            self.assertEqual(holder.read_text() if holder.exists() else "", "", "gpu.holder still filled")
+            free = subprocess.run(["flock", "-n", str(root / "locks/gpu.lock"), "true"]).returncode
+            self.assertEqual(free, 0, "the GPU lock is still held after play.sh returned")
+        self.assertEqual((saves / "slot").read_text(), "home\n", "the saves from before the run are not back")
+        self.assertEqual(list((data / "saves-backup").glob("before-run-*")), [], "a before-run copy is left")
+        self.assertTrue((stub / "loud.ran").exists(), "loud-summary did not run")
+        self.assertEqual(self.leftovers(stub), [], "a stub title process outlived play.sh")
+        if signalled:
+            self.assertTrue(end.startswith("SIG"), "no play-end.txt after a signal: " + out)
+            if not reader_gone:
+                self.assertIn("play.sh: SIG", out)
+        else:
+            self.assertNotIn("play.sh: SIG", out)
+            self.assertEqual(end, "", "play-end.txt written although no signal came")
+        return out, end
+
+    def send(self, p, sig, group):
+        if group:
+            os.killpg(p.pid, sig)
+        else:
+            os.kill(p.pid, sig)
+
+    def test_signals(self):
+        cases = (
+            # (signal, to the whole group?, expected rc)
+            (signal.SIGTERM, False, 143),     # gamescope ends its own child only
+            (signal.SIGTERM, True, 143),      # the queue stopping, a group kill
+            (signal.SIGHUP, True, 129),       # the terminal closed
+            (signal.SIGINT, True, 143),       # Ctrl-C: the shells play.sh starts in the background ignore INT (bash
+                                              # does that for background commands), so play.sh passes it on as TERM
+        )
+        for lock in (False, True):
+            for sig, group, rc in cases:
+                with self.subTest(lock=lock, sig=sig.name, group=group):
+                    root, data, saves, stub, env = self.setup_tree(lock)
+                    p = self.start(root, env)
+                    self.wait_up(p, stub)
+                    self.send(p, sig, group)
+                    self.check_end(p, root, data, saves, stub, rc, True, lock)
+
+    def test_timed_run(self):
+        # RUN_SECS: timeout(1) puts the title in its own process group, so a group signal does not reach it
+        for group in (False, True):
+            with self.subTest(group=group):
+                root, data, saves, stub, env = self.setup_tree(True, RUN_SECS="600")
+                p = self.start(root, env)
+                self.wait_up(p, stub)
+                self.send(p, signal.SIGTERM, group)
+                self.check_end(p, root, data, saves, stub, 143, True, True)
+
+    def test_reader_gone(self):
+        root, data, saves, stub, env = self.setup_tree(True)
+        p = self.start(root, env)
+        self.wait_up(p, stub)
+        p.stdout.close()                        # the caller (abba.py's pipe) died first
+        self.send(p, signal.SIGTERM, True)
+        _, end = self.check_end(p, root, data, saves, stub, 143, True, True, reader_gone=True)
+        self.assertIn("loud summary", end, "loud-summary's output did not go to play-end.txt")
+
+    def test_signal_during_save_step(self):
+        for lock in (False, True):
+            with self.subTest(lock=lock):
+                root, data, saves, stub, env = self.setup_tree(lock, STUB_SLOW_RESTORE="1")
+                p = self.start(root, env)
+                self.wait_up(p, stub, flag="restoring")
+                self.send(p, signal.SIGTERM, False)
+                _, end = self.check_end(p, root, data, saves, stub, 143, True, lock, title_started=False)
+                self.assertIn("before the title started", end)
+
+    def test_two_terms(self):
+        root, data, saves, stub, env = self.setup_tree(True)
+        p = self.start(root, env)
+        self.wait_up(p, stub)
+        self.send(p, signal.SIGTERM, True)
+        time.sleep(0.3)
+        self.send(p, signal.SIGTERM, True)
+        self.check_end(p, root, data, saves, stub, 143, True, True)
+
+    def test_stubborn_title(self):
+        # a title that ignores TERM under a wineserver that ends nothing: the 5 s, 20 s and 25 s steps end it
+        root, data, saves, stub, env = self.setup_tree(False, STUB_STUBBORN="1", STUB_WS_NOKILL="1")
+        p = self.start(root, env)
+        self.wait_up(p, stub)
+        self.send(p, signal.SIGTERM, False)
+        _, end = self.check_end(p, root, data, saves, stub, 143, True, False, timeout=45)
+        for step in ("still running at 5 s", "still running at 20 s", "still running at 25 s"):
+            self.assertIn(step, end)
+        self.assertGreaterEqual((stub / "wineserver.log").read_text().count("k held="), 3)
+
+    def test_stdin_kept(self):
+        for lock in (False, True):
+            with self.subTest(lock=lock):
+                root, data, saves, stub, env = self.setup_tree(lock, STUB_EXIT="0")
+                given = root / "stdin.txt"
+                given.write_text("x\n")
+                with open(given) as f:
+                    p = self.start(root, env, stdin=f)
+                    self.check_end(p, root, data, saves, stub, 0, False, lock)
+                self.assertEqual((stub / "stdin").read_text().strip(), str(given))
+
+    def test_title_ends_by_itself(self):
+        for lock in (False, True):
+            with self.subTest(lock=lock):
+                root, data, saves, stub, env = self.setup_tree(lock, STUB_EXIT="3")
+                p = self.start(root, env)
+                self.check_end(p, root, data, saves, stub, 3, False, lock)
+
+    def test_lock_build_alone(self):
+        temp = pathlib.Path(tempfile.mkdtemp(prefix="lock-build-"))
+        self.addCleanup(shutil.rmtree, temp, True)
+        (temp / "lib.sh").write_text("")
+        shutil.copy2(ROOT / "tools/lock.sh", temp / "lock.sh")
+        cmd = temp / "cmd.sh"
+        # its child gets INT back as a build's children have it (bash starts `&` commands with INT ignored)
+        cmd.write_text("#!/bin/bash\n[ -n \"${CMD_EXIT:-}\" ] && exit \"$CMD_EXIT\"\n"
+                       "( trap - INT; exec /bin/sleep 600 ) & echo $! > \"$(dirname \"$0\")/sleep.pid\"\nwait\n")
+        cmd.chmod(0o755)
+        env = dict(os.environ, VKTORY_LOCK_DIR=str(temp / "locks"))
+        env.pop("CMD_EXIT", None)
+        # a group Ctrl-C ends the whole command tree, and the lock is free afterwards
+        p = subprocess.Popen(["bash", str(temp / "lock.sh"), "build", "t", str(cmd)], env=env,
+                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             preexec_fn=signals_at_default)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        for _ in range(200):
+            if (temp / "sleep.pid").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue((temp / "sleep.pid").exists(), "the command under the lock never started")
+        sleep_pid = int((temp / "sleep.pid").read_text())
+        os.killpg(p.pid, signal.SIGINT)
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("lock.sh build did not return after a group Ctrl-C")
+        time.sleep(0.2)
+        still = alive(sleep_pid)
+        if still:
+            os.kill(sleep_pid, signal.SIGKILL)
+        self.assertFalse(still, "a child of the locked command outlived a group Ctrl-C")
+        self.assertEqual((temp / "locks/build.holder").read_text(), "")
+        # the command's own status passes through
+        r = subprocess.run(["bash", str(temp / "lock.sh"), "build", "t", str(cmd)], env=dict(env, CMD_EXIT="7"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(r.returncode, 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

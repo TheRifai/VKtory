@@ -30,10 +30,32 @@ take() { # take <fd> <name>
     echo "$label pid=$$ since=$(date -Is)" > "$DIR/$name.holder"
 }
 
+# held <command...>: run the command under the lock and wait for its end. It runs in the background so that a TERM,
+# HUP or INT sent to this script (a process-group signal, the queue stopping) is passed on to it as TERM and this
+# script keeps waiting: the lock is let go only when the command has ended (play.sh: the title ended and the save
+# put back). Before 2026-12-08 such a signal ended this script at once and freed the lock while its command still ran.
+# The command gets INT and QUIT back (bash starts background commands with them ignored), so a Ctrl-C still reaches
+# a build's whole tree (cargo, rustc, the linker) as before; it keeps stdin (a background command would get
+# /dev/null). child and got are global: the trap stays set after held returns, under set -u.
+child= got=
+held() {
+    local status
+    trap 'got=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true' TERM HUP INT
+    { trap - INT QUIT; exec "$@"; } 8>&- 9>&- <&0 &
+    child=$!
+    [ -z "$got" ] || kill -TERM "$child" 2>/dev/null || true     # a signal before child was known
+    # wait returns early when a trapped signal comes; wait on while the child runs (a zombie has ended). The last
+    # wait gives the child's own status (bash keeps it for a child already reaped).
+    while [[ $(cat "/proc/$child/stat" 2>/dev/null) == *") "[!Z]" "* ]]; do wait "$child"; done
+    wait "$child"; status=$?
+    child=
+    return "$status"
+}
+
 case "$kind" in
 build)
     take 9 build || exit $?
-    nice -n 19 ionice -c3 "$@" 9>&-
+    held nice -n 19 ionice -c3 "$@"
     status=$?
     : > "$DIR/build.holder"
     exit "$status"
@@ -46,7 +68,7 @@ gpu)
             exit 1
         fi
     fi
-    "$@" 9>&- 8>&-
+    held "$@"
     status=$?
     : > "$DIR/gpu.holder"
     [ "${MEASURE:-0}" = 1 ] && : > "$DIR/build.holder"

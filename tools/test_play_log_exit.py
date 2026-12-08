@@ -33,7 +33,7 @@ CASES = ((None, None, 0), ("10", None, 0), ("1", "5", 124))
 # writes the late lines. late.done holds 1 if it saw EXIT, 0 if it gave up.
 STUB = (
     "#!/bin/bash\n"
-    "L=$(readlink /proc/$$/fd/1)\n"         # log.txt ($D is not exported here); /proc/self would be the $(...) pipe
+    "L=$(readlink /proc/$$/fd/1)\n"         # log.txt (found from fd 1, not $D); /proc/self would be the $(...) pipe
     "printf 'title line 1\\ntitle line 2\\ncut line'\n"
     "( trap '' TERM; saw=0\n"
     "  for i in $(seq 1000); do /bin/grep -aq '^EXIT [0-9]' \"$L\" && { saw=1; break; }; /bin/sleep .01; done\n"
