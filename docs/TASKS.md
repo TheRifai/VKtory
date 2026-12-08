@@ -703,7 +703,7 @@ to translate or compile new shaders are exempt and reported separately.
   registers or stack slots hold destination and source; does the console form take extra arguments?) and that both
   ids are the title's resource objects. Only if the decoding is right, look at the title's caller.
 - **Start:** `greenfield/vkback/src/live.rs` (`Call::CopyResource`), the HLE side that records the call,
-  `greenfield/vkback/src/lib.rs` `copy_resource`.
+  `greenfield/vkback/src/lib.rs` `copy_resource` and `copyx.rs` `copy_needs_nothing` (where the self-copy is skipped).
 
 ### Newly made images show empty for a frame
 - **Goal:** an image or buffer the title creates is visible to the next draw that uses it, as on the console: no

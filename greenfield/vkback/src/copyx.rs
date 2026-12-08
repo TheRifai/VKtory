@@ -49,8 +49,23 @@ fn desc(img: Option<crate::Img>, buf_size: Option<u64>) -> String {
 }
 
 impl crate::VulkanBackend {
-    /// In `copy_resource` after both images are made: true when the call is done (the accepted case).
-    pub(crate) fn copy_x_flags(&mut self, dst: u64, src: u64, flags: u32) -> bool {
+    /// In `copy_resource` after both images are made: true when there is nothing to copy, either the
+    /// accepted console case or a copy onto itself (loud). Else false, and the copy goes ahead.
+    pub(crate) fn copy_needs_nothing(&mut self, dst: u64, src: u64, flags: u32) -> bool {
+        if flags != 0 && self.copy_x_flags(dst, src, flags) {
+            return true;
+        }
+        if dst == src {
+            // D3D12 requires two different resources; a copy onto itself leaves the bytes as they were, so skipping it is the
+            // console's result (Vulkan rejects the overlap, VUID-vkCmdCopyImage-pRegions-00124). Loud: the title broke the rule.
+            self.fail("CopyResource onto itself (skipped: the result is unchanged bytes)", || format!("{dst:#x}"));
+            return true;
+        }
+        false
+    }
+
+    /// The flags of a CopyResourceX: true when the call is done (the accepted case).
+    fn copy_x_flags(&mut self, dst: u64, src: u64, flags: u32) -> bool {
         let (d, s) = (self.images.get(&dst).copied(), self.images.get(&src).copied());
         // Plain values only; the text is made when a line is printed (the note runs once a frame in bursts).
         let (dn, sn) = (self.buffers.get(&dst).map(|&(_, n)| n), self.buffers.get(&src).map(|&(_, n)| n));
