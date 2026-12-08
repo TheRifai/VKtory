@@ -325,8 +325,9 @@ class Signals(unittest.TestCase):
         (temp / "lib.sh").write_text("")
         shutil.copy2(ROOT / "tools/lock.sh", temp / "lock.sh")
         cmd = temp / "cmd.sh"
+        # its child gets INT back as a build's children have it (bash starts `&` commands with INT ignored)
         cmd.write_text("#!/bin/bash\n[ -n \"${CMD_EXIT:-}\" ] && exit \"$CMD_EXIT\"\n"
-                       "/bin/sleep 600 & echo $! > \"$(dirname \"$0\")/sleep.pid\"\nwait\n")
+                       "( trap - INT; exec /bin/sleep 600 ) & echo $! > \"$(dirname \"$0\")/sleep.pid\"\nwait\n")
         cmd.chmod(0o755)
         env = dict(os.environ, VKTORY_LOCK_DIR=str(temp / "locks"))
         env.pop("CMD_EXIT", None)
