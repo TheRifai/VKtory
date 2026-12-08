@@ -10,7 +10,7 @@
 dir = "."
 cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p xtask --locked"
 [root.floor]
-"victory_core src/lib.rs" = 13
+"victory_core src/lib.rs" = 18
 "victory_formats src/lib.rs" = 49
 "victory_shader src/lib.rs" = 242
 "xtask src/main.rs" = 6
@@ -20,7 +20,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p xtask 
 dir = "."
 cmd = "cargo test -p victory-gpu --lib --locked"
 [gpu-lib.floor]
-"victory_gpu src/lib.rs" = 54
+"victory_gpu src/lib.rs" = 57
 
 [greenfield]
 dir = "greenfield"

@@ -71,9 +71,8 @@ mod safecopy;
 #[cfg(windows)]
 mod spread;
 #[cfg(windows)]
-pub use spread::validate_view_threads;
-#[cfg(windows)]
 mod cores;
+pub use switch::validate_switches;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
