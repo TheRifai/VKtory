@@ -33,10 +33,12 @@ pub(crate) const BUFFER_BINDING: u32 = 1;
 ///   `STORAGE_BUFFER`, `UNIFORM_BUFFER`), the title's slot plus the raw twins at
 ///   `index + RAW_TWIN` (the raw form of the same view, and heap-picked constant buffers).
 ///
-/// Each family keeps one slot more, `heap_slots`, as a null-filled reserve past the title's views:
-/// the view clamp of 9c21137 targeted exactly these slots per family and is reverted for now (the
-/// flat views over title memory sat inside its reach, PR #1); it returns - with the flat views
-/// excluded from it - on this same reserve, one version bump. A slot census on the house scene
+/// Each family keeps one slot more, `heap_slots`, as a null-filled reserve past the title's views
+/// ([`is_reserve`]; desccheck.rs refuses a write there): translated shaders clamp every view index to
+/// it (victory-shader `set_vkback_host`, `VKBACK_HEAP_SLOTS`), a raw twin index to the buffer family's
+/// last slot, `heap_slots + RAW_TWIN`. Past the buffer family's reserve, vkback's own slots follow,
+/// which shaders address bounded (not clamped): the count of view indices that reached the reserve
+/// ([`view_past_slot`]), then the views over title memory ([`flat_base`], flatviews.rs). A slot census on the house scene
 /// (a contributor-side diagnostic of PR #34, not in the tree) reached the last slot of every
 /// binding, so the arrays are sized to exactly those ranges. The per-stage total is
 /// `(heap_slots + 1) + (heap_slots + 1 + RAW_TWIN) + 2048 + 9` = 4,589,579 against the device's
@@ -82,9 +84,35 @@ pub fn check_strides(counts: [u32; 2], boff: &[u64], size0: u64, dsz: [u64; 2]) 
 }
 
 /// The heap's view slots: the title's 1,245,184 (both console versions). The run and the tools (vk-xlcost,
-/// vk-mutprobe) all take it from here.
+/// vk-mutprobe) all take it from here. Translated shaders clamp view indices to slot `HEAP_SLOTS`: it
+/// is the translator's `VKBACK_HEAP_SLOTS` (checked equal by `reserve_and_host_slots_lie_where_the_translator_clamps`;
+/// vkback builds without the translator, as `RAW_TWIN` does).
 pub const HEAP_SLOTS: u32 = 1_245_184;
-const _: () = assert!(HEAP_SLOTS > 0 && HEAP_SLOTS < crate::RAW_TWIN, "the family slots and their reserve slots must stay below the raw twins");
+const _: () = assert!(
+    HEAP_SLOTS > 0 && flat_base(HEAP_SLOTS) + crate::flatviews::SLOTS <= crate::RAW_TWIN,
+    "the family slots, their reserve slots and vkback's own slots past them must stay below the raw twins"
+);
+
+/// The buffer family's slot of the count of view indices that reached the reserve slot, counted from
+/// the reserve (victory-shader `VIEW_PAST`, checked equal with `HEAP_SLOTS`; pastcount.rs reports it).
+const VIEW_PAST: u32 = 1;
+pub const fn view_past_slot(heap_slots: u32) -> u32 {
+    heap_slots + VIEW_PAST
+}
+
+/// The buffer family's first slot of the views over title memory (flatviews.rs; the shaders' `mem_base`
+/// user word): after the reserve slot and the view count.
+pub const fn flat_base(heap_slots: u32) -> u32 {
+    view_past_slot(heap_slots) + 1
+}
+
+/// Whether `index` of set-0 binding `binding`, of `count` slots ([`desc_counts`]), is a family's reserve
+/// slot, which stays null: the image family's last slot, and in the buffer family the slot past the
+/// title's views and its raw twin (the binding's last slot).
+pub fn is_reserve(binding: u32, index: u32, count: u32) -> bool {
+    let last = count.wrapping_sub(1);
+    index == last || (binding == 1 && last >= crate::RAW_TWIN && index == last - crate::RAW_TWIN)
+}
 
 /// One set-0 binding: the descriptor types its mutable slots may hold.
 fn mutable_binding(binding: u32, count: u32) -> vk::DescriptorSetLayoutBinding<'static> {
@@ -94,13 +122,12 @@ fn mutable_binding(binding: u32, count: u32) -> vk::DescriptorSetLayoutBinding<'
     vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(MUTABLE_EXT).descriptor_count(count).stage_flags(vk::ShaderStageFlags::ALL)
 }
 
-/// Makes the layout for a heap of `heap_slots` view slots.
+/// Makes the layout for a heap of `heap_slots` view slots ([`HEAP_SLOTS`]; any other count is refused).
 pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
-    if heap_slots == 0 || heap_slots >= crate::RAW_TWIN {
+    if heap_slots != HEAP_SLOTS {
         return Err(format!(
-            "{heap_slots} out of range 1..{} (deliberately unhandled: 0 is an empty layout, and at RAW_TWIN \
-             the family slots plus their reserve slots reach the raw twins)",
-            crate::RAW_TWIN - 1
+            "heap slots {heap_slots}, not {HEAP_SLOTS} (deliberately unhandled: translated shaders clamp view \
+             indices to slot HEAP_SLOTS, the reserve of exactly that heap)"
         ));
     }
     if !d.mutable {
@@ -273,6 +300,29 @@ mod desc_count_tests {
         let twin = typed + crate::RAW_TWIN;
         assert_eq!(desc_counts(HEAP_SLOTS), [typed, twin]);
         assert!(typed <= crate::RAW_TWIN, "the family slots and their reserve slots stay below the raw twins");
+    }
+
+    /// The reserve slots (the clamp's targets) and vkback's own slots past them: the image family's last
+    /// slot; in the buffer family the slot past the title's views, then the view count and the views over
+    /// title memory, all below the raw twins, and the last twin slot.
+    #[test]
+    fn reserve_and_host_slots_lie_where_the_translator_clamps() {
+        use victory_shader::emit as e;
+        assert_eq!(HEAP_SLOTS, e::VKBACK_HEAP_SLOTS);
+        assert_eq!(crate::RAW_TWIN, e::VKBACK_RAW_VIEWS);
+        let counts = desc_counts(HEAP_SLOTS);
+        assert!(super::is_reserve(0, HEAP_SLOTS, counts[0]));
+        assert!(super::is_reserve(1, HEAP_SLOTS, counts[1]));
+        assert!(super::is_reserve(1, e::VKBACK_RAW_VIEWS | HEAP_SLOTS, counts[1]), "the twin clamp's target");
+        assert_eq!(e::VKBACK_RAW_VIEWS | HEAP_SLOTS, counts[1] - 1, "the buffer family's last slot");
+        for i in [0, HEAP_SLOTS - 1, super::view_past_slot(HEAP_SLOTS), super::flat_base(HEAP_SLOTS), crate::RAW_TWIN, crate::RAW_TWIN + HEAP_SLOTS - 1] {
+            assert!(!super::is_reserve(1, i, counts[1]), "slot {i} is no reserve");
+        }
+        assert!(!super::is_reserve(0, HEAP_SLOTS - 1, counts[0]));
+        assert_eq!(super::VIEW_PAST, e::VIEW_PAST);
+        assert_eq!(super::view_past_slot(HEAP_SLOTS), HEAP_SLOTS + e::VIEW_PAST);
+        assert!(super::view_past_slot(HEAP_SLOTS) > HEAP_SLOTS && super::flat_base(HEAP_SLOTS) > super::view_past_slot(HEAP_SLOTS));
+        assert!(super::flat_base(HEAP_SLOTS) + crate::flatviews::SLOTS <= crate::RAW_TWIN);
     }
 
     #[test]

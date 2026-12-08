@@ -8,8 +8,9 @@
 //! view `address >> FLAT_SLICE_BITS` at heap slot `mem_base + k` and read byte `address & (slice -
 //! 1)` in it; slot `mem_base + FLAT_VIEWS` stays the null view (an address past the window), and
 //! slot `mem_base + FLAT_PAST` is a small host-visible buffer where shaders count such accesses
-//! with a recent address, per shader (`past_report`, every `PAST_EVERY` presents: rule 5/32). The window never moves, so
-//! the views are written once, at setup.
+//! with a recent address, per shader (pastcount.rs: rule 5/32). `mem_base` is `layout::flat_base`, past
+//! the heap's reserve slot and the view count: shaders address these slots bounded, never through the
+//! view clamp. The window never moves, so the views are written once, at setup.
 //!
 //! This replaces the t254 directory (title page -> copy number and offset), the copies' views (one
 //! per umem chunk, rewritten as chunks came and went), the u253 missing-page notes and the
@@ -28,11 +29,6 @@ use ash::vk;
 /// What this file keeps between presents (one field of the backend).
 #[derive(Default)]
 pub(crate) struct Flat {
-    /// The past-the-window count shaders write and its value at the last report.
-    past: Option<crate::dev::Buf>,
-    past_seen: u32,
-    /// Per entry of the count's per-shader table: its count at the last report.
-    past_counts: Vec<u32>,
     /// The zero-check, with umem's always-bound windows only (`UMEM_SPARSE_DUMMY=1`).
     zero: Option<ZeroCheck>,
 }
@@ -86,15 +82,8 @@ pub(crate) const FLAT_VIEWS: u32 = 1 << (umem::TITLE_ADDRESS_BITS - FLAT_SLICE_B
 /// Bytes of each view: its slice and 64 KiB more, so an access of several dwords that begins at a
 /// slice's end stays in one view (the last view ends with the window).
 pub(crate) const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
-/// Slot (after `mem_base`) of the past-the-window count (victory-shader `FLAT_PAST`).
+/// Slot (after `mem_base`) of the past-the-window count (victory-shader `FLAT_PAST`; pastcount.rs).
 pub(crate) const FLAT_PAST: u32 = FLAT_VIEWS + 1;
-/// The count's per-shader table (victory-shader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
-/// entries of four dwords by container id: count, id, a recent address (low, high).
-pub(crate) const FLAT_PAST_TABLE: u32 = 64;
-pub(crate) const FLAT_PAST_ENTRIES: u32 = 1024;
-/// Presents between two reports of the count (one line each, so the log stays small).
-const PAST_EVERY: u64 = 150;
-const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 /// Heap slots from `mem_base` on: the views, the null view and the count.
 pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
 
@@ -123,16 +112,7 @@ impl VulkanBackend {
             let blob = self.buf_blob(crate::descjob::BufTy::Storage, da + start, len, vk::Format::UNDEFINED);
             self.queue_desc(1, base + k, &blob);
         }
-        match self.d.buffer_readback(FLAT_PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
-            Ok(b) => {
-                // SAFETY: host-visible and FLAT_PAST_BYTES long; no GPU work names it yet.
-                unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };
-                let blob = self.buf_blob(crate::descjob::BufTy::Storage, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
-                self.queue_desc(1, base + FLAT_PAST, &blob);
-                self.flat.past = Some(b);
-            }
-            Err(e) => self.fail("no past-the-window count buffer: such accesses go uncounted", || e),
-        }
+        self.past.flat.buf = self.make_past_count(base + FLAT_PAST, "title memory past the window");
         if let Some(dummy) = self.tm.as_ref().and_then(|t| t.m.zero_dummy()) {
             match self.zero_check_new(dummy) {
                 Ok(z) => self.flat.zero = Some(z),
@@ -227,7 +207,7 @@ impl VulkanBackend {
             Some(serial) if self.completed_serial() >= serial => self.zero_read(),
             _ => None,
         };
-        if present.is_multiple_of(PAST_EVERY) && self.flat.zero.as_ref().is_some_and(|z| z.pending.is_none()) {
+        if present.is_multiple_of(crate::pastcount::PAST_EVERY) && self.flat.zero.as_ref().is_some_and(|z| z.pending.is_none()) {
             self.zero_start();
         }
         line
@@ -325,9 +305,6 @@ impl VulkanBackend {
 
     /// Frees what this file made (the backend's drop).
     pub(crate) fn flat_free(&mut self) {
-        if let Some(b) = self.flat.past.take() {
-            self.d.free_buf(b);
-        }
         if let Some(z) = self.flat.zero.take() {
             // SAFETY: the queue is idle (the backend's drop waited for it), so no pass uses these.
             unsafe {
@@ -337,57 +314,12 @@ impl VulkanBackend {
             self.d.free_buf(z.out);
         }
     }
-
-    /// Every `PAST_EVERY` presents (live.rs): accesses by address at or past the title window's end since
-    /// the last report (a 40-bit pointer past 2^37: stale or corrupt title data, title-crash.md), with a recent
-    /// address, and per shader (the first 8 hex digits of its shader-store key) since the last report,
-    /// the eight with the most. A rule-32 error (`umem::loud`: logged, counted, an abort under
-    /// VKB_STRICT=1).
-    pub(crate) fn past_report(&mut self, present: u64) -> Option<String> {
-        if !present.is_multiple_of(PAST_EVERY) {
-            return None;
-        }
-        let p = self.flat.past.as_ref().map(|b| b.ptr as *const u32)?;
-        // SAFETY: host-visible and coherent, FLAT_PAST_BYTES long; the GPU writes it with atomics and
-        // plain stores (a torn sample only mislabels one address).
-        let rd = |i: usize| unsafe { std::ptr::read_volatile(p.add(i)) };
-        let (n, lo, hi) = (rd(0), rd(1), rd(2));
-        if n == self.flat.past_seen {
-            return None;
-        }
-        let new = n.wrapping_sub(self.flat.past_seen);
-        self.flat.past_seen = n;
-        self.flat.past_counts.resize(FLAT_PAST_ENTRIES as usize, 0);
-        let mut per: Vec<(u32, u32, u64)> = vec![];
-        for e in 0..FLAT_PAST_ENTRIES as usize {
-            let w = FLAT_PAST_TABLE as usize / 4 + e * 4;
-            let c = rd(w);
-            let d = c.wrapping_sub(self.flat.past_counts[e]);
-            if d != 0 {
-                self.flat.past_counts[e] = c;
-                per.push((d, rd(w + 1), u64::from(rd(w + 3)) << 32 | u64::from(rd(w + 2))));
-            }
-        }
-        per.sort_by_key(|e| std::cmp::Reverse(e.0));
-        let shaders: Vec<String> = per
-            .iter()
-            .take(8)
-            .map(|(d, id, a)| format!("{} +{d} ({a:#x})", id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()))
-            .collect();
-        let line = format!(
-            "vkback live: past the title window: {new} accesses in the last {PAST_EVERY} presents ({n} in all), a recent address {:#x}; by shader ({} with any): {}",
-            u64::from(hi) << 32 | u64::from(lo),
-            per.len(),
-            shaders.join(", ")
-        );
-        umem::loud::fail("title memory by address at or past the title window's end (shaders read 0, stores dropped)", || line.clone());
-        Some(line)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pastcount::PAST_EVERY;
 
     /// One address scheme, one set of facts (rule 3): the translator's, umem's and these agree.
     #[test]
@@ -398,8 +330,6 @@ mod tests {
         assert_eq!(FLAT_VIEWS, e::FLAT_VIEWS);
         assert_eq!(FLAT_VIEW_BYTES, e::FLAT_VIEW_BYTES);
         assert_eq!(FLAT_PAST, e::FLAT_PAST);
-        assert_eq!(FLAT_PAST_TABLE, e::FLAT_PAST_TABLE);
-        assert_eq!(FLAT_PAST_ENTRIES, e::FLAT_PAST_ENTRIES);
     }
 
     /// Test 7 of reviews/fable-residency-plan-20261204.md: a vkCmdFillBuffer through the title window

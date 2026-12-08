@@ -51,6 +51,7 @@ pub mod tick;
 mod exact;
 mod texcheck;
 mod flatviews;
+mod pastcount;
 mod clear;
 mod placed;
 mod targets;
@@ -448,8 +449,10 @@ pub struct VulkanBackend {
     clamp: (vk::Pipeline, vk::PipelineLayout),
     /// The clamp's report of records it changed (clampreport.rs) and the ops' tags.
     clamp_rep: Option<dev::Buf>,
-    /// The past-the-window count and the zero-check (`flatviews.rs`).
+    /// The zero-check (`flatviews.rs`).
     flat: flatviews::Flat,
+    /// The counts shaders keep (`pastcount.rs`).
+    past: pastcount::Past,
     clamp_tags: clampreport::Tags,
     /// The live present count (set by live.rs at each present): the frame in reports.
     pub(crate) present_no: u64,
@@ -811,7 +814,7 @@ impl VulkanBackend {
                 sentinel: None,
                 buffers: HashMap::new(),
                 view_addr: Default::default(),
-                mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
+                mem_base: layout::flat_base(n),
                 rec: listrec::ListRec::new(),
                 pstate: Default::default(),
                 last_vb_slots: Default::default(),
@@ -827,6 +830,7 @@ impl VulkanBackend {
                 clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 clamp_rep: None,
                 flat: Default::default(),
+                past: Default::default(),
                 clamp_tags: clampreport::Tags::default(),
                 present_no: 0,
                 detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
@@ -1023,6 +1027,7 @@ impl VulkanBackend {
         self.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
         self.strides = Some(st);
         self.write_flat_views();
+        self.write_view_past();
         Ok(())
     }
 
@@ -4015,6 +4020,7 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(b);
             }
             self.flat_free();
+            self.free_past_counts();
             if let Some(b) = self.scratch.take() {
                 self.d.free_buf(b);
             }

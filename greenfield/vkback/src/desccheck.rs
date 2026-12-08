@@ -8,6 +8,9 @@
 //!   `dbuf0`/`dbuf1` (checked where the bind reaches Vulkan, the replay, on any thread).
 //! - **out-of-range slot** (`check_slot`): a descriptor written at a slot past its binding's count
 //!   (renderer and the descriptor helper thread).
+//! - **reserve slot** (`check_slot`): a descriptor written into a family's reserve slot
+//!   (`layout::is_reserve`), which must stay null: translated shaders clamp every view index past the
+//!   title's to it. Not a cmdpool-2 check: it stays with the clamp.
 //! - **unbound set** (`Bound`): a title draw or dispatch in a command buffer that has no
 //!   descriptor-buffer bind for its bind point; RADV then emits no set pointer for it
 //!   (radv_emit_descriptors_per_stage: only `dirty & valid` sets) and the shader reads whatever the
@@ -25,11 +28,15 @@ use std::sync::Mutex;
 
 /// Current addresses of the resource and sampler descriptor buffers (`set_bases`).
 static BASES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Per kind (stale base, out-of-range slot): how many, and the first example not noted yet.
-static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static FIRST: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+/// Per kind (stale base, out-of-range slot, reserve slot): how many, and the first example not noted yet.
+static COUNTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FIRST: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
 
-const KINDS: [&str; 2] = ["descriptor-buffer bind with a stale base address", "descriptor written past its binding's slot count"];
+const KINDS: [&str; 3] = [
+    "descriptor-buffer bind with a stale base address",
+    "descriptor written past its binding's slot count",
+    "descriptor written into a family's reserve slot (it stays null: the view clamp reads it)",
+];
 
 /// The descriptor buffers moved (creation, `use_direct_descriptors`).
 pub fn set_bases(resource: u64, sampler: u64) {
@@ -58,10 +65,15 @@ pub fn check_bind(a: [vk::DeviceAddress; 2]) {
     }
 }
 
-/// At a descriptor write: `index` of `binding` against the binding's slot count.
+/// At a descriptor write: `index` of `binding` against the binding's slot count and its reserve slots.
+/// False: not to be written.
 pub fn check_slot(binding: u32, index: u32, count: u32) -> bool {
     if index >= count {
         bad(1, || format!("binding {binding} slot {index} of {count}"));
+        return false;
+    }
+    if crate::layout::is_reserve(binding, index, count) {
+        bad(2, || format!("binding {binding} slot {index} of {count}"));
         return false;
     }
     true
@@ -70,7 +82,7 @@ pub fn check_slot(binding: u32, index: u32, count: u32) -> bool {
 /// The kinds counted since the last call that have a first example: (kind, total so far, example).
 pub fn take_notes() -> Vec<(&'static str, u64, String)> {
     let mut f = umem::lockwait::lock(&FIRST).unwrap_or_else(|p| p.into_inner());
-    (0..2).filter_map(|k| f[k].take().map(|e| (KINDS[k], COUNTS[k].load(Relaxed), e))).collect()
+    (0..KINDS.len()).filter_map(|k| f[k].take().map(|e| (KINDS[k], COUNTS[k].load(Relaxed), e))).collect()
 }
 
 /// Which bind points of the command buffer being recorded have a descriptor-buffer bind (renderer).
@@ -181,7 +193,7 @@ mod tests {
 
     #[test]
     fn slot_range_and_stale_base_are_counted() {
-        assert!(check_slot(2, 7, 8));
+        assert!(check_slot(2, 6, 8));
         let before = COUNTS[1].load(Relaxed);
         assert!(!check_slot(2, 8, 8));
         assert_eq!(COUNTS[1].load(Relaxed), before + 1);
@@ -192,15 +204,21 @@ mod tests {
         check_bind([0, 0x2000]);
         assert_eq!(COUNTS[0].load(Relaxed), before + 1);
         assert!(take_notes().iter().any(|n| n.0 == KINDS[0]));
-        // The reserve slot past the title's views (`HEAP_SLOTS`) is a real slot of every family
-        // (null-filled; the reverted view clamp of 9c21137 will target it again once the flat
-        // views are excluded from the clamp); the slot after it is not, for the image family
-        // (the buffer family's twins live there).
-        let counts = crate::layout::desc_counts(crate::layout::HEAP_SLOTS);
-        for b in 0..2 {
-            assert!(check_slot(b, crate::layout::HEAP_SLOTS, counts[b as usize]), "binding {b}");
+        // The reserve slots (`HEAP_SLOTS` in each family, and the buffer family's last slot) are
+        // real slots, null-filled, that the view clamp reads: a write there is refused and counted.
+        // The image family has no slot past its reserve; the buffer family's slots past it are
+        // vkback's own (the view count, the views over title memory) and the twins.
+        let h = crate::layout::HEAP_SLOTS;
+        let counts = crate::layout::desc_counts(h);
+        let before = COUNTS[2].load(Relaxed);
+        for (b, i) in [(0, h), (1, h), (1, h + crate::RAW_TWIN)] {
+            assert!(!check_slot(b, i, counts[b as usize]), "binding {b} reserve slot {i}");
         }
-        assert!(!check_slot(0, crate::layout::HEAP_SLOTS + 1, counts[0]), "binding 0 past its reserve slot");
-        assert!(check_slot(1, crate::layout::HEAP_SLOTS + 1, counts[1]), "the buffer family's twins start there");
+        assert_eq!(COUNTS[2].load(Relaxed), before + 3);
+        assert!(take_notes().iter().any(|n| n.0 == KINDS[2]));
+        assert!(!check_slot(0, h + 1, counts[0]), "binding 0 past its reserve slot");
+        for i in [h - 1, crate::layout::view_past_slot(h), crate::layout::flat_base(h), crate::RAW_TWIN] {
+            assert!(check_slot(1, i, counts[1]), "binding 1 slot {i}");
+        }
     }
 }

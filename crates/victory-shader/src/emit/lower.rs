@@ -44,6 +44,9 @@ mod pairs;
 /// [`lds_init::lds_init_hoists`]).
 #[path = "lds_init.rs"]
 mod lds_init;
+/// View indices past the host's heap: counted for the host.
+#[path = "view_past.rs"]
+mod view_past;
 #[cfg(test)]
 pub(super) use lds_init::lds_init_hoists;
 
@@ -96,6 +99,15 @@ pub(crate) struct Lowered {
     /// Loads by address read through an earlier load's lookup ([`Lower::memory_loads`]).
     #[cfg(test)]
     pub memory_shared: u32,
+    /// Per view heap handle, the slot its index clamps to (`Shader::view_clamps`); the largest title
+    /// index a raw twin clamps to; the counts of view indices past the heap emitted
+    /// ([`Lower::count_views_past`]).
+    #[cfg(test)]
+    pub view_clamps: Vec<Option<u32>>,
+    #[cfg(test)]
+    pub twin_limit: Option<u32>,
+    #[cfg(test)]
+    pub views_counted: u32,
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
@@ -348,6 +360,9 @@ struct Lower<'a> {
     memory_lookups: u32,
     memory_read_handles: u32,
     memory_shared: u32,
+    /// View handles' title indices and whether each is at or past the heap's limit, not counted yet
+    /// ([`Lower::count_views_past`]).
+    views_past: Vec<(V, V)>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -904,13 +919,21 @@ pub fn host_settings() -> [u32; 4] {
 }
 
 /// The host vkback runs translated shaders on: waves of up to `lanes` lanes, RDNA's float behaviour if
-/// `rdna`, raw twins of the views 2^21 slots above the title's, the null view slot below them. One definition
-/// for vkback's translate-dir and the PE side's translation (victory-gpu): both are told vkback's device.
+/// `rdna`, raw twins of the views 2^21 slots above the title's, and view indices clamped to the reserve
+/// slot past the title's ([`VKBACK_HEAP_SLOTS`]). One definition for vkback's translate-dir and the PE
+/// side's translation (victory-gpu): both are told vkback's device.
 pub fn set_vkback_host(lanes: u32, rdna: bool) {
     set_host_max_wave(lanes);
     set_host_rdna(rdna);
-    super::shader::set_raw_views(VKBACK_RAW_VIEWS);
-    super::shader::set_view_heap_limit(VKBACK_RAW_VIEWS - 1);
+    let (raw, heap) = vkback_view_settings();
+    super::shader::set_raw_views(raw);
+    super::shader::set_view_heap_limit(heap);
+}
+
+/// What [`set_vkback_host`] applies to the views: (where the raw twins start, the view heap's null
+/// slot). A test asserts these without writing the process's settings.
+pub(super) fn vkback_view_settings() -> (u32, u32) {
+    (VKBACK_RAW_VIEWS, VKBACK_HEAP_SLOTS)
 }
 
 /// [`set_vkback_host`]'s arguments where no device is asked (offline tools): RADV on RDNA.
@@ -918,6 +941,15 @@ pub const VKBACK_HOST: (u32, bool) = (64, true);
 
 /// Where vkback's raw twins of the views start ([`set_vkback_host`]; vkback `RAW_TWIN`).
 pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
+
+/// The title's view slots in vkback's heap: 1,245,184 (both console versions). vkback's
+/// `layout::HEAP_SLOTS` equals it (its test `reserve_and_host_slots_lie_where_the_translator_clamps`, rule 3). Slot `VKBACK_HEAP_SLOTS` of each
+/// descriptor family is the reserve vkback keeps null ([`set_vkback_host`] clamps view indices to it;
+/// a raw twin index to `VKBACK_RAW_VIEWS + VKBACK_HEAP_SLOTS`, the buffer family's last slot), and the
+/// buffer family's slot `VKBACK_HEAP_SLOTS + VIEW_PAST` holds the count of indices that reached it
+/// (`shader.rs` `VIEW_PAST`).
+pub const VKBACK_HEAP_SLOTS: u32 = 1_245_184;
+const _: () = assert!(VKBACK_HEAP_SLOTS < VKBACK_RAW_VIEWS, "the reserve slot lies below the raw twins");
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1393,6 +1425,7 @@ impl<'a> Lower<'a> {
             memory_read_only: memory_flat::memory_reads_read_only(x.native, p),
             memory_lookups: 0,
             memory_read_handles: 0,
+            views_past: Vec::new(),
             memory_shared: 0,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
@@ -2054,6 +2087,8 @@ impl<'a> Lower<'a> {
                 i = end;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
+            // (Here the block dominates every handle made at its top level.)
+            self.count_views_past(0);
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
@@ -2081,6 +2116,12 @@ impl<'a> Lower<'a> {
             memory_read_handles: self.memory_read_handles,
             #[cfg(test)]
             memory_shared: self.memory_shared,
+            #[cfg(test)]
+            view_clamps: self.s.view_clamps.clone(),
+            #[cfg(test)]
+            twin_limit: self.s.twin_limit,
+            #[cfg(test)]
+            views_counted: self.s.views_counted,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
@@ -2841,7 +2882,8 @@ impl<'a> Lower<'a> {
         let uav = if read_only { 0 } else { 0x1000 | coherent };
         self.memory_lookups += 1;
         self.memory_read_handles += u32::from(read_only);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
+        // Bounded: `base` is the host's own slot past the reserve (the view clamp would send it there).
+        let h = self.s.heap_handle_at(c, slot, false, true, (11 | uav, 0), true);
         let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
         let byte = self.s.m.bin(c, Bin::And, lo, within);
         // Past the window: counted, with the address, in a branch (rule 5/32; the count is the host's
@@ -2854,16 +2896,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let past_slot = k(self, FLAT_PAST);
         let at = self.s.m.bin(c, Bin::Add, base, past_slot);
-        let counter = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
-        let (iu, zero, one, four, mask, void) = (self.s.m.undef(i32t), k(self, 0), k(self, 1), k(self, 4), self.s.m.i8(3), self.s.t.void);
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, zero, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, four, iu, lo, hi, iu, iu, mask, four]);
-        // This shader's entry (by container id) in the per-shader table: count, id, address.
-        let id = super::container_id();
-        let entry = super::shader::FLAT_PAST_TABLE + (id % super::shader::FLAT_PAST_ENTRIES) * 16;
-        let (at_count, at_rest, idv, mask3) = (k(self, entry), k(self, entry + 4), k(self, id), self.s.m.i8(7));
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
+        let counter = self.s.heap_handle_at(c, at, false, false, (11 | 0x1000, 0), true);
+        let one = k(self, 1);
+        self.count_past(counter, one, lo, hi);
         self.end_guarded(noting, &[]);
         (h, byte)
     }
@@ -4214,20 +4249,22 @@ impl<'a> Lower<'a> {
 
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
-    fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
+    fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize, usize)> {
         let g = guard?;
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
-        Some((head, join))
+        Some((head, join, self.views_past.len()))
     }
 
     /// Ends guarded code; each (value inside, value outside) becomes a phi.
-    fn end_guarded(&mut self, at: Option<(usize, usize)>, values: &[(V, V)]) -> Vec<V> {
-        let Some((head, join)) = at else {
+    fn end_guarded(&mut self, at: Option<(usize, usize, usize)>, values: &[(V, V)]) -> Vec<V> {
+        let Some((head, join, noted)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        // The view handles made inside are counted inside: their indices are defined only there.
+        self.count_views_past(noted);
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
@@ -6988,13 +7025,10 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.heap_view(src, index, sampler, per_lane, props);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -7041,8 +7075,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.heap_view(src, phi, sampler, false, props))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -7060,18 +7093,24 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.heap_view(src, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                Ok(self.heap_view(src, index, sampler, true, props))
             }
         }
+    }
+
+    /// The largest title view index [`Lower::raw_twin`] lets through to a twin: the view heap's
+    /// reserve slot when the host has one (`super::shader::set_view_heap_limit`), so the twin index
+    /// `raw_views | limit` is the buffer family's last slot, kept null; without one, the last slot
+    /// below the twins.
+    fn twin_index_limit(first: u32, heap_limit: u32) -> u32 {
+        if heap_limit == 0 { first - 1 } else { heap_limit.min(first - 1) }
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -7113,9 +7152,14 @@ impl<'a> Lower<'a> {
             return (index, false);
         }
         let c = self.cur;
-        let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
+        let limit = Self::twin_index_limit(first, super::shader::view_heap_limit());
+        #[cfg(test)]
+        {
+            self.s.twin_limit = Some(limit);
+        }
+        let (last, first) = (self.s.m.i32(limit), self.s.m.i32(first));
         let i32t = self.s.t.i32;
-        // (As `dx.op.binary` UMin, see `heap_handle`.)
+        // (As `dx.op.binary` UMin, see `Shader::heap_handle_at`.)
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
         (self.s.m.bin(c, Bin::Or, index, first), true)
