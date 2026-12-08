@@ -694,8 +694,9 @@ to translate or compile new shaders are exempt and reported separately.
   (D3D12 requires two different resources; vkback skips it, the console's result, and reports it loudly:
   "CopyResource onto itself (skipped: the result is unchanged bytes)").
 - **Known:** seen in a contributor's validation run (`VUID-vkCmdCopyImage-pRegions-00124` before PR #24), and in
-  player runs on the RX 6650 XT (issue #103 on d1d6f39: 19 in 150 s; issue #75 on a2a073a, Series X: 14), not yet
-  in ours. The picture does not depend on it: the bytes stay as they were.
+  player runs on the RX 6650 XT (issue #103 on d1d6f39: 19 in 150 s; issue #75 on a2a073a, Series X: 14), and in
+  the owner's prison session of 2026-12-05 (the case below). The picture does not depend on it: the bytes stay as
+  they were.
 - **Cause found for one case (issue #77, 2026-12-07):** CopyResourceX with console flags 0x10 on the depth buffer, once a
   frame in bursts (owner prison session: every "onto itself" was such a call). Accepted as a counted note
   (`copyx.rs`); a self-copy without that flag, or of a colour resource, is still reported here.
