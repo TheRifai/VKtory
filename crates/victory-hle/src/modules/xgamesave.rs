@@ -23,6 +23,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 thread_local! {
@@ -256,6 +258,47 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
+/// Reports changed text for a folder once per occurrence; a repeat is quiet.
+fn report_folder_once(path: &Path, latest_text: String, report: impl FnOnce()) {
+    static REPORTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let should_report = {
+        let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        match reported.iter_mut().find(|(seen_path, _)| seen_path == path) {
+            Some((_, previous)) if previous == &latest_text => false,
+            Some((_, previous)) => {
+                *previous = latest_text.clone();
+                true
+            }
+            None => {
+                reported.push((path.to_path_buf(), latest_text.clone()));
+                true
+            }
+        }
+    };
+    if should_report {
+        #[cfg(test)]
+        FOLDER_REPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.to_path_buf(), latest_text));
+        report();
+    }
+}
+
+#[cfg(test)]
+static FOLDER_REPORTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, context: &str) {
+    let error = error.to_string();
+    report_folder_once(path, error.clone(), || {
+        tracing::error!(
+            folder = %path.display(),
+            error = %error,
+            "{context}: could not read game save container"
+        );
+    });
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -305,7 +348,8 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name. Only `name~hash`
+/// The containers under a provider's root, by exact name. An unreadable `name~hash` folder is
+/// reported once while its error text stays the same and is not listed. Only `name~hash`
 /// folders are containers. A `name~hash.gone` folder is one [`delete`] set
 /// aside and is removed here. Any other folder is left as it is, unlisted.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
@@ -319,21 +363,23 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") && file.contains('~') {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
+            match current(&path) {
+                Ok(Some(v)) => out.push((v.name, path)),
+                Ok(None) => {}
+                Err(e) => {
+                    report_unreadable_versioned_container(&path, &e, "while listing containers")
+                }
             }
         } else {
             // Not a container of this build. There is no conversion from an older
             // layout on purpose (#78, rule 33): no build wrote one, and a folder of
             // that shape cannot be told from one a user made, which a conversion
             // would delete. So it is left untouched and not listed.
-            // Named once per folder: this runs on every listing, quota count and save.
-            static NAMED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-            if !named.contains(&path) {
-                tracing::warn!(folder = %path.display(), "not a game save container of this build; left untouched");
-                named.push(path);
-            }
+            // This runs on every listing, quota count and save.
+            let message = "not a game save container of this build; left untouched";
+            report_folder_once(&path, message.into(), || {
+                tracing::warn!(folder = %path.display(), "{message}");
+            });
         }
     }
     out.sort();
@@ -341,11 +387,17 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    let mut total = 0;
+    for (name, dir) in containers(root) {
+        match current_named(&dir, &name) {
+            Ok(Some(version)) => {
+                total += version.sizes().iter().map(|(_, size)| size).sum::<u64>();
+            }
+            Ok(None) => {}
+            Err(e) => report_unreadable_versioned_container(&dir, &e, "while counting quota"),
+        }
+    }
+    total
 }
 
 struct Provider {
@@ -383,7 +435,9 @@ impl Provider {
     /// The provider for the only user and `config` (the service
     /// configuration id), under `saves`. An empty id names no
     /// configuration, like none: as a folder name it would be the user's
-    /// folder itself, where the other configurations' folders are.
+    /// folder itself, where the other configurations' folders are. An unreadable `name~hash`
+    /// folder is reported once while its error text stays the same
+    /// and is not listed.
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
         let root = saves
@@ -601,7 +655,13 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
+            .filter_map(|(name, dir)| match current_named(&dir, &name) {
+                Ok(version) => version,
+                Err(e) => {
+                    report_unreadable_versioned_container(&dir, &e, "while reporting container info");
+                    None
+                }
+            })
             .map(|v| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
@@ -803,8 +863,14 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
+        match current_named(&c.dir, &c.name) {
+            Ok(Some(version)) => version.sizes(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                report_unreadable_versioned_container(&c.dir, &e, "while enumerating blobs");
+                Vec::new()
+            }
+        }
     };
     let blobs: Vec<_> = blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)).collect();
     let seen = savelog::blobs(blobs.iter().map(|(n, s)| (n.as_str(), Some(*s as usize))));
@@ -1182,6 +1248,124 @@ mod tests {
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
         Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
+    }
+
+    fn folder_reports(path: &Path) -> Vec<String> {
+        FOLDER_REPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(reported_path, _)| reported_path == path)
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn folder_report_repeats_after_the_text_changes_away_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::cell::Cell::new(0);
+        for text in ["A", "B", "A"] {
+            report_folder_once(dir.path(), text.into(), || calls.set(calls.get() + 1));
+        }
+        assert_eq!(calls.get(), 3);
+        assert_eq!(folder_reports(dir.path()), ["A", "B", "A"]);
+    }
+
+    #[test]
+    fn unreadable_versioned_container_is_reported_without_hiding_good_saves() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join(file_name("scid"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good = container_dir(&root, "Good");
+        commit(&good, 1, "Good", "display", &[("blob", Source::Data(b"saved"))]).unwrap();
+
+        let broken = container_dir(&root, "Broken");
+        let version = broken.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join(MANIFEST), b"truncated manifest").unwrap();
+        std::fs::write(version.join("0"), b"preserve these bytes").unwrap();
+        let snapshot = || {
+            let mut files = Vec::new();
+            let mut dirs = vec![broken.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    if entry.file_type().unwrap().is_dir() {
+                        dirs.push(entry.path());
+                    } else {
+                        files.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        let reports = folder_reports(&broken);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
+        assert_eq!(
+            read(&provider.container("Good"), None).unwrap(),
+            [("blob".into(), b"saved".to_vec())]
+        );
+        assert_eq!(used_bytes(&provider.root), 5);
+        assert!(remaining(&provider.root) <= QUOTA - 5);
+        assert_eq!(folder_reports(&broken).len(), 1);
+        assert_eq!(snapshot(), before);
+
+        // A second read failure at this path has different text and must be reported too.
+        let manifest = version.join(MANIFEST);
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let after_second_failure = snapshot();
+        static BLOB_SEEN: AtomicBool = AtomicBool::new(false);
+        extern "system" fn saw_blob(_: *const BlobInfo, _: *mut c_void) -> bool {
+            BLOB_SEEN.store(true, Ordering::Relaxed);
+            true
+        }
+        let broken_container = provider.container("Broken");
+        BLOB_SEEN.store(false, Ordering::Relaxed);
+        // S_OK with no blobs is the current behavior for an unreadable container, not a contract.
+        assert_eq!(
+            enumerate_blobs(
+                std::ptr::null(),
+                &broken_container,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Some(saw_blob),
+            ),
+            S_OK
+        );
+        assert!(!BLOB_SEEN.load(Ordering::Relaxed));
+        let reports = folder_reports(&broken);
+        assert_eq!(reports.len(), 2);
+        assert_ne!(reports[0], reports[1]);
+        BLOB_SEEN.store(false, Ordering::Relaxed);
+        assert_eq!(
+            enumerate_blobs(
+                std::ptr::null(),
+                &broken_container,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                Some(saw_blob),
+            ),
+            S_OK
+        );
+        assert!(!BLOB_SEEN.load(Ordering::Relaxed));
+        assert_eq!(folder_reports(&broken).len(), 2);
+        assert_eq!(containers(&provider.root), [("Good".into(), good.clone())]);
+        assert_eq!(folder_reports(&broken).len(), 2);
+
+        let update = Update {
+            name: "Broken".into(),
+            dir: broken.clone(),
+            display: Some("replacement".into()),
+            changes: vec![("blob".into(), Some(b"new data".to_vec()))],
+        };
+        assert_eq!(update.submit(), NO_ACCESS);
+        assert_eq!(snapshot(), after_second_failure);
+        assert_eq!(folder_reports(&broken).len(), 2);
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
