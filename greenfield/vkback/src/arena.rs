@@ -453,7 +453,7 @@ impl Ring {
 impl crate::VulkanBackend {
     /// Waits until the timeline passed serial `s`, submitting it first if it is not yet (an empty
     /// setup job); counted under `why` (rule 5). False when the GPU did not get there (lost, 5 s).
-    fn wait_fresh(&mut self, s: u64, why: &'static str) -> bool {
+    pub(crate) fn wait_fresh(&mut self, s: u64, why: &'static str) -> bool {
         let t0 = crate::tick::Tick::now();
         self.note(why, || format!("serial {s}"));
         if s > self.serial {
