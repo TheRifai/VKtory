@@ -63,7 +63,7 @@ jobs:
       - name: Clippy, PE side
         run: cargo xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Clippy, native crates of the root workspace
-        run: cargo clippy -p victory-shader -p victory-formats -p victory-core -p xtask --all-targets --locked -- -D warnings
+        run: cargo clippy -p victory-shader -p victory-formats -p victory-core -p victory-sites -p xtask --all-targets --locked -- -D warnings
       - name: Clippy, greenfield
         working-directory: greenfield
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
