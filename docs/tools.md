@@ -140,7 +140,7 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   <run>/shot.src` -> `<run>/shot-K.src.bin` + `.src.txt` of the next title frame (reader: <scratch>/pscale/offline.py).
   Lines: `grep -a '^vkback shot' <run>/vk.log` (`renderer U us; convert C ms vkback-shot, write W ms vkback-shotio`).
   At fixed times from world entry, without a second process: play.sh's `WORLD_AT` (`N:burst:<frames>`, `N:shot`,
-  `N:key:<line>`; see the top of tools/play.sh).
+  `N:key:<line>`, `N:texcheck`; see the top of tools/play.sh).
 - **How:** the same path as F9 marks. A ring of 2 host-cached readback buffers made with the swapchain; the copy of the
   shown swapchain image rides in the frame's own present submission, then a TRANSFER->HOST barrier; the next present that
   finds the blit's fence done hands it to `vkback-shot` (RGB in memory, buffer freed), `vkback-shotio` writes PPM/PNG.
@@ -389,6 +389,9 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `tools/proton-run.sh <dir>/victory_hle-*.exe` (and the `tests/*-*.exe` binaries) from there.
   Without `DISPLAY` and `WAYLAND_DISPLAY`, proton-run.sh runs Wine in `gamescope --backend headless` (Wine
   otherwise waits forever at its first window-system call) and passes the test exe's exit status through.
+  The headless window is 3840x2160 (`VKTORY_HEADLESS_SIZE=WxH` changes it). Before this change it was gamescope's own
+  default, 1280x720, which scaled every headless run's shots down; headless runs before and after the change are not
+  comparable.
 - **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under
   wine (it needs a real NTFS temp folder); 2026-12-01: 169 passed, that 1 failed, 2 ignored, the three
   integration tests pass.
@@ -528,15 +531,15 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `<run>/perf.leaf.txt` from perf.data, ~30 s for a 150 s run). victory.exe addresses are named from the PDB in the run
   dir (`FREC_PDB_DIR=<bin>` for older runs), the title's code as `[title +offset]`. Older runs without frec/sched/perf
   still get the lat-trace part; runs before boat30-2 have no own times (groups then count nested labels twice).
-- **schedsamp.py stops** (play.sh starts it with `HANG_SCHED=1`, or a runner script beside play.sh): on play.sh's `EXIT <rc>` line (a whole line of
-  log.txt, read on from a kept offset, so any amount written after it is fine); when its parent is gone (play.sh died
-  with no EXIT line: a note on stderr); while waiting for the title, after `SCHEDSAMP_FIND_S` seconds (default 900,
-  a finite number > 0; "giving up" on stderr, exit 1). Evidence check for a run: `<run>/sched.txt` not empty and
-  schedsamp's own output (`<run>/schedsamp.txt` when play.sh starts it) empty, and no schedsamp.py left after play.sh
-  returns. Whatever starts it must stay alive for the whole run: if the starter exits first, the sampler stops with
-  the parent-gone note.
-- **Load-hang catcher** (`HANG_CATCH=1` in play.sh's environment, default off; `tools/hangcatch.sh`, ruling
-  reviews/fable-gate1-point2-20261205.md): arms after 3 `victory_gpu::host` lines; fires once when no host line came
+- **schedsamp.py stops** (play.sh starts it with `HANG_SCHED=1`, or a runner script beside play.sh): on play.sh's
+  `EXIT <rc>` line (a whole line of log.txt, read on from a kept offset, so any amount written after it is fine); when its
+  parent is gone (play.sh died with no EXIT line: a note on stderr); while waiting for the title, after
+  `SCHEDSAMP_FIND_S` seconds (default 900, a finite number > 0; "giving up" on stderr, exit 1). Evidence check for a
+  run: `<run>/sched.txt` not empty and schedsamp's own output (`<run>/schedsamp.txt` when play.sh starts it) empty, and
+  no schedsamp.py left after play.sh returns. Whatever starts it must stay alive for the whole run: if the starter exits
+  first, the sampler stops with the parent-gone note.
+- **Load-hang catcher** (`HANG_CATCH=1` in play.sh's environment, default off; `tools/hangcatch.sh`; spec: the
+  header of that file): arms after 3 `victory_gpu::host` lines; fires once when no host line came
   for `HANG_CATCH_SECS` (12) s while log.txt still grows and has no EXIT line. It writes `<run>/hang/` (thread
   states twice 2 s apart, log tails, winedbg backtraces; `when.txt` ends with `HANG` once complete), then ends the
   run with `wineserver -k`. Its own lines: `<run>/hangcatch.txt`, ending "no hang seen" on a normal run. It disarms
