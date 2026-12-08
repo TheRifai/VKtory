@@ -27,6 +27,7 @@
 //! marks and the warm-up's list. Pipelines on that list are the warm-up's ([`Ahead::claim`]), also
 //! those created before it came. A key is built once a run: a second object with it waits for the
 //! first one's build and then leaves the line ([`Ahead::turn`]).
+//! "Key" here is [`mark_key`]: the pipeline's key without the depth bias numbers.
 //!
 //! The built mark: a pipeline let go is marked in the translations database (one per translator
 //! key) with this driver's id (`shaderdb::Write::Built`, `pipejob::driver_id`), and later runs read
@@ -383,6 +384,22 @@ enum Turn {
     Wait,
 }
 
+/// The key build-ahead goes by (the line, the marks): the pipeline's own key (`warm::key`, here
+/// `own`) with the three depth bias numbers taken as zero. They are static state in our Vulkan
+/// pipeline, but RADV leaves them out of what it hashes and compiles (`radv_graphics_pipeline_hash`,
+/// Mesa 26.3), so one build fills the driver's cache for every value. The title computes them at
+/// run time (shadow passes): with them in the key, a run with new values built thousands again.
+pub(crate) fn mark_key(info: &PipelineInfo, shaders: &[(String, String)], own: [u8; 16]) -> [u8; 16] {
+    let Some(g) = info.graphics.as_deref() else { return own };
+    if g.depth_bias == 0 && g.depth_bias_clamp.to_bits() == 0 && g.slope_scaled_bias.to_bits() == 0 {
+        return own;
+    }
+    let mut g = g.clone();
+    (g.depth_bias, g.depth_bias_clamp, g.slope_scaled_bias) = (0, 0.0, 0.0);
+    let plain = PipelineInfo { graphics: Some(Box::new(g)), ..info.clone() };
+    crate::warm::key(&plain, shaders).unwrap_or(own)
+}
+
 /// The renderer's build-ahead state (live, `VKB_BUILD_AHEAD=1`).
 pub struct Ahead {
     pub book: Arc<Book>,
@@ -694,7 +711,9 @@ impl crate::VulkanBackend {
                     }
                     continue;
                 };
-                self.warm_infos.insert(id, (k, info.clone()));
+                // The warm-up's tables go by the pipeline's own key, not the mark's ([`mark_key`]).
+                let own = crate::warm::key(&info, &self.cfg.shaders).unwrap_or(k);
+                self.warm_infos.insert(id, (own, info.clone()));
                 self.pipelines.insert(id, info);
                 self.warm_inserted.insert(id);
             }
@@ -1005,6 +1024,28 @@ mod tests {
         assert_eq!(a.released(2), Some([2; 16]), "a new mark");
         a.created(4, [2; 16], info());
         assert_eq!(a.released(4), None, "not queued: nothing to mark");
+    }
+
+    /// Pipelines that differ only in the depth bias numbers are one build; anything else is not,
+    /// and without bias the mark's key is the pipeline's own (marks written before stay good).
+    #[test]
+    fn depth_bias_numbers_are_left_out_of_the_marks_key() {
+        let state = frame::gfx::GraphicsState::parse(&[0u8; 328 + 4 + 44 + 52 + 4 + 56]).unwrap();
+        let shaders = vec![("pixel".to_string(), "aa".repeat(16))];
+        let with = |bias: i32, clamp: f32, slope: f32, cull: u32| {
+            let mut g = state.clone();
+            (g.depth_bias, g.depth_bias_clamp, g.slope_scaled_bias, g.cull_mode) = (bias, clamp, slope, cull);
+            let i = PipelineInfo { shaders: vec![("pixel".into(), 0)], graphics: Some(Box::new(g)), graphics_bad: false };
+            let own = crate::warm::key(&i, &shaders).unwrap();
+            (mark_key(&i, &shaders, own), own)
+        };
+        let (plain, own) = with(0, 0.0, 0.0, 1);
+        assert_eq!(plain, own);
+        let (a, a_own) = with(-4, 0.0015, 1.13, 1);
+        let (b, b_own) = with(-4, 0.00225, 2.08, 1);
+        assert_ne!(a_own, b_own);
+        assert_eq!((a, b), (plain, plain));
+        assert_ne!(with(-4, 0.0015, 1.13, 2).0, plain, "other state still counts");
     }
 
     fn on(hold: bool) -> Switches {

@@ -101,7 +101,7 @@ impl crate::VulkanBackend {
             self.warm_infos.insert(id, (k, info.clone()));
             self.warm.as_mut().unwrap().pending.push(id);
         } else if let Some(a) = self.ahead.as_mut() {
-            a.created(id, k, info.clone());
+            a.created(id, crate::premake::mark_key(info, &self.cfg.shaders, k), info.clone());
         }
     }
 
