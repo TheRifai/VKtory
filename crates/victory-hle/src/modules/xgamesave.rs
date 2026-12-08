@@ -399,8 +399,9 @@ fn commit(
 
 /// The containers under a provider's root, by exact name. Only hash-shaped
 /// `name~hash` folders whose readable manifests agree with their path are
-/// containers. A `name~hash.gone` folder is one [`delete`] set aside and is
-/// removed here. Any other folder is left as it is, unlisted and named once.
+/// containers; only these reach `current` and its unreadable-container report.
+/// A `name~hash.gone` folder is one [`delete`] set aside and is removed here.
+/// Any other folder is left as it is, unlisted and named once.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -498,7 +499,8 @@ impl Provider {
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
         // At start: removes the folders `delete` set aside, and names any folder
-        // that is not a container.
+        // that is not a container. `containers` validates the name shape and
+        // any readable manifest before `current` can clean or report the folder.
         containers(&root);
         Ok(Provider { root })
     }
@@ -1688,7 +1690,9 @@ mod tests {
         assert_eq!(containers(&provider.root), [("Slot".into(), real.clone())]);
         assert_eq!(snapshot(), before);
         let foreign_warning = "not a game save container of this build; left untouched";
-        assert_eq!(folder_reports(&foreign[1]), [foreign_warning]);
+        for path in &foreign {
+            assert_eq!(folder_reports(path), [foreign_warning]);
+        }
 
         let update = Update {
             name: "Slot".into(),
@@ -1698,7 +1702,9 @@ mod tests {
         };
         assert_eq!(update.submit(), S_OK);
         assert_eq!(snapshot(), before);
-        assert_eq!(folder_reports(&foreign[1]), [foreign_warning]);
+        for path in &foreign {
+            assert_eq!(folder_reports(path), [foreign_warning]);
+        }
     }
 
     /// An empty configuration id names none. As a folder name it would be
