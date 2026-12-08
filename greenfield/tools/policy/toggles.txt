@@ -200,7 +200,7 @@ VICTORY_HOST_PADS         debug    host gamepads: on or off (default on; gameinp
 VICTORY_IMAGE_WATCH       debug    image write watch list: name=hex[:1|2|4|8],... (image_watch.rs)
 VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
 VICTORY_KEYS              test     scripted key presses (gameinput/script.rs)
-VICTORY_KEYS_FILE         path     live key-press file (gameinput/script.rs)
+VICTORY_KEYS_FILE         path     live key-press and pad-line file (gameinput/script.rs)
 VICTORY_MAP_LEAN          ab       lean page mapping
 VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad

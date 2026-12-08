@@ -512,10 +512,12 @@ impl State {
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
-        // Each pad on its own: the scripted pad goes where the scripted keys go, host slot 0 when a
-        // pad is there, else the stand-in.
+        // Each pad on its own: the scripted pad goes to the first host pad present (slot 0 in
+        // the usual case), else the stand-in. Never dropped: with slot 0 empty and a pad in slot
+        // 1-3, the pad lines still reach a pad the title sees. (The scripted keys' pad buttons go
+        // to slot 0 only, as before; the keys themselves always reach the keyboard.)
         let any_pad = pads.iter().any(Option::is_some);
-        if let Some(first) = &mut pads[0] {
+        if let Some(first) = pads.iter_mut().flatten().next() {
             *first = merged(*first, scripted);
         }
         for (slot, pad) in pads.into_iter().enumerate() {
@@ -1550,6 +1552,25 @@ mod tests {
         hub.poll();
         let left = PadState { left_x: -0.5, ..Default::default() };
         assert_eq!(pad(current(hub, GAMEPAD_KIND, 0).unwrap()), left);
+    }
+
+    #[test]
+    fn the_scripted_pad_is_never_dropped_when_slot_0_is_empty() {
+        // Each pad on its own, slot 0 empty, a pad in slot 2: the scripted pad goes to slot 2
+        // (the first pad present), and no stand-in appears.
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[2] = Some(PadState { right_x: 0.25, ..Default::default() });
+        host.lock().unwrap().scripted = PadState { left_y: 1.0, ..Default::default() };
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, 2).unwrap());
+        assert_eq!((p.left_y, p.right_x), (1.0, 0.25));
+        assert!(current(hub, GAMEPAD_KIND, 0).is_none());
+        assert!(current(hub, GAMEPAD_KIND, FALLBACK).is_none());
+        // A pad arriving in slot 1 takes it over: still one pad gets it, the first present.
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 1).unwrap()).left_y, 1.0);
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 2).unwrap()).left_y, 0.0);
     }
 
     #[test]

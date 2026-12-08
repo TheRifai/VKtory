@@ -91,7 +91,8 @@
     then the 0.2 s gap; without it the line takes no time and no gap and the values stay.
   - `pad release`: the scripted pad back to zero.
   - The scripted pad merges into the pad the title sees: the one pad (default), or with `VICTORY_ONE_PAD=0`
-    host slot 0 when a pad is there, else the stand-in. log.txt: `VICTORY_KEYS_FILE: key pressed`, `pad
+    the first host pad present (slot 0 in the usual case; never dropped when slot 0 is
+    empty), else the stand-in. log.txt: `VICTORY_KEYS_FILE: key pressed`, `pad
     applied`, `pad fields restored`; a refused line `not a key` or `bad pad line` (never applied in part).
 - Run-folder template: `inner.sh` from a recent live run, for example
   `<tmp>/live-play/inner.sh` (env switches, Proton prefix

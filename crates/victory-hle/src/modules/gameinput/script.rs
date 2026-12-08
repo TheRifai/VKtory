@@ -1,6 +1,7 @@
 //! Scripted input for unattended runs, diagnostics builds only (moved out of gameinput.rs
-//! unchanged, 2026-12-08, so new scripted input has room under the file-size rule and its
-//! tests run on every platform):
+//! unchanged, 2026-12-08, so new scripted input has room under the file-size rule). Its tests
+//! build for Windows only (victory-hle needs `windows_sys`) and run under Proton wine, not in
+//! CI (docs/learnings/save.md, "Testing victory-hle"):
 //! - `VICTORY_KEYS=<seconds>:<key>,...`: keys held at set times after input starts;
 //! - `VICTORY_KEYS_FILE=<path>`: live keys, one a line appended to the file, and pad lines
 //!   (`pad set <fields> [for <s>]`, `pad release`) that set a scripted pad, run in file order
@@ -576,6 +577,22 @@ mod tests {
         let (key, pad) = q.step(ms(t, 600));
         assert_eq!((key, pad.left_y), (Some(0x0D), 1.0));
         assert_eq!(q.step(ms(t, 2000)).1.left_y, 1.0, "an untimed line stays");
+    }
+
+    #[test]
+    fn a_key_waits_behind_a_held_pad_line() {
+        let t = Instant::now();
+        let mut q = queue(&["pad set ly=1 for 1", "W 0.5"]);
+        let up = PadState {
+            left_y: 1.0,
+            ..PadState::default()
+        };
+        assert_eq!(q.step(t), (None, up));
+        assert_eq!(q.step(ms(t, 999)).0, None, "held: the key waits");
+        let rest = (None, PadState::default());
+        assert_eq!(q.step(ms(t, 1000)), rest, "restored, then the gap");
+        assert_eq!(q.step(ms(t, 1199)).0, None);
+        assert_eq!(q.step(ms(t, 1200)).0, Some(b'W'));
     }
 
     #[test]
