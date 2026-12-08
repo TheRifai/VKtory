@@ -226,8 +226,8 @@ fn version_entries(dir: &Path) -> std::io::Result<Vec<VersionEntry>> {
         .collect())
 }
 
-/// Reads names from committed manifests without calling `current`, which can
-/// remove `.new` folders and superseded versions before the path is validated.
+/// Version directory numbers, newest first. Shared by name validation and
+/// `current`.
 fn committed_versions(entries: &[VersionEntry]) -> Vec<u64> {
     let mut versions: Vec<_> = entries
         .iter()
@@ -237,6 +237,8 @@ fn committed_versions(entries: &[VersionEntry]) -> Vec<u64> {
     versions
 }
 
+/// Reads names from committed manifests without calling `current`, which can
+/// remove `.new` folders and superseded versions before the path is validated.
 fn readable_container_names(dir: &Path, entries: &[VersionEntry]) -> Vec<String> {
     committed_versions(entries)
         .into_iter()
