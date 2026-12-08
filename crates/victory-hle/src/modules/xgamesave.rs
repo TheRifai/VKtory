@@ -448,6 +448,9 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if !path.is_dir() {
             continue;
         }
+        // No conversion from the older layout: no build wrote it, and such a folder cannot be
+        // distinguished from user data (#78, rule 33). The same holds for tilde folders that fail
+        // the shape or manifest-name check; leave them untouched and unlisted.
         if let Some(base) = file.strip_suffix(".gone") {
             if !container_folder_shape(base) {
                 warn_foreign_folder_once(&path, None);
@@ -466,8 +469,6 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             }
         } else {
             if !container_folder_shape(&file) {
-                // No conversion from the older layout: no build wrote it, and such a folder
-                // cannot be distinguished from user data (#78, rule 33). Leave it untouched.
                 warn_foreign_folder_once(&path, None);
             } else {
                 match version_entries(&path) {
