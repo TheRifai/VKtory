@@ -21,9 +21,10 @@
 //! `VkPipelineCache` (RADV's own device and disk caches keep the result; our cache file only
 //! grows). Up to [`MENU_BUDGET`] of renderer time a present while a frame has under [`MENU_DRAWS`]
 //! draws (menu, loading screens), [`WORLD_BUDGET`] in the world. Entries whose shaders are still
-//! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present. A try
-//! counts towards [`PARK_TRIES`] only while no translation job has ended lately: on the first run
-//! after an update thousands of shaders are queued and the last waits many minutes for its turn.
+//! translating are parked for [`PARK_FRAMES`] presents, not tried again at every present, and then
+//! join the back of the line. One is given up only when it has waited [`WAIT_LIMIT`] with no
+//! translation job ending: on the first run after an update thousands of shaders are queued and the
+//! last waits many minutes for its turn.
 //!
 //! Nothing starts, and the hold does not step, until the store's start read is in: it brings the
 //! marks and the warm-up's list. Pipelines on that list are the warm-up's ([`Ahead::claim`]), also
@@ -59,10 +60,13 @@ pub const MENU_DRAWS: u64 = 1000;
 /// Renderer time a present for starting builds: at the menu and loading screens, and in the world.
 pub const MENU_BUDGET: Duration = Duration::from_millis(25);
 pub const WORLD_BUDGET: Duration = Duration::from_millis(1);
-/// Presents a parked entry (shaders still translating) waits before it is tried again, and the
-/// tries in a row without any translation job ending before it is given up.
+/// Presents a parked entry (shaders still translating) waits before it is tried again.
 pub const PARK_FRAMES: u64 = 30;
-pub const PARK_TRIES: u16 = 40;
+/// An entry that has waited this long with no translation job ending is given up. Longer than
+/// `pipewait::STUCK`: a pool thread takes its next job as it ends one, so after that long without
+/// an end every busy thread is stuck, or the pool is idle and nothing the entry needs is coming.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(crate::pipewait::STUCK.as_secs() + 30);
+const _: () = assert!(WAIT_LIMIT.as_secs() > crate::pipewait::STUCK.as_secs());
 /// The hold ends this long after the last build ahead and the last draw's job are done
 /// (takeone `HOLD_EMPTY`).
 pub const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -263,7 +267,7 @@ pub fn released(r: &Result<vk::Pipeline, String>) -> bool {
 /// Why an entry was given up ("not startable").
 #[derive(Debug, Clone, PartialEq)]
 enum GiveUp {
-    /// Still being made after [`PARK_TRIES`] tries with no translation job ending.
+    /// Still being made after [`WAIT_LIMIT`] with no translation job ending.
     Waited,
     /// Its translation job runs past `pipewait::STUCK`.
     Stuck,
@@ -439,10 +443,10 @@ pub(crate) fn mark_key(info: &PipelineInfo, shaders: &[(String, String)], own: [
 /// The renderer's build-ahead state (live, `VKB_BUILD_AHEAD=1`).
 pub struct Ahead {
     pub book: Arc<Book>,
-    /// Objects to start, with how often each was parked.
-    todo: VecDeque<(u64, u16)>,
-    /// Shaders still translating: (object, tries, present to try again at).
-    parked: Vec<(u64, u16, u64)>,
+    /// Objects to start, with since when each has been waiting (`None`: never parked for it).
+    todo: VecDeque<(u64, Option<Instant>)>,
+    /// Shaders still translating: (object, waiting since, present to try again at).
+    parked: Vec<(u64, Option<Instant>, u64)>,
     keys: FxMap<u64, [u8; 16]>,
     /// What the title created, until the build is started (the backend's object is made at the
     /// first use: the start puts it in as the warm-up does, `warm_inserted`).
@@ -459,9 +463,9 @@ pub struct Ahead {
     pub skipped: u64,
     /// `skipped` by cause.
     why: GivenUp,
-    /// `xlate::ENDED` as last read, and the present at which it was last seen to have moved.
+    /// `xlate::ENDED` as last read, and when it was last seen to have moved.
     ended: u64,
-    moved: Option<u64>,
+    moved: Option<Instant>,
     /// Left to someone else: a draw or the warm-up had the object (made, being made or failed)
     /// by the time its turn came. Done, as far as the counts go.
     taken: u64,
@@ -615,27 +619,27 @@ impl Ahead {
         }
     }
 
-    /// At present `frame`: `ended` translation jobs have ended since the start.
-    fn jobs_ended(&mut self, ended: u64, frame: u64) {
+    /// At `now`: `ended` translation jobs have ended since the start.
+    fn jobs_ended(&mut self, ended: u64, now: Instant) {
         if ended != self.ended {
             self.ended = ended;
-            self.moved = Some(frame);
+            self.moved = Some(now);
         }
     }
 
-    /// The start of `id` at present `frame`, its `tries`th, gave `no`: the parked entry to try
-    /// again, or `None` when it is given up (counted).
-    fn not_made(&mut self, id: u64, tries: u16, frame: u64, no: NotMade) -> Option<(u64, u16, u64)> {
+    /// The start of `id`, waiting since `since` if parked before, gave `no` at `now`, present
+    /// `frame`: the parked entry to try again, or `None` when it is given up (counted). The wait
+    /// counts from the later of `since` and the last job's end: neither how often the entry was
+    /// tried nor a quiet spell before it began to wait counts against it.
+    fn not_made(&mut self, id: u64, since: Option<Instant>, now: Instant, frame: u64, no: NotMade) -> Option<(u64, Option<Instant>, u64)> {
         let why = match no {
             NotMade::Failed(e) => GiveUp::Failed(e),
             NotMade::Being(Being::Stuck) => GiveUp::Stuck,
             NotMade::Being(_) => {
-                // A job ended since this entry was last tried: its own may be further back.
-                if self.moved.is_some_and(|m| frame.saturating_sub(m) <= PARK_FRAMES) {
-                    return Some((id, 0, frame + PARK_FRAMES));
-                }
-                if tries < PARK_TRIES {
-                    return Some((id, tries + 1, frame + PARK_FRAMES));
+                let since = since.unwrap_or(now);
+                let from = self.moved.map_or(since, |m| m.max(since));
+                if now.saturating_duration_since(from) < WAIT_LIMIT {
+                    return Some((id, Some(since), frame + PARK_FRAMES));
                 }
                 GiveUp::Waited
             }
@@ -679,7 +683,7 @@ impl Ahead {
         }
         self.keys.insert(id, key);
         self.infos.insert(id, info);
-        self.todo.push_back((id, 0));
+        self.todo.push_back((id, None));
         self.listed += 1;
     }
 
@@ -736,13 +740,14 @@ impl Ahead {
         self.built.insert(k).then_some(k)
     }
 
-    /// Parked entries whose present has come go back in line (front).
+    /// Parked entries whose present has come go to the back of the line: in front they would keep
+    /// new ones from their turn once there are more than a budget's worth of them.
     fn unpark(&mut self, frame: u64) {
         let mut i = 0;
         while i < self.parked.len() {
             if self.parked[i].2 <= frame {
-                let (id, tries, _) = self.parked.swap_remove(i);
-                self.todo.push_front((id, tries));
+                let (id, since, _) = self.parked.swap_remove(i);
+                self.todo.push_back((id, since));
             } else {
                 i += 1;
             }
@@ -774,7 +779,7 @@ impl Ahead {
         );
         if self.skipped > 0 {
             let w = &self.why;
-            line += &format!("; not startable by cause: {} waited with no translation done, {} stuck translation, {} failed, {} lost", w.waited, w.stuck, w.failed, w.lost);
+            line += &format!("; not startable by cause: {} waited {} s with no translation job ending, {} stuck translation, {} failed, {} lost", w.waited, WAIT_LIMIT.as_secs(), w.stuck, w.failed, w.lost);
             if let Some(e) = &w.first {
                 line += &format!(" (first: {e})");
             }
@@ -796,15 +801,16 @@ impl crate::VulkanBackend {
         if !a.may_start() {
             return false;
         }
-        a.jobs_ended(crate::xlate::ENDED.load(Relaxed), self.frame_no);
+        let now = Instant::now();
+        a.jobs_ended(crate::xlate::ENDED.load(Relaxed), now);
         a.unpark(self.frame_no);
         let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
         let mut todo = std::mem::take(&mut a.todo);
         let mut parked = vec![];
         let began = crate::tick::Tick::now();
-        while let Some((id, tries)) = todo.pop_front() {
+        while let Some((id, since)) = todo.pop_front() {
             if began.elapsed() > budget {
-                todo.push_front((id, tries));
+                todo.push_front((id, since));
                 break;
             }
             let Some(a) = self.ahead.as_mut() else { break };
@@ -820,7 +826,7 @@ impl crate::VulkanBackend {
                     continue;
                 }
                 Turn::Wait => {
-                    parked.push((id, tries, self.frame_no + PARK_FRAMES));
+                    parked.push((id, since, self.frame_no + PARK_FRAMES));
                     continue;
                 }
             }
@@ -844,7 +850,7 @@ impl crate::VulkanBackend {
             let Some(a) = self.ahead.as_mut() else { break };
             match made {
                 Ok(()) => a.sent(id),
-                Err(no) => parked.extend(a.not_made(id, tries, self.frame_no, no)),
+                Err(no) => parked.extend(a.not_made(id, since, now, self.frame_no, no)),
             }
         }
         let urgent = self.workers.as_ref().map_or(0, |w| w.queued().0);
@@ -1114,7 +1120,7 @@ mod tests {
         let mut a = Ahead::new(parse(Some("1"), None, None).unwrap());
         a.created(1, [1; 16], info());
         a.created(2, [2; 16], info());
-        a.parked.push((3, 1, 40));
+        a.parked.push((3, None, 40));
         a.keys.insert(3, [3; 16]);
         assert_eq!(a.left(), 3);
         a.released(1);
@@ -1122,13 +1128,14 @@ mod tests {
         assert_eq!((a.skipped_built, a.listed), (1, 2));
         a.gone(2);
         a.gone(3);
-        assert_eq!(a.todo, [(1, 0)]);
+        assert_eq!(a.todo, [(1, None)]);
         assert!(a.parked.is_empty());
-        a.parked.push((5, 2, 40));
+        let since = Some(Instant::now());
+        a.parked.push((5, since, 40));
         a.unpark(39);
         assert_eq!(a.todo.len(), 1);
         a.unpark(40);
-        assert_eq!(a.todo.front(), Some(&(5, 2)), "a parked entry goes back in front");
+        assert_eq!(a.todo, [(1, None), (5, since)], "an unparked entry waits behind those in line");
     }
 
     /// Keys earlier runs marked leave the line when the start read brings them, and are not
@@ -1139,7 +1146,7 @@ mod tests {
         a.created(1, [1; 16], info());
         a.created(2, [2; 16], info());
         assert_eq!(a.loaded(vec![[1; 16], [9; 16]]), 2);
-        assert_eq!(a.todo, [(2, 0)]);
+        assert_eq!(a.todo, [(2, None)]);
         assert_eq!((a.listed, a.skipped_built), (1, 1));
         a.created(3, [9; 16], info());
         assert_eq!((a.listed, a.skipped_built), (1, 2));
@@ -1218,10 +1225,10 @@ mod tests {
     fn late_marks_take_parked_entries_out_too() {
         let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
         let first = a.todo.pop_front().unwrap();
-        a.parked.push((first.0, 1, 30));
+        a.parked.push((first.0, None, 30));
         a.loaded(vec![[1; 16], [2; 16]]);
         assert!(a.parked.is_empty());
-        assert_eq!(a.todo, [(3, 0)]);
+        assert_eq!(a.todo, [(3, None)]);
         assert_eq!((a.listed, a.skipped_built, a.left()), (1, 2, 1));
         assert_eq!((a.keys.len(), a.infos.len()), (1, 1), "nothing kept of what left");
     }
@@ -1252,11 +1259,11 @@ mod tests {
     #[test]
     fn the_warm_ups_pipelines_leave_the_line_and_the_total() {
         let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
-        a.parked.push((4, 1, 30));
+        a.parked.push((4, None, 30));
         a.keys.insert(4, [4; 16]);
         a.listed += 1;
         a.claim(&[2, 4, 9]);
-        assert_eq!(a.todo, [(1, 0), (3, 0)]);
+        assert_eq!(a.todo, [(1, None), (3, None)]);
         assert!(a.parked.is_empty() && !a.keys.contains_key(&2) && !a.infos.contains_key(&2));
         assert_eq!((a.listed, a.claimed), (2, 2));
         assert!(a.report().contains("2 claimed by the warm-up"), "{}", a.report());
@@ -1300,7 +1307,7 @@ mod tests {
     fn released_before_the_start_leaves_the_total() {
         let mut a = queued(&[(1, 1), (2, 2)]);
         let first = a.todo.pop_front().unwrap();
-        a.parked.push((first.0, 1, 30));
+        a.parked.push((first.0, None, 30));
         a.gone(1);
         a.gone(2);
         assert_eq!((a.listed, a.left()), (0, 0));
@@ -1322,41 +1329,71 @@ mod tests {
         assert!(a.report().contains("1 not startable") && a.report().contains("3 taken by draws or the warm-up"), "{}", a.report());
     }
 
-    /// Translating entries are not given up while translation jobs go on ending, however long.
+    fn being() -> NotMade {
+        NotMade::Being(Being::Translating)
+    }
+
+    /// Translating entries are kept for any length of time while jobs end now and then, however
+    /// late and irregular the retries.
     #[test]
-    fn waiting_while_translations_progress_costs_no_try() {
+    fn waiting_while_translations_progress_is_not_given_up() {
         let mut a = queued(&[(1, 1)]);
-        let no = || NotMade::Being(Being::Translating);
-        let (mut tries, mut frame) = (0, 100);
-        for ended in 1..=3 * u64::from(PARK_TRIES) {
-            a.jobs_ended(ended, frame);
-            let p = a.not_made(1, tries, frame, no()).expect("parked");
-            assert_eq!((p.1, p.2), (0, frame + PARK_FRAMES));
-            (tries, frame) = (p.1, p.2);
+        let (t0, nearly) = (Instant::now(), WAIT_LIMIT - Duration::from_secs(1));
+        let (mut since, mut now, mut ended) = (None, t0, 0);
+        for step in 0..100u64 {
+            ended += 1;
+            a.jobs_ended(ended, now);
+            // The next retry comes almost a whole limit after that end.
+            now += if step % 2 == 0 { nearly } else { Duration::from_millis(40) };
+            let p = a.not_made(1, since, now, step, being()).expect("parked");
+            assert_eq!((p.1, p.2), (Some(since.unwrap_or(now)), step + PARK_FRAMES));
+            since = p.1;
         }
-        // No job ends any more: past the window after the last one, PARK_TRIES tries count,
-        // and the next gives up.
-        frame += 1;
-        for want in 1..=PARK_TRIES {
-            a.jobs_ended(a.ended, frame);
-            tries = a.not_made(1, tries, frame, NotMade::Being(Being::RectStage)).expect("parked").1;
-            assert_eq!(tries, want);
-            frame += PARK_FRAMES;
+        assert!(now - t0 > 20 * WAIT_LIMIT);
+        assert_eq!(a.skipped, 0);
+    }
+
+    /// With no job ending an entry is kept until the limit and given up at it, retried twice or
+    /// two thousand times.
+    #[test]
+    fn given_up_at_the_limit_however_often_tried() {
+        for tries in [1u32, 2000] {
+            let mut a = queued(&[(1, 1)]);
+            let t0 = Instant::now();
+            let since = a.not_made(1, None, t0, 0, being()).expect("parked").1;
+            let last = WAIT_LIMIT - Duration::from_secs(1);
+            for n in 1..=tries {
+                assert!(a.not_made(1, since, t0 + last * n / tries, 0, NotMade::Being(Being::RectStage)).is_some());
+            }
+            assert_eq!(a.not_made(1, since, t0 + WAIT_LIMIT, 0, being()), None);
+            assert_eq!((a.skipped, a.why.waited), (1, 1));
         }
-        assert_eq!(a.not_made(1, tries, frame, no()), None);
-        assert_eq!((a.skipped, a.why.waited), (1, 1));
+    }
+
+    /// A quiet spell from before an entry began to wait does not count against it.
+    #[test]
+    fn an_older_quiet_spell_does_not_count() {
+        let mut a = queued(&[(1, 1)]);
+        let t0 = Instant::now();
+        a.jobs_ended(1, t0);
+        let later = t0 + Duration::from_secs(600);
+        a.jobs_ended(1, later);
+        let since = a.not_made(1, None, later, 0, being()).expect("kept at its first try").1;
+        assert!(a.not_made(1, since, later + WAIT_LIMIT - Duration::from_secs(1), 0, being()).is_some());
+        assert_eq!(a.not_made(1, since, later + WAIT_LIMIT, 0, being()), None);
     }
 
     /// A stuck or failed translation ends the entry at once, progress or not, and says why.
     #[test]
     fn a_give_up_says_why() {
         let mut a = queued(&[(1, 1), (2, 2), (3, 3)]);
-        a.jobs_ended(1, 10);
-        assert_eq!(a.not_made(1, 0, 10, NotMade::Being(Being::Stuck)), None);
-        assert_eq!(a.not_made(2, 0, 10, NotMade::Failed("no such stage".into())), None);
-        assert_eq!(a.not_made(3, 0, 10, NotMade::Failed("later".into())), None);
+        let now = Instant::now();
+        a.jobs_ended(1, now);
+        assert_eq!(a.not_made(1, None, now, 0, NotMade::Being(Being::Stuck)), None);
+        assert_eq!(a.not_made(2, None, now, 0, NotMade::Failed("no such stage".into())), None);
+        assert_eq!(a.not_made(3, None, now, 0, NotMade::Failed("later".into())), None);
         let r = a.report();
         assert!(r.contains("3 not startable"), "{r}");
-        assert!(r.contains("0 waited with no translation done, 1 stuck translation, 2 failed, 0 lost (first: no such stage)"), "{r}");
+        assert!(r.contains("0 waited 90 s with no translation job ending, 1 stuck translation, 2 failed, 0 lost (first: no such stage)"), "{r}");
     }
 }
