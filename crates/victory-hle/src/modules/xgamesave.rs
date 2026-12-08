@@ -252,7 +252,7 @@ fn mismatched_container_name(
     gone: bool,
 ) -> Option<String> {
     readable_container_names(dir, entries).into_iter().find(|name| {
-        let expected = container_dir(root, &name);
+        let expected = container_dir(root, name);
         let expected = if gone { expected.with_extension("gone") } else { expected };
         expected != dir
     })
