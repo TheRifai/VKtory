@@ -199,8 +199,8 @@ VICTORY_EFFICIENCY_MODE   option   1 = leave Windows efficiency mode to the syst
 VICTORY_HOST_PADS         debug    host gamepads: on or off (default on; gameinput.rs)
 VICTORY_IMAGE_WATCH       debug    image write watch list: name=hex[:1|2|4|8],... (image_watch.rs)
 VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
-VICTORY_KEYS              test     scripted key presses (gameinput.rs)
-VICTORY_KEYS_FILE         path     live key-press file (gameinput.rs)
+VICTORY_KEYS              test     scripted key presses (gameinput/script.rs)
+VICTORY_KEYS_FILE         path     live key-press file (gameinput/script.rs)
 VICTORY_MAP_LEAN          ab       lean page mapping
 VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad

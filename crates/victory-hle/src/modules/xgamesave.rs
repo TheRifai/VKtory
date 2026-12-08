@@ -186,6 +186,83 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// A candidate versioned container's leaf is a safe-name prefix and exactly
+/// sixteen lowercase hex digits after its separator. It is only a shape check;
+/// manifests still have to agree with the hash before a readable folder is used.
+fn container_folder_shape(file: &str) -> bool {
+    let Some((readable, hash)) = file.rsplit_once('~') else {
+        return false;
+    };
+    !readable.is_empty()
+        && readable.len() <= READABLE
+        && readable
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'%'))
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+struct VersionEntry {
+    path: PathBuf,
+    name: String,
+    number: Option<u64>,
+    is_dir: bool,
+}
+
+/// Reads version names, numbers and directory types without cleaning them.
+/// Validation and `current` share this inventory so neither scans twice.
+fn version_entries(dir: &Path) -> std::io::Result<Vec<VersionEntry>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            VersionEntry {
+                path: entry.path(),
+                number: version_number(&name),
+                is_dir: entry.file_type().is_ok_and(|ty| ty.is_dir()),
+                name,
+            }
+        })
+        .collect())
+}
+
+/// Version directory numbers, newest first. Shared by name validation and
+/// `current`.
+fn committed_versions(entries: &[VersionEntry]) -> Vec<u64> {
+    let mut versions: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.number.filter(|_| entry.is_dir))
+        .collect();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions
+}
+
+/// Reads names from committed manifests without calling `current`, which can
+/// remove `.new` folders and superseded versions before the path is validated.
+fn readable_container_names(dir: &Path, entries: &[VersionEntry]) -> Vec<String> {
+    committed_versions(entries)
+        .into_iter()
+        .filter_map(|number| load(&dir.join(format!("v{number}"))).ok().flatten())
+        .map(|(name, _, _)| name)
+        .collect()
+}
+
+/// A name-readable folder must be exactly the path produced for every name in
+/// its readable manifests. If no name can be read, the strict shape check is
+/// the available evidence and the normal container scan may handle it.
+fn mismatched_container_name(
+    root: &Path,
+    dir: &Path,
+    entries: &[VersionEntry],
+    gone: bool,
+) -> Option<String> {
+    readable_container_names(dir, entries).into_iter().find(|name| {
+        let expected = container_dir(root, name);
+        let expected = if gone { expected.with_extension("gone") } else { expected };
+        expected != dir
+    })
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
@@ -207,21 +284,22 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
 /// taken nor removed, and never costs the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
-    let mut committed = Vec::new();
+    current_with_entries(dir, version_entries(dir)?)
+}
+
+fn current_with_entries(
+    dir: &Path,
+    entries: Vec<VersionEntry>,
+) -> std::io::Result<Option<Version>> {
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let file = entry.file_name();
-        let file = file.to_string_lossy();
-        if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = version_number(&file) {
+    for entry in &entries {
+        if entry.name.ends_with(".new") {
+            std::fs::remove_dir_all(&entry.path)?;
+        } else if let Some(n) = entry.number {
             highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                committed.push(n);
-            }
         }
     }
-    committed.sort_unstable_by(|a, b| b.cmp(a));
+    let committed = committed_versions(&entries);
     if committed.is_empty() {
         return Ok(None);
     }
@@ -299,6 +377,16 @@ fn report_unreadable_versioned_container(path: &Path, error: &std::io::Error, co
     });
 }
 
+fn warn_foreign_folder_once(path: &Path, mismatched_name: Option<&str>) {
+    let message = mismatched_name.map_or_else(
+        || "not a game save container of this build; left untouched".to_owned(),
+        |name| format!("manifest names container {name:?}, not this folder; left untouched"),
+    );
+    report_folder_once(path, message.clone(), || {
+        tracing::warn!(folder = %path.display(), "{message}");
+    });
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -348,10 +436,11 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name. An unreadable `name~hash` folder is
-/// reported once while its error text stays the same and is not listed. Only `name~hash`
-/// folders are containers. A `name~hash.gone` folder is one [`delete`] set
-/// aside and is removed here. Any other folder is left as it is, unlisted.
+/// The containers under a provider's root, by exact name. Only hash-shaped
+/// `name~hash` folders whose readable manifests agree with their path are
+/// containers; only these reach `current` and its unreadable-container report.
+/// A `name~hash.gone` folder is one [`delete`] set aside and is removed here.
+/// Any other folder is left as it is, unlisted and named once.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -360,26 +449,57 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if !path.is_dir() {
             continue;
         }
-        if file.ends_with(".gone") && file.contains('~') {
-            let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            match current(&path) {
-                Ok(Some(v)) => out.push((v.name, path)),
-                Ok(None) => {}
-                Err(e) => {
-                    report_unreadable_versioned_container(&path, &e, "while listing containers")
+        // No conversion from the older layout: no build wrote it, and such a folder cannot be
+        // distinguished from user data (#78, rule 33). The same holds for tilde folders that fail
+        // the shape or manifest-name check; leave them untouched and unlisted.
+        if let Some(base) = file.strip_suffix(".gone") {
+            if !container_folder_shape(base) {
+                warn_foreign_folder_once(&path, None);
+                continue;
+            }
+            match version_entries(&path) {
+                Ok(entries) => {
+                    let mismatch = mismatched_container_name(root, &path, &entries, true);
+                    if mismatch.is_none() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        warn_foreign_folder_once(&path, mismatch.as_deref());
+                    }
+                }
+                Err(e) => report_unreadable_versioned_container(
+                    &path,
+                    &e,
+                    "while checking set-aside container",
+                ),
+            }
+            continue;
+        }
+        if !container_folder_shape(&file) {
+            warn_foreign_folder_once(&path, None);
+            continue;
+        }
+        match version_entries(&path) {
+            Ok(entries) => {
+                let mismatch = mismatched_container_name(root, &path, &entries, false);
+                if let Some(name) = mismatch {
+                    warn_foreign_folder_once(&path, Some(&name));
+                } else {
+                    match current_with_entries(&path, entries) {
+                        Ok(Some(v)) => out.push((v.name, path)),
+                        Ok(None) => {}
+                        Err(e) => report_unreadable_versioned_container(
+                            &path,
+                            &e,
+                            "while listing containers",
+                        ),
+                    }
                 }
             }
-        } else {
-            // Not a container of this build. There is no conversion from an older
-            // layout on purpose (#78, rule 33): no build wrote one, and a folder of
-            // that shape cannot be told from one a user made, which a conversion
-            // would delete. So it is left untouched and not listed.
-            // This runs on every listing, quota count and save.
-            let message = "not a game save container of this build; left untouched";
-            report_folder_once(&path, message.into(), || {
-                tracing::warn!(folder = %path.display(), "{message}");
-            });
+            Err(e) => report_unreadable_versioned_container(
+                &path,
+                &e,
+                "while listing containers",
+            ),
         }
     }
     out.sort();
@@ -446,7 +566,8 @@ impl Provider {
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
         // At start: removes the folders `delete` set aside, and names any folder
-        // that is not a container.
+        // that is not a container. `containers` validates the name shape and
+        // any readable manifest before `current` can clean or report the folder.
         containers(&root);
         Ok(Provider { root })
     }
@@ -1574,6 +1695,225 @@ mod tests {
         let added: Vec<_> = entries(&root).into_iter().filter(|e| !root_entries.contains(e)).collect();
         assert_eq!(added, [c.dir.file_name().unwrap().to_owned()], "exactly the new container's folder");
         assert_eq!(entries(&root).len(), root_entries.len() + 1);
+    }
+
+    #[test]
+    fn foreign_tilde_folders_and_wrong_hashes_are_left_untouched() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let real = container_dir(&root, "Slot");
+        commit(&real, 1, "Slot", "real", &[("blob", Source::Data(b"real save"))]).unwrap();
+        let old_gone = container_dir(&root, "Old").with_extension("gone");
+        let old_version = old_gone.join("v1");
+        std::fs::create_dir_all(&old_version).unwrap();
+        std::fs::write(old_version.join(MANIFEST), manifest("Old", "set aside", &["blob"])).unwrap();
+        std::fs::write(old_version.join("0"), b"canonical set-aside save").unwrap();
+
+        let player = container_dir(&root, "Player");
+        let player_copy = player.with_file_name(format!(
+            "{} - Copy",
+            player.file_name().unwrap().to_string_lossy()
+        ));
+        let foreign = [
+            (player_copy, "Player", true),
+            (root.join("saves~2026"), "saves", false),
+            (root.join("saves~2026.gone"), "saves", true),
+            (root.join("Slot~0000000000000000"), "Slot", true),
+            (root.join("Slot~0000000000000000.gone"), "Slot", true),
+            (root.join("saves~2027.gone"), "saves", false),
+            (container_dir(&root, "First"), "First", true),
+        ];
+        for (dir, name, has_manifest) in &foreign {
+            for number in [1, 2] {
+                let version = dir.join(format!("v{number}"));
+                std::fs::create_dir_all(&version).unwrap();
+                if *has_manifest {
+                    std::fs::write(
+                        version.join(MANIFEST),
+                        manifest(name, "foreign", &["blob"]),
+                    )
+                    .unwrap();
+                }
+                std::fs::write(version.join("0"), format!("{name} version {number}").into_bytes()).unwrap();
+            }
+            let unfinished = dir.join("v3.new");
+            std::fs::create_dir_all(&unfinished).unwrap();
+            if *has_manifest {
+                std::fs::write(unfinished.join("manifest"), b"unfinished manifest").unwrap();
+            }
+            std::fs::write(unfinished.join("0"), b"unfinished blob").unwrap();
+        }
+        let mixed_versions = &foreign[6].0;
+        std::fs::write(
+            mixed_versions.join("v2").join(MANIFEST),
+            manifest("Other", "foreign newest version", &["blob"]),
+        )
+        .unwrap();
+
+        let snapshot = || {
+            let mut files = Vec::new();
+            for (dir, _, _) in &foreign {
+                if !dir.exists() {
+                    continue;
+                }
+                let mut stack = vec![dir.clone()];
+                while let Some(current) = stack.pop() {
+                    for entry in std::fs::read_dir(current).unwrap().flatten() {
+                        if entry.file_type().unwrap().is_dir() {
+                            stack.push(entry.path());
+                        } else {
+                            files.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+                        }
+                    }
+                }
+            }
+            files.sort();
+            files
+        };
+        let before = snapshot();
+
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert!(!old_gone.exists(), "canonical set-aside folder was not removed");
+        assert_eq!(snapshot(), before);
+        assert_eq!(containers(&provider.root), [("Slot".into(), real.clone())]);
+        assert_eq!(snapshot(), before);
+        let foreign_warning = "not a game save container of this build; left untouched";
+        for (path, _, _) in &foreign {
+            let reports = folder_reports(path);
+            assert_eq!(reports.len(), 1);
+            if path == mixed_versions {
+                assert!(reports[0].contains("manifest names container \"Other\""));
+            } else if path == &foreign[3].0 || path == &foreign[4].0 {
+                assert!(reports[0].contains("manifest names container \"Slot\""));
+            } else {
+                assert_eq!(reports, [foreign_warning]);
+            }
+        }
+
+        let update = Update {
+            name: "Slot".into(),
+            dir: real.clone(),
+            display: None,
+            changes: vec![("next".into(), Some(b"after".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert_eq!(snapshot(), before);
+        for (path, _, _) in &foreign {
+            assert_eq!(folder_reports(path).len(), 1);
+        }
+    }
+
+    #[test]
+    fn container_folder_shape_matches_writer_and_rejects_near_misses() {
+        let root = tempfile::tempdir().unwrap();
+        let long_name = "a".repeat(256);
+        let cut_inside_escape = format!("{}/b", "a".repeat(98));
+        let names = [
+            "x".to_owned(),
+            "Profile/Slot_1".to_owned(),
+            "a/b/Save-2.sav".to_owned(),
+            long_name,
+            cut_inside_escape,
+        ];
+        for name in &names {
+            let dir = container_dir(root.path(), name);
+            let leaf = dir.file_name().unwrap().to_str().unwrap();
+            assert!(
+                container_folder_shape(leaf),
+                "writer produced invalid folder shape: {leaf}"
+            );
+            assert_eq!(
+                Update {
+                    name: name.clone(),
+                    dir,
+                    display: None,
+                    changes: vec![("blob".into(), Some(b"data".to_vec()))],
+                }
+                .submit(),
+                S_OK,
+            );
+        }
+        let listed: Vec<_> = containers(root.path())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let mut expected = names.to_vec();
+        expected.sort();
+        assert_eq!(listed, expected, "writer-created containers were not listed");
+
+        let prefix_101 = "a".repeat(101);
+        let near_misses = [
+            "~0123456789abcdef".to_owned(),
+            format!("{prefix_101}~0123456789abcdef"),
+            "a b~0123456789abcdef".to_owned(),
+            "a.b~0123456789abcdef".to_owned(),
+            "x~0123456789ABCDEF".to_owned(),
+            "x~0123456789abcde".to_owned(),
+            "x~0123456789abcdef0".to_owned(),
+            "x~0123456789abcdeg".to_owned(),
+        ];
+        for file in near_misses {
+            assert!(
+                !container_folder_shape(&file),
+                "accepted near-miss folder: {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn containers_leave_near_miss_folders_unlisted_and_untouched() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().join(format!("{:016X}", xuser::XUID)).join("scid");
+        std::fs::create_dir_all(&root).unwrap();
+        let real = container_dir(&root, "Slot");
+        commit(&real, 1, "Slot", "real", &[("blob", Source::Data(b"saved"))]).unwrap();
+
+        let prefix_101 = "a".repeat(101);
+        let near_misses = [
+            "~0123456789abcdef".to_owned(),
+            format!("{prefix_101}~0123456789abcdef"),
+            "a b~0123456789abcdef".to_owned(),
+            "a.b~0123456789abcdef".to_owned(),
+            "x~0123456789ABCDEF".to_owned(),
+            "x~0123456789abcde".to_owned(),
+            "x~0123456789abcdef0".to_owned(),
+            "x~0123456789abcdeg".to_owned(),
+        ];
+        for file in &near_misses {
+            let version = root.join(file).join("v1");
+            std::fs::create_dir_all(&version).unwrap();
+            std::fs::write(
+                version.join(MANIFEST),
+                manifest("Near", "foreign", &["blob"]),
+            )
+            .unwrap();
+            std::fs::write(version.join("0"), b"preserve").unwrap();
+        }
+        let snapshot = || {
+            near_misses
+                .iter()
+                .map(|file| {
+                    let version = root.join(file).join("v1");
+                    (
+                        std::fs::read(version.join(MANIFEST)).unwrap(),
+                        std::fs::read(version.join("0")).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        let provider = Provider::open(saves.path(), Some("scid")).unwrap();
+        assert_eq!(containers(&provider.root), [("Slot".into(), real)]);
+        assert_eq!(snapshot(), before, "a near-miss folder was changed");
+        for file in &near_misses {
+            assert_eq!(
+                folder_reports(&root.join(file)).len(),
+                1,
+                "near-miss not named once: {file}"
+            );
+        }
     }
 
     /// An empty configuration id names none. As a folder name it would be

@@ -55,7 +55,7 @@ fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> 
         switches.push(&crate::runtime::PROCESS_PRIORITY);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
-    switches.push(&crate::modules::gameinput::host::KEYS);
+    switches.push(&crate::modules::gameinput::script::KEYS);
 
     let own = validate_switch_list(&switches, lookup);
     let gpu = victory_gpu::validate_switches(lookup);

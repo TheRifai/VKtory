@@ -1,84 +1,14 @@
 //! Compatibility hooks for known title builds, applied by default: the watchdog hooks always,
 //! the range allocator fixes unless `VICTORY_ALLOC_LOCK=0`.
 //!
-//! Only per-build offsets and short byte signatures live here (asset policy:
-//! nothing of the title itself). Every hook checks the build's hash and the
-//! exact bytes it replaces, and does nothing otherwise.
+//! The per-build facts (build keys, offsets, the bytes replaced) live in `victory-sites`, every
+//! fact about the title's binary in one crate. Every hook checks the build's hash and the exact
+//! bytes it replaces, and does nothing otherwise.
 
+use victory_sites::{Patch, RangeAllocator};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-/// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
-const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
-
-/// One code patch: `rva` must hold exactly `expect` before `new` is written.
-struct Patch<'a> {
-    what: &'static str,
-    rva: usize,
-    expect: &'a [u8],
-    new: &'a [u8],
-}
-
-/// The title's watchdog thread ends the process on purpose when its main
-/// thread has not advanced for about 30 one-second ticks. Two places do it:
-/// the handler it calls (`mov dword ptr [0], imm32`) and, when the handler
-/// returns or is unset, a fallback right after the call (`mov dword ptr [0],
-/// 0; int3`). Jumping over the whole block returns the loop to its normal
-/// path; the first patch makes the handler harmless if something else calls it.
-const WATCHDOG: &[Patch<'static>] = &[
-    Patch {
-        what: "watchdog: skip the call and the fallback fault",
-        rva: 0x2215c27,
-        // mov rax, [rip + disp32] (the handler pointer)
-        expect: &[0x48, 0x8B, 0x05, 0x1A, 0x07, 0xFA, 0x04],
-        // jmp +0x18 (to the loop's normal continuation), then NOPs
-        new: &[0xEB, 0x18, 0x90, 0x90, 0x90, 0x90, 0x90],
-    },
-    Patch {
-        what: "watchdog: handler's deliberate fault",
-        rva: 0x23cf683,
-        expect: &[0xC7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xD4, 0x8B, 0x4D],
-        // an eleven-byte NOP
-        new: &[0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0],
-    },
-];
-
-/// The title's range allocator (a 16-bit-indexed list of memory pieces): two fixes for the race
-/// behind the boat-load spin (title+0xad522d, a list closed into a ring) and the crashes on a -1
-/// link. Found by Lightje and DecayingEagle (VIctory-xmem issue #142); adapted from
-/// VIctory-xmem `range_allocator.rs` (vMohammad24, a8df01c) and VIctory-xmem-bazzite
-/// `alloc_race.rs` (HioShan, d5d4534), both GPL-3.0.
-///
-/// 1. `+0xbc0380` checks a slot's sizes without the allocator's lock and then frees and allocates
-///    its ranges, each step taking and dropping the lock. Two workers on one slot both allocate,
-///    and the second overwrites the first's live node. Its only caller (`call` at `+0x82cd41`)
-///    now goes to a stub that holds the lock (recursive: `+0x4b40` takes the lock object at
-///    `+0x76b8e70`, `+0x4d9dab0` drops it; the stub passes the object's address in rcx, not its
-///    contents) across the whole function.
-/// 2. `is_free_node` (`+0xad52d0`) takes index 0xffff for a free node: its `je` after the
-///    sentinel test becomes `jbe`, so no index from the sentinel up is free. It only acts on a
-///    list that is already damaged, so it can hide damage the lock did not prevent; it is kept
-///    because every gate run (200 loads, the soak, the A/B/B/A) had both fixes, and dropping it
-///    needs its own off/on loads.
-///
-/// ABI facts the stub relies on (checked byte by byte on 2026-12-06,
-/// docs/learnings/range-allocator-race.md): `+0xbc0380` takes three register arguments
-/// (rcx, rdx, r8) and none on the stack, and returns its result in rax; `+0x4b40` and `+0x4d9dab0`
-/// take the lock object's address in rcx and are recursive, so `+0xbc0380` taking the same lock
-/// inside is safe and no new lock order appears.
-const ALLOC_FREE_TEST: Patch<'static> = Patch {
-    what: "range allocator: is_free_node takes no index from the sentinel up",
-    rva: 0xad52e2,
-    expect: &[0x74, 0x0a],
-    new: &[0x76, 0x0a],
-};
-const ALLOC_CALL: usize = 0x82cd41;
-const ALLOC_CALL_BYTES: [u8; 5] = [0xe8, 0x3a, 0x36, 0x39, 0x00];
-const ALLOC_TARGET: usize = 0xbc0380;
-const ALLOC_LOCK: usize = 0x76b8e70;
-const ALLOC_TAKE: usize = 0x4b40;
-const ALLOC_DROP: usize = 0x4d9dab0;
 
 /// `VICTORY_ALLOC_LOCK`: on by default, `0` is the way back (`0` or `1`, anything else stops the
 /// start). Read in this one place, once per start (only the title's executable gets here).
@@ -100,7 +30,7 @@ fn alloc_lock_wanted() -> bool {
 /// argument registers (rcx, rdx, r8, r9, xmm0-xmm3 kept across the lock call), drops the lock and
 /// returns its rax. Windows x64: entry rsp is 8 mod 16, so 0x88 bytes of frame keep every call
 /// 16-aligned and give each callee its shadow space.
-fn alloc_stub(base: usize) -> Vec<u8> {
+fn alloc_stub(base: usize, f: &RangeAllocator) -> Vec<u8> {
     let imm = |v: usize| (v as u64).to_le_bytes();
     let call_abs = |c: &mut Vec<u8>, to: usize| {
         c.extend_from_slice(&[0x48, 0xb8]); // mov rax, imm64
@@ -109,7 +39,7 @@ fn alloc_stub(base: usize) -> Vec<u8> {
     };
     let lock_rcx = |c: &mut Vec<u8>| {
         c.extend_from_slice(&[0x48, 0xb9]); // mov rcx, imm64
-        c.extend_from_slice(&imm(base + ALLOC_LOCK));
+        c.extend_from_slice(&imm(base + f.lock));
     };
     let mut c = Vec::with_capacity(160);
     c.extend_from_slice(&[0x48, 0x81, 0xec, 0x88, 0, 0, 0]); // sub rsp, 0x88
@@ -125,17 +55,17 @@ fn alloc_stub(base: usize) -> Vec<u8> {
     ];
     save.iter().for_each(|i| c.extend_from_slice(i));
     lock_rcx(&mut c);
-    call_abs(&mut c, base + ALLOC_TAKE);
+    call_abs(&mut c, base + f.take);
     // The same instructions with the load forms: `mov r, [m]` is 0x8b, `movups x, [m]` 0x10.
     for i in save {
         let mut l = i.to_vec();
         l[1] = if l[0] == 0x0f { 0x10 } else { 0x8b };
         c.extend_from_slice(&l);
     }
-    call_abs(&mut c, base + ALLOC_TARGET);
+    call_abs(&mut c, base + f.target);
     c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
     lock_rcx(&mut c);
-    call_abs(&mut c, base + ALLOC_DROP);
+    call_abs(&mut c, base + f.drop);
     c.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x40]); // mov rax, [rsp+0x40]
     c.extend_from_slice(&[0x48, 0x81, 0xc4, 0x88, 0, 0, 0]); // add rsp, 0x88
     c.push(0xc3); // ret
@@ -207,11 +137,17 @@ unsafe fn install_stub(m: *mut u8, code: &[u8]) -> bool {
 
 /// Both fixes or neither: the call bytes for the lock fix, or why none is applied. `free_now` and
 /// `call_now` are the bytes at the two patch sites, `stub_at` the stub memory, if any was found.
-fn both_or_neither(free_now: &[u8], call_now: &[u8], stub_at: Option<usize>, at: usize) -> Result<[u8; 5], &'static str> {
-    if free_now != ALLOC_FREE_TEST.expect {
+fn both_or_neither(
+    f: &RangeAllocator,
+    free_now: &[u8],
+    call_now: &[u8],
+    stub_at: Option<usize>,
+    at: usize,
+) -> Result<[u8; 5], &'static str> {
+    if free_now != f.free_test.expect {
         return Err("the free-node test's bytes are not the expected ones");
     }
-    if call_now != ALLOC_CALL_BYTES {
+    if call_now != f.call_bytes {
         return Err("the allocator call's bytes are not the expected ones");
     }
     let stub_at = stub_at.ok_or("no memory near the image for the lock stub")?;
@@ -221,6 +157,31 @@ fn both_or_neither(free_now: &[u8], call_now: &[u8], stub_at: Option<usize>, at:
 /// Applies the two range-allocator fixes, both or neither, unless `VICTORY_ALLOC_LOCK=0`.
 /// Returns how many applied (0 or 2; 1 only if a page protection change fails half way).
 ///
+/// The title's range allocator (a 16-bit-indexed list of memory pieces): two fixes for the race
+/// behind the boat-load spin (title+0xad522d, a list closed into a ring) and the crashes on a -1
+/// link. Found by Lightje and DecayingEagle (VIctory-xmem issue #142); adapted from
+/// VIctory-xmem `range_allocator.rs` (vMohammad24, a8df01c) and VIctory-xmem-bazzite
+/// `alloc_race.rs` (HioShan, d5d4534), both GPL-3.0.
+///
+/// 1. `+0xbc0380` checks a slot's sizes without the allocator's lock and then frees and allocates
+///    its ranges, each step taking and dropping the lock. Two workers on one slot both allocate,
+///    and the second overwrites the first's live node. Its only caller (`call` at `+0x82cd41`)
+///    now goes to a stub that holds the lock (recursive: `+0x4b40` takes the lock object at
+///    `+0x76b8e70`, `+0x4d9dab0` drops it; the stub passes the object's address in rcx, not its
+///    contents) across the whole function.
+/// 2. `is_free_node` (`+0xad52d0`) takes index 0xffff for a free node: its `je` after the
+///    sentinel test becomes `jbe`, so no index from the sentinel up is free. It only acts on a
+///    list that is already damaged, so it can hide damage the lock did not prevent; it is kept
+///    because every gate run (200 loads, the soak, the A/B/B/A) had both fixes, and dropping it
+///    needs its own off/on loads.
+///
+/// The offsets above are 1.0.2.1's; the code reads them from `victory_sites::RangeAllocator`.
+/// ABI facts the stub relies on (checked byte by byte on 2026-12-06,
+/// docs/learnings/range-allocator-race.md): `+0xbc0380` takes three register arguments
+/// (rcx, rdx, r8) and none on the stack, and returns its result in rax; `+0x4b40` and `+0x4d9dab0`
+/// take the lock object's address in rcx and are recursive, so `+0xbc0380` taking the same lock
+/// inside is safe and no new lock order appears.
+///
 /// # Safety
 /// As `disarm_watchdog`, and `base` is the title's executable (not a DLL).
 pub(crate) unsafe fn alloc_lock(base: usize, hash: &blake3::Hash) -> usize {
@@ -228,20 +189,20 @@ pub(crate) unsafe fn alloc_lock(base: usize, hash: &blake3::Hash) -> usize {
     if !alloc_lock_wanted() {
         return 0;
     }
-    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("this title build is not 1.0.2.1: the range allocator fixes are left out");
+    let Some(f) = victory_sites::build(&hash.to_hex()).and_then(|b| b.range_allocator.as_ref()) else {
+        tracing::warn!("no range allocator fixes are known for this title build: they are left out");
         return 0;
-    }
-    let at = base + ALLOC_CALL;
+    };
+    let at = base + f.call;
     // SAFETY: both offsets are inside the mapped .text of this exact build.
     let (free_now, call_now) = unsafe {
         (
-            std::slice::from_raw_parts((base + ALLOC_FREE_TEST.rva) as *const u8, ALLOC_FREE_TEST.expect.len()),
-            std::slice::from_raw_parts(at as *const u8, ALLOC_CALL_BYTES.len()),
+            std::slice::from_raw_parts((base + f.free_test.rva) as *const u8, f.free_test.expect.len()),
+            std::slice::from_raw_parts(at as *const u8, f.call_bytes.len()),
         )
     };
     let stub_at = crate::console_insn::near(at);
-    let call = match both_or_neither(free_now, call_now, stub_at, at) {
+    let call = match both_or_neither(f, free_now, call_now, stub_at, at) {
         Ok(call) => call,
         Err(why) => {
             if let Some(m) = stub_at {
@@ -253,7 +214,7 @@ pub(crate) unsafe fn alloc_lock(base: usize, hash: &blake3::Hash) -> usize {
         }
     };
     let stub_at = stub_at.expect("both_or_neither checked it");
-    let code = alloc_stub(base);
+    let code = alloc_stub(base, f);
     // SAFETY: fresh memory of ours (`near`, STUBS_LEN bytes, read-write-execute) that nothing runs
     // yet; then the whole block is made execute-read. No title code runs yet.
     unsafe {
@@ -265,21 +226,23 @@ pub(crate) unsafe fn alloc_lock(base: usize, hash: &blake3::Hash) -> usize {
             tracing::warn!(error = %std::io::Error::last_os_error(), "range allocator: the lock stub stays read-write-execute");
         }
     }
-    let p = Patch { what: "range allocator: +0xbc0380 runs under the allocator's lock", rva: ALLOC_CALL, expect: &ALLOC_CALL_BYTES, new: &call };
+    let p = Patch { what: f.call_what, rva: f.call, expect: &f.call_bytes, new: &call };
     // SAFETY: forwarded from this function's contract; `apply` compares the bytes again first.
-    unsafe { usize::from(apply(base, &ALLOC_FREE_TEST)) + usize::from(apply(base, &p)) }
+    unsafe { usize::from(apply(base, &f.free_test)) + usize::from(apply(base, &p)) }
 }
 
-/// Applies the watchdog patches whose bytes match. Returns how many applied.
+/// Applies the watchdog patches (`victory_sites::Build::watchdog`) whose bytes match. Returns how
+/// many applied.
 ///
 /// # Safety
 /// `base` is the mapped image whose original BLAKE3 is `hash`, and no title
 /// code is running yet.
 pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize {
-    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
+    let Some(build) = victory_sites::build(&hash.to_hex()) else {
         return 0;
-    }
-    WATCHDOG
+    };
+    build
+        .watchdog
         .iter()
         // SAFETY: forwarded from this function's contract.
         .filter(|p| unsafe { apply(base, p) })
@@ -315,23 +278,24 @@ unsafe fn apply(base: usize, p: &Patch) -> bool {
 mod tests {
     use super::*;
 
-    /// The fixed patches replace as many bytes as they check, and change something.
-    #[test]
-    fn patch_tables_are_well_formed() {
-        for p in WATCHDOG.iter().chain([&ALLOC_FREE_TEST]) {
-            assert_eq!(p.expect.len(), p.new.len(), "{}", p.what);
-            assert_ne!(p.expect, p.new, "{}", p.what);
-        }
+    /// The range allocator facts of the one build that has them (the tables' own checks are
+    /// victory-sites' tests).
+    fn fix() -> &'static RangeAllocator {
+        victory_sites::BUILDS
+            .iter()
+            .find_map(|b| b.range_allocator.as_ref())
+            .expect("a build with range allocator facts")
     }
 
     #[test]
     fn the_alloc_stub_keeps_the_stack_aligned_and_reaches_its_targets() {
         let base = 0x1_4000_0000usize;
-        let c = alloc_stub(base);
+        let f = fix();
+        let c = alloc_stub(base, f);
         assert_eq!(&c[..7], &[0x48, 0x81, 0xec, 0x88, 0, 0, 0]);
         assert_eq!((8 + 0x88) % 16, 0, "entry rsp is 8 mod 16");
         assert_eq!(&c[c.len() - 8..], &[0x48, 0x81, 0xc4, 0x88, 0, 0, 0, 0xc3]);
-        for v in [ALLOC_LOCK, ALLOC_TAKE, ALLOC_TARGET, ALLOC_DROP] {
+        for v in [f.lock, f.take, f.target, f.drop] {
             let b = ((base + v) as u64).to_le_bytes();
             assert!(c.windows(8).any(|w| w == b), "{v:#x}");
         }
@@ -342,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_stub_unwind_information_matches_its_prologue() {
-        let c = alloc_stub(0x1_4000_0000);
+        let c = alloc_stub(0x1_4000_0000, fix());
         // The prologue is exactly the 7-byte `sub rsp, 0x88` the unwind codes describe.
         assert_eq!(STUB_UNWIND[1], 7);
         assert_eq!(&c[..7], &[0x48, 0x81, 0xec, 0x88, 0, 0, 0]);
@@ -363,7 +327,7 @@ mod tests {
     fn windows_finds_the_stub_unwind_information() {
         use windows_sys::Win32::System::Diagnostics::Debug::{RtlDeleteFunctionTable, RtlLookupFunctionEntry};
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-        let code = alloc_stub(0x1_4000_0000);
+        let code = alloc_stub(0x1_4000_0000, fix());
         // SAFETY: a fresh block of ours, freed at the end; the stub is never run.
         unsafe {
             let m = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
@@ -383,27 +347,29 @@ mod tests {
     #[test]
     fn the_alloc_fixes_apply_both_or_neither() {
         let base = 0x1_4000_0000usize;
-        let at = base + ALLOC_CALL;
+        let f = fix();
+        let at = base + f.call;
         let near = Some(base + 0x0910_0000);
-        let (free, call) = (ALLOC_FREE_TEST.expect, &ALLOC_CALL_BYTES[..]);
-        assert!(both_or_neither(free, call, near, at).is_ok());
-        assert!(both_or_neither(ALLOC_FREE_TEST.new, call, near, at).is_err(), "free test changed");
-        assert!(both_or_neither(free, &[0x90; 5], near, at).is_err(), "call changed");
-        assert!(both_or_neither(free, call, None, at).is_err(), "no stub memory");
-        assert!(both_or_neither(free, call, Some(at + (3usize << 31)), at).is_err(), "out of reach");
+        let (free, call) = (f.free_test.expect, &f.call_bytes[..]);
+        assert!(both_or_neither(f, free, call, near, at).is_ok());
+        assert!(both_or_neither(f, f.free_test.new, call, near, at).is_err(), "free test changed");
+        assert!(both_or_neither(f, free, &[0x90; 5], near, at).is_err(), "call changed");
+        assert!(both_or_neither(f, free, call, None, at).is_err(), "no stub memory");
+        assert!(both_or_neither(f, free, call, Some(at + (3usize << 31)), at).is_err(), "out of reach");
     }
 
     #[test]
     fn the_alloc_call_reaches_or_says_no() {
         let base = 0x1_4000_0000usize;
-        let at = base + ALLOC_CALL;
+        let f = fix();
+        let at = base + f.call;
         let c = call_rel(at, base + 0x0910_0000).unwrap();
         let rel = i32::from_le_bytes([c[1], c[2], c[3], c[4]]) as i64;
         assert_eq!(c[0], 0xe8);
         assert_eq!(at as i64 + 5 + rel, (base + 0x0910_0000) as i64);
         // The original call's own bytes go to +0xbc0380.
-        let rel = i32::from_le_bytes(ALLOC_CALL_BYTES[1..].try_into().unwrap()) as usize;
-        assert_eq!(ALLOC_CALL + 5 + rel, ALLOC_TARGET);
+        let rel = i32::from_le_bytes(f.call_bytes[1..].try_into().unwrap()) as usize;
+        assert_eq!(f.call + 5 + rel, f.target);
         assert!(call_rel(at, at + (3usize << 31)).is_none());
     }
 }
