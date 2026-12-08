@@ -17,7 +17,9 @@
 #   WORLD_AT="18:burst:60;40:key:L 0.5;70:key:J 0.5;90:shot"  timed input counted from the moment the
 #                   world shows (needs AUTOPRESS=1), events split by ';', each N:kind[:arg] with N in seconds:
 #                   N:key:<line> adds <line> to keys.txt, N:burst:<frames> shoots the next <frames> frames
-#                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1. Each event and its
+#                   (<run>/shot-K.ppm, K counts on over the run), N:shot is N:burst:1, N:texcheck checks the
+#                   textures filled from title memory against title memory (vk.log 'texcheck' lines; it stalls
+#                   the renderer for a minute or more, and HANG_CATCH disarms on it). Each event and its
 #                   shot numbers are logged in <run>/autopress.txt. Events at the same second run in the
 #                   order given; times must not go back (bad lists exit 2 before the run). Leave a burst time to finish
 #                   (frames divided by the run's frame rate: about 25 fps normally, about 10 fps under validation).
@@ -139,8 +141,20 @@ world_at() {
                     shots=$((shots + frames))
                 fi
                 ;;
+            texcheck)
+                if (( has_arg )); then
+                    echo "world_at: '$ev' does not take an argument" >&2
+                    return 2
+                fi
+                if [ "$mode" = run ]; then
+                    # vkback's trigger thread sees <shot base>.texcheck within 20 ms and compares the textures
+                    # filled from title memory against title memory at that present (vkback/src/texcheck.rs).
+                    : > "$D/shot.texcheck"
+                    echo "world_at: +$n s texcheck at $(date +%T) (vk.log 'texcheck' lines say what it found)"
+                fi
+                ;;
             *)
-                echo "world_at: unknown kind in '$ev' (want key, burst or shot)" >&2
+                echo "world_at: unknown kind in '$ev' (want key, burst, shot or texcheck)" >&2
                 return 2
                 ;;
         esac

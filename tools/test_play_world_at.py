@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLAY = ROOT / "tools" / "play.sh"
 INVALID_WORLD_AT = (
     "not-a-time:shot", ";", "60", "1:", "1:unknown", "1:burst",
-    "1:burst:0", "1:shot:frames", "1:shot:", "1:key:", "2:shot;1:shot",
+    "1:burst:0", "1:shot:frames", "1:shot:", "1:key:", "2:shot;1:shot", "1:texcheck:x", "1:texcheck:",
 )
 
 
@@ -144,6 +144,17 @@ fi
                 self.assertIn("shot-1..shot-2.ppm", result.stdout)
                 self.assertIn("shot-3..shot-3.ppm", result.stdout)
                 self.assertNotIn("shot-4", result.stdout)
+
+    def test_texcheck_in_direct_and_locked_function_paths(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                result, run_dir = self.run_world_at(mode, temp, "5:texcheck;6:key:after")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((run_dir / "shot.texcheck").exists())
+                self.assertEqual((run_dir / "shot.texcheck").read_text(), "")
+                # hangcatch.sh disarms on this exact text in autopress.txt
+                self.assertIn("texcheck at", result.stdout)
+                self.assertEqual((run_dir / "keys.txt").read_text(), "after\n")
 
     def test_leading_zero_times_are_decimal_in_both_paths(self):
         for mode in (0, 1):
