@@ -110,6 +110,48 @@ def alive(pid):
         return False
 
 
+def snapshot(p, root):
+    """What was left when play.sh did not return in time, for the failure message (2026-12-09: two SIGHUP-group cases
+    timed out once in local CI under load and never again in 208 reruns; this makes the next one show what hung).
+    Best effort: each part is caught on its own, every process read runs in a child with a 5 s limit (a /proc read of
+    a stuck process can block), and the text is capped, so the snapshot never hides the timeout or hangs itself."""
+    parts = []
+
+    def run(cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+            return (r.stdout + r.stderr).strip() or "(nothing)"
+        except Exception as e:                      # noqa: BLE001 (best effort: report, never raise)
+            return f"(failed: {e!r})"
+
+    try:
+        parts.append(f"play.sh itself: {'exited ' + str(p.returncode) if p.poll() is not None else 'still running'}"
+                     " (a returned play.sh with a pipe still open means a descendant holds its stdout)")
+    except Exception as e:                          # noqa: BLE001
+        parts.append(f"play.sh state: (failed: {e!r})")
+    try:
+        # the session play.sh was started in (start_new_session): timeout(1) moves the title to a group of its own
+        ps = run(["ps", "-o", "pid,ppid,pgid,stat,wchan:24,etimes,args", "-s", str(p.pid)])
+        parts.append("processes in play.sh's session:\n" + ps)
+        pids = [ln.split()[0] for ln in ps.splitlines()[1:] if ln.split() and ln.split()[0].isdigit()]
+        if pids:
+            parts.append("signal masks (hex):\n" + run(
+                ["grep", "-H", "-E", "^(SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):"] + [f"/proc/{x}/status" for x in pids]))
+    except Exception as e:                          # noqa: BLE001
+        parts.append(f"processes: (failed: {e!r})")
+    if root is not None:
+        try:
+            runs = sorted((pathlib.Path(root) / "data/runs").glob("*"))
+            for f in [r / n for r in runs for n in ("log.txt", "play-end.txt") if (r / n).exists()] + \
+                     sorted((pathlib.Path(root) / "stub").glob("*.log")):
+                lines = f.read_text(errors="replace").splitlines()[-25:]
+                parts.append(f"{f.relative_to(root)} (last {len(lines)} lines):\n" + "\n".join(lines))
+        except Exception as e:                      # noqa: BLE001
+            parts.append(f"run files: (failed: {e!r})")
+    text = "\n\n".join(parts)
+    return text if len(text) <= 12000 else text[:12000] + "\n(cut at 12000 characters)"
+
+
 class Signals(unittest.TestCase):
     def setup_tree(self, lock, **extra):
         temp = tempfile.mkdtemp(prefix="play-signals-")
@@ -227,7 +269,7 @@ class Signals(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"the stub never wrote {flag}")
 
-    def finish(self, p, timeout=30, reader_gone=False):
+    def finish(self, p, timeout=30, reader_gone=False, root=None):
         try:
             if reader_gone:
                 p.wait(timeout=timeout)
@@ -235,11 +277,11 @@ class Signals(unittest.TestCase):
             out, _ = p.communicate(timeout=timeout)
             return out
         except subprocess.TimeoutExpired:
-            self.fail(f"play.sh did not return within {timeout} s of the signal")
+            self.fail(f"play.sh did not return within {timeout} s of the signal\n" + snapshot(p, root))
 
     def check_end(self, p, root, data, saves, stub, rc, signalled, lock, timeout=30, reader_gone=False,
                   title_started=True, helpers=False):
-        out = self.finish(p, timeout, reader_gone)
+        out = self.finish(p, timeout, reader_gone, root)
         self.assertEqual(p.returncode, rc, out)
         runs = list((data / "runs").iterdir())
         self.assertEqual(len(runs), 1, out)
