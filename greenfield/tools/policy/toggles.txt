@@ -147,7 +147,7 @@ VICTORY_FAST_CORES                       tune  fast-core thread groups (u32, def
 VICTORY_FIRST_HALF                       gpu
 VICTORY_GUARD_ASK                        gpu
 VICTORY_GUARD_HOLES                      gpu
-VICTORY_GUARD_REST                       tune  write guard rest in microseconds (0 off, at least 2 when on, default 3000; switch.rs)
+VICTORY_GUARD_REST                       tune  write guard rest in microseconds (u64, zero including 00/+0 = off, 1 invalid, unset = 3000; switch.rs)
 VICTORY_HEAP_SYNC                        gpu
 VICTORY_HELPER_OWN                       gpu
 VICTORY_HOLES_TOLD                       gpu

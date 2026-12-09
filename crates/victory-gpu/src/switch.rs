@@ -1,7 +1,6 @@
 //! Parsed `VICTORY_*` switches and the `toggled!` convenience macro.
 
 use std::env::VarError;
-#[cfg(any(windows, test))]
 use victory_core::env::Switch;
 #[cfg(windows)]
 use victory_core::env::{SwitchCheck, validate_switches as validate_switch_list};
@@ -71,12 +70,9 @@ pub(crate) static GUARD_REST: Switch<std::time::Duration> = Switch::new(
     "VICTORY_GUARD_REST",
     || std::time::Duration::from_micros(3000),
     |s| {
-        if s == "0" {
-            return Ok(std::time::Duration::ZERO);
-        }
         s.parse::<u64>()
             .ok()
-            .filter(|&us| us >= 2)
+            .filter(|&us| us != 1)
             .map(std::time::Duration::from_micros)
             .ok_or_else(|| "expected 0 (off) or a whole number of microseconds of at least 2".to_owned())
     },
@@ -85,7 +81,6 @@ pub(crate) static GUARD_REST: Switch<std::time::Duration> = Switch::new(
 // Owner: victory-gpu DXGI mode reporting. Override the dimensions reported
 // to the title for display-mode checks. Remove when mode reporting uses the
 // host display's dimensions and no longer needs the override.
-#[cfg(any(windows, test))]
 pub(crate) static DISPLAY_MODE: Switch<(u32, u32)> = Switch::new(
     "VICTORY_DISPLAY_MODE",
     || (3840, 2160),
@@ -209,11 +204,16 @@ mod tests {
         use std::time::Duration;
 
         assert_eq!(GUARD_REST.parse_raw(Err(VarError::NotPresent)), Ok(Duration::from_micros(3000)));
-        assert_eq!(GUARD_REST.parse_raw(Ok(" 0 ".into())), Ok(Duration::ZERO));
+        for zero in ["0", " 0 ", "00", "+0"] {
+            assert_eq!(GUARD_REST.parse_raw(Ok(zero.into())), Ok(Duration::ZERO), "{zero:?}");
+        }
+        for two in ["02", "+2"] {
+            assert_eq!(GUARD_REST.parse_raw(Ok(two.into())), Ok(Duration::from_micros(2)), "{two:?}");
+        }
         for us in [2, 3000, u64::MAX] {
             assert_eq!(GUARD_REST.parse_raw(Ok(format!(" {us} "))), Ok(Duration::from_micros(us)));
         }
-        for bad in ["", "1", "00", "+0", "-2", "2.5", "off", "18446744073709551616"] {
+        for bad in ["", "1", "01", "+1", "-2", "2.5", "off", "18446744073709551616"] {
             let err = GUARD_REST.parse_raw(Ok(bad.into())).unwrap_err();
             assert!(err.contains("VICTORY_GUARD_REST") && err.contains(&format!("{bad:?}")), "{err}");
         }
