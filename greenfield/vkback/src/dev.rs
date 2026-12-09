@@ -261,8 +261,13 @@ impl Dev {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL
             };
             let _tag = { let loc = std::panic::Location::caller(); umem::memreport::enabled().then(|| umem::memreport::tag_default(umem::memreport::at(loc, if host { "vkback buffer host" } else { "vkback buffer device" }))) };
-            let mem = self.alloc(req, want, true)?;
-            self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
+            // On a failure the buffer (and its memory) go, not leak (fable-exact-buffer-point1-20261208 change 6).
+            let mem = self.alloc(req, want, true).inspect_err(|_| self.dev.destroy_buffer(buf, None))?;
+            if let Err(e) = self.dev.bind_buffer_memory(buf, mem, 0) {
+                self.dev.destroy_buffer(buf, None);
+                self.dev.free_memory(mem, None);
+                return Err(e.to_string());
+            }
             let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             Ok(Buf { buf, mem, ptr, size, addr })

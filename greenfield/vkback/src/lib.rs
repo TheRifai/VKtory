@@ -378,7 +378,7 @@ pub struct VulkanBackend {
     /// Buffer views that do not start on 4 bytes (`exact`): their copies and the slots showing
     /// them; the buffer the copies live in.
     exact: exact::Homes,
-    exact_buf: Option<Buf>,
+    exact_buf: Vec<Buf>,
     /// Packed per-slot flags (`slotcache::FLAG_*`): read hooks, buffer stride entry, shown image, pending retry.
     pub(crate) slot_flags: crate::slotcache::SlotFlags,
     /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
@@ -788,7 +788,7 @@ impl VulkanBackend {
                 depth_slots: HashMap::new(),
                 twins_used: false,
                 exact: exact::Homes::default(),
-                exact_buf: None,
+                exact_buf: Vec::new(),
                 slot_flags: crate::slotcache::SlotFlags::new(SLOT_STRIDES_COUNT),
                 stride_owed: None,
                 exact_back: Vec::new(),
@@ -1028,7 +1028,7 @@ impl VulkanBackend {
         self.strides = Some(st);
         self.write_flat_views();
         self.write_view_past();
-        Ok(())
+        self.exact_first_chunk()
     }
 
     /// Descriptor blobs (the GPU's own format) for the descriptor types we write: one image
@@ -3988,7 +3988,7 @@ impl Drop for VulkanBackend {
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
-            for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take()].into_iter().flatten() {
+            for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take()].into_iter().flatten().chain(std::mem::take(&mut self.exact_buf)) {
                 self.d.free_buf(b);
             }
             self.arena_of.clear();
