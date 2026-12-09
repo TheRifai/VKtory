@@ -113,6 +113,11 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The scripted pad (`VICTORY_KEYS_FILE` pad lines), merged into the pad the title sees
+    /// ([`State::poll`]); all zero, which changes nothing, without pad lines.
+    fn scripted(&mut self) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -443,15 +448,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.scripted())
         };
         for vk in hotkeys_down(&keys) {
             victory_gpu::hotkey(vk);
         }
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, scripted);
         self.deliver(events);
     }
 
@@ -495,22 +500,30 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        scripted: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), scripted), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
+        // Each pad on its own: the scripted pad goes to the first host pad present (slot 0 in
+        // the usual case), else the stand-in. Never dropped: with slot 0 empty and a pad in slot
+        // 1-3, the pad lines still reach a pad the title sees. (The scripted keys' pad buttons go
+        // to slot 0 only, as before; the keys themselves always reach the keyboard.)
         let any_pad = pads.iter().any(Option::is_some);
+        if let Some(first) = pads.iter_mut().flatten().next() {
+            *first = merged(*first, scripted);
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), scripted)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1278,6 +1291,11 @@ pub(crate) mod host {
                 .collect()
         }
 
+        #[cfg(feature = "diagnostics")]
+        fn scripted(&mut self) -> PadState {
+            super::script::pad()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1349,6 +1367,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        scripted: PadState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1363,6 +1382,9 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn scripted(&mut self) -> PadState {
+            self.0.lock().unwrap().scripted
         }
     }
 
@@ -1503,6 +1525,52 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn the_scripted_pad_merges_where_the_scripted_keys_go() {
+        let push = PadState { left_y: 1.0, buttons: Y, ..Default::default() };
+        // One pad: merged with the stand-in and every host pad.
+        let (hub, host) = fake_with(true);
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().scripted = push;
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap());
+        assert_eq!((p.left_x, p.left_y, p.buttons), (1.0, 1.0, Y));
+        // Each pad on its own, none from the host: the stand-in gets it.
+        let (hub, host) = fake();
+        host.lock().unwrap().scripted = push;
+        hub.poll();
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).left_y, 1.0);
+        // A pad in host slot 0: that pad gets it, the stand-in is gone as before.
+        host.lock().unwrap().pads[0] = Some(PadState { left_x: -0.5, ..Default::default() });
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, 0).unwrap());
+        assert_eq!((p.left_x, p.left_y, p.buttons), (-0.5, 1.0, Y));
+        // All zero changes nothing.
+        host.lock().unwrap().scripted = PadState::default();
+        hub.poll();
+        let left = PadState { left_x: -0.5, ..Default::default() };
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 0).unwrap()), left);
+    }
+
+    #[test]
+    fn the_scripted_pad_is_never_dropped_when_slot_0_is_empty() {
+        // Each pad on its own, slot 0 empty, a pad in slot 2: the scripted pad goes to slot 2
+        // (the first pad present), and no stand-in appears.
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[2] = Some(PadState { right_x: 0.25, ..Default::default() });
+        host.lock().unwrap().scripted = PadState { left_y: 1.0, ..Default::default() };
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, 2).unwrap());
+        assert_eq!((p.left_y, p.right_x), (1.0, 0.25));
+        assert!(current(hub, GAMEPAD_KIND, 0).is_err(), "slot 0 has no pad");
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+        // A pad arriving in slot 1 takes it over: still one pad gets it, the first present.
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 1).unwrap()).left_y, 1.0);
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 2).unwrap()).left_y, 0.0);
     }
 
     #[test]

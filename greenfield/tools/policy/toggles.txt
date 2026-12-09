@@ -103,6 +103,7 @@ VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/victor
 VKB_SKIP_FILE          debug  pipelines to skip
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_TEXTURE_ROOM       ab     texture budget (texture code)
+VKB_EXACT_CHUNK_KB     debug  exact-copy chunk size, smaller for the forced-growth test (exact.rs)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
@@ -200,7 +201,7 @@ VICTORY_HOST_PADS         debug    host gamepads: on or off (default on; gameinp
 VICTORY_IMAGE_WATCH       debug    image write watch list: name=hex[:1|2|4|8],... (image_watch.rs)
 VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
 VICTORY_KEYS              test     scripted key presses (gameinput/script.rs)
-VICTORY_KEYS_FILE         path     live key-press file (gameinput/script.rs)
+VICTORY_KEYS_FILE         path     live key-press and pad-line file (gameinput/script.rs)
 VICTORY_MAP_LEAN          ab       lean page mapping
 VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad
