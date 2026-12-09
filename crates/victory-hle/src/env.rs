@@ -150,6 +150,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn startup_reports_invalid_guard_rest_and_display_mode() {
+        let cases = [
+            ("VICTORY_GUARD_REST", "1"),
+            ("VICTORY_DISPLAY_MODE", "7681x2160"),
+        ];
+        let result = validate_switches_with(|name| {
+            cases.iter().find(|(key, _)| *key == name).map_or(
+                Err(VarError::NotPresent),
+                |(_, value)| Ok((*value).into()),
+            )
+        });
+        assert!(result.is_err(), "startup accepted both invalid settings");
+        let err = result.unwrap_err();
+        for (name, value) in cases {
+            assert!(
+                err.lines().any(|line| line.contains(name) && line.contains(&format!("{value:?}"))),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn validate_switches_reports_multiple_errors() {
         let err = validate_switches_with(|asked| match asked {

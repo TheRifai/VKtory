@@ -21,7 +21,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p victor
 dir = "."
 cmd = "cargo test -p victory-gpu --lib --locked"
 [gpu-lib.floor]
-"victory_gpu src/lib.rs" = 59
+"victory_gpu src/lib.rs" = 61
 
 # Explicit Proton check on Linux with vktory.conf. CI does not provision Proton.
 [loader-windows]
