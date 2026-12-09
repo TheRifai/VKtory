@@ -143,7 +143,7 @@ VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu
 VICTORY_DISPLAY_MODE                     gpu
 VICTORY_F16_NEAREST                      gpu
-VICTORY_FAST_CORES                       gpu
+VICTORY_FAST_CORES                       tune  fast-core thread groups (u32, default 2, 3 or higher enables all; switch.rs)
 VICTORY_FIRST_HALF                       gpu
 VICTORY_GUARD_ASK                        gpu
 VICTORY_GUARD_HOLES                      gpu
@@ -163,7 +163,7 @@ VICTORY_PLACED_FILLER                    gpu
 VICTORY_SAFE_COPY                        gpu
 VICTORY_SAME_RECORDS                     gpu
 VICTORY_SHADER_FRESH                     gpu
-VICTORY_SHADER_KEY                       gpu
+VICTORY_SHADER_KEY                       debug  source = key translations by translator source (unset uses version; switch.rs)
 VICTORY_SHADER_SAVE                      gpu
 VICTORY_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
 VICTORY_STRICT_JOINS                     gpu
@@ -178,7 +178,7 @@ VICTORY_UPLOAD_LOW                       gpu
 VICTORY_VIEW_GUARD                       gpu
 VICTORY_VIEW_INLINE                      gpu
 VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; switch.rs)
-VICTORY_VKBACK_DEDUPE                    gpu
+VICTORY_VKBACK_DEDUPE                    debug  check = send skipped slot reads for verification (switch.rs)
 VICTORY_VKBACK_FENCE_LOG                 gpu
 VICTORY_WAVE_WIDE                        gpu
 
