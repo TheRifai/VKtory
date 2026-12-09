@@ -141,7 +141,7 @@ XDG_CACHE_HOME                   external
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu
-VICTORY_DISPLAY_MODE                     option  reported display dimensions (WxH, default 3840x2160; switch.rs)
+VICTORY_DISPLAY_MODE                     option  reported display dimensions (WxH, unset = 3840x2160; switch.rs)
 VICTORY_F16_NEAREST                      gpu
 VICTORY_FAST_CORES                       tune  fast-core thread groups (u32, default 2, 3 or higher enables all; switch.rs)
 VICTORY_FIRST_HALF                       gpu

@@ -90,7 +90,9 @@ pub(crate) static DISPLAY_MODE: Switch<(u32, u32)> = Switch::new(
     "VICTORY_DISPLAY_MODE",
     || (3840, 2160),
     |s| {
-        // Keep the ranges already used by DXGI mode reporting.
+        // These ranges come from fork base a9b1784. Their source is unknown.
+        // Confirm the bounds against documented console mode limits or mode lists
+        // captured on the console with displays at and around both boundaries.
         const WIDTH: std::ops::RangeInclusive<u32> = 640..=7680;
         const HEIGHT: std::ops::RangeInclusive<u32> = 360..=4320;
         let size = s.split_once(['x', 'X']).and_then(|(w, h)| {
