@@ -29,6 +29,9 @@ Also covered:
 - the helpers (HANG_CATCH=1, HANG_SCHED=1, the real hangcatch.sh and schedsamp.py): they end by themselves on the
   EXIT line; a helper that does not end is stopped before the last wineserver -k; a signal with them on (the gate
   form); and with both switches off neither starts.
+- the failure snapshot itself (a 1 s forced timeout): when play.sh does not return in time, the failure message carries
+  the output read so far, the processes left in its session with CPU time and signal masks, their open files next to
+  the test's own pipe, and the run's log tails.
 
 Every shell is started with INT and QUIT at their defaults (signals_at_default). bash cannot trap a signal that was
 ignored when it started, and a parent started in the background by a script (local CI's watcher) passes INT and
@@ -110,35 +113,76 @@ def alive(pid):
         return False
 
 
-def snapshot(p, root):
+def run_limited(cmd, limit=5):
+    """Run a read-only command with a time limit; return its text, or a "(failed: ...)" note. Never raises, never
+    waits without a limit: after a kill it waits 2 s more and then gives up on the child (a child stuck in an
+    unkillable kernel wait is left, reported, rather than hanging the test)."""
+    try:
+        c = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except Exception as e:                          # noqa: BLE001 (best effort: report, never raise)
+        return f"(failed: {e!r})"
+    try:
+        out, _ = c.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        c.kill()
+        try:
+            out, _ = c.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            return f"(failed: {cmd[0]} did not end within {limit} s, nor 2 s after KILL; left as PID {c.pid})"
+        out = (out or b"") + f"\n(cut: {cmd[0]} killed after {limit} s)".encode()
+    except Exception as e:                          # noqa: BLE001
+        return f"(failed: {e!r})"
+    return out.decode(errors="replace").strip() or "(nothing)"
+
+
+def snapshot(p, root, output=None):
     """What was left when play.sh did not return in time, for the failure message (2026-12-09: two SIGHUP-group cases
     timed out once in local CI under load and never again in 208 reruns; this makes the next one show what hung).
-    Best effort: each part is caught on its own, every process read runs in a child with a 5 s limit (a /proc read of
-    a stuck process can block), and the text is capped, so the snapshot never hides the timeout or hangs itself."""
+    output: what the test had read from play.sh's pipe so far (TimeoutExpired.output): the only place the outer
+    shell's and lock.sh's stderr go, the "play.sh: SIG" line included.
+    Best effort: each part is caught on its own, every read of another process goes through run_limited (a child with
+    a 5 s limit: a /proc read of a stuck process can block), and the text is capped, so the snapshot never hides the
+    timeout or hangs itself."""
     parts = []
-
-    def run(cmd):
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
-            return (r.stdout + r.stderr).strip() or "(nothing)"
-        except Exception as e:                      # noqa: BLE001 (best effort: report, never raise)
-            return f"(failed: {e!r})"
-
     try:
         parts.append(f"play.sh itself: {'exited ' + str(p.returncode) if p.poll() is not None else 'still running'}"
                      " (a returned play.sh with a pipe still open means a descendant holds its stdout)")
     except Exception as e:                          # noqa: BLE001
         parts.append(f"play.sh state: (failed: {e!r})")
     try:
-        # the session play.sh was started in (start_new_session): timeout(1) moves the title to a group of its own
-        ps = run(["ps", "-o", "pid,ppid,pgid,stat,wchan:24,etimes,args", "-s", str(p.pid)])
+        if output is None:
+            parts.append("output read so far: (none: the reader-gone path, or nothing read)")
+        else:
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            lines = output.splitlines()[-25:]
+            parts.append(f"output read so far (last {len(lines)} lines):\n" + "\n".join(lines))
+    except Exception as e:                          # noqa: BLE001
+        parts.append(f"output read so far: (failed: {e!r})")
+    try:
+        # the test's own end of play.sh's stdout pipe: the fd links below that show the same pipe:[N] hold it open
+        parts.append(f"the test reads play.sh's stdout from pipe:[{os.fstat(p.stdout.fileno()).st_ino}]")
+    except Exception as e:                          # noqa: BLE001
+        parts.append(f"the test's pipe: (unknown: {e!r})")
+    pids = []
+    try:
+        # the session play.sh was started in (start_new_session): timeout(1) moves the title to a group of its own.
+        # time = CPU time: a shell spinning in a wait loop and one asleep look alike in the other columns.
+        ps = run_limited(["ps", "-o", "pid,ppid,pgid,stat,wchan:24,etimes,time,args", "-s", str(p.pid)])
         parts.append("processes in play.sh's session:\n" + ps)
         pids = [ln.split()[0] for ln in ps.splitlines()[1:] if ln.split() and ln.split()[0].isdigit()]
-        if pids:
-            parts.append("signal masks (hex):\n" + run(
-                ["grep", "-H", "-E", "^(SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):"] + [f"/proc/{x}/status" for x in pids]))
     except Exception as e:                          # noqa: BLE001
         parts.append(f"processes: (failed: {e!r})")
+    if pids:
+        try:
+            parts.append("signal masks (hex):\n" + run_limited(
+                ["grep", "-H", "-E", "^(SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):"] + [f"/proc/{x}/status" for x in pids]))
+        except Exception as e:                      # noqa: BLE001
+            parts.append(f"signal masks: (failed: {e!r})")
+        try:
+            parts.append("open files (fd links):\n" + run_limited(["ls", "-l"] + [f"/proc/{x}/fd" for x in pids]))
+        except Exception as e:                      # noqa: BLE001
+            parts.append(f"open files: (failed: {e!r})")
     if root is not None:
         try:
             runs = sorted((pathlib.Path(root) / "data/runs").glob("*"))
@@ -276,8 +320,8 @@ class Signals(unittest.TestCase):
                 return ""
             out, _ = p.communicate(timeout=timeout)
             return out
-        except subprocess.TimeoutExpired:
-            self.fail(f"play.sh did not return within {timeout} s of the signal\n" + snapshot(p, root))
+        except subprocess.TimeoutExpired as e:
+            self.fail(f"play.sh did not return within {timeout} s of the signal\n" + snapshot(p, root, e.output))
 
     def check_end(self, p, root, data, saves, stub, rc, signalled, lock, timeout=30, reader_gone=False,
                   title_started=True, helpers=False):
@@ -487,6 +531,37 @@ class Signals(unittest.TestCase):
         r = subprocess.run(["bash", str(temp / "lock.sh"), "build", "t", str(cmd)], env=dict(env, CMD_EXIT="7"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         self.assertEqual(r.returncode, 7)
+
+    def test_snapshot_on_timeout(self):
+        # The timeout path itself, so it runs in every CI run: a shell that never returns, with a sleeping child that
+        # keeps the stdout pipe, started the way start() starts play.sh (own session, stdout a pipe).
+        sh = ("echo before-the-timeout; /bin/sleep 600 & echo $! > \"$1/child.pid\"; wait")
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="play-signals-snap-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p = subprocess.Popen(["bash", "-c", sh, "snap", str(tmp)], text=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                             preexec_fn=signals_at_default)
+        self.addCleanup(self.reap, p)
+        for _ in range(200):
+            if (tmp / "child.pid").exists() and (tmp / "child.pid").read_text().strip():
+                break
+            time.sleep(0.05)
+        child = (tmp / "child.pid").read_text().strip()
+        inode = os.fstat(p.stdout.fileno()).st_ino
+        t0 = time.monotonic()
+        with self.assertRaises(AssertionError) as cm:
+            self.finish(p, 1, False, tmp)
+        took = time.monotonic() - t0
+        msg = str(cm.exception)
+        self.assertIn("did not return within 1 s", msg)
+        self.assertIn("before-the-timeout", msg, "the output read so far is missing")
+        self.assertRegex(msg, rf"(?m)^\s*{child}\s", "the child is not in the process list")
+        self.assertIn("SigCgt:", msg)
+        self.assertIn(f"pipe:[{inode}]", msg.split("open files", 1)[-1], "no fd link shows the test's pipe")
+        self.assertIn(f"from pipe:[{inode}]", msg)
+        self.assertLess(took, 1 + 5, f"the snapshot took {took - 1:.1f} s")
+        # a root with no run folder: text, no exception
+        self.assertIsInstance(snapshot(p, tmp / "nothing-here"), str)
 
 
 if __name__ == "__main__":
