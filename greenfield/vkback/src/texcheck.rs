@@ -36,6 +36,42 @@ pub(crate) struct InPlacePending {
 /// Bytes compared per submission.
 const BATCH: u64 = 256 << 20;
 
+/// The main pass's time by phase (`texcheck timing` line).
+#[derive(Default)]
+struct PassTimes {
+    prepare: std::time::Duration,
+    alloc: std::time::Duration,
+    submit: std::time::Duration,
+    /// The CPU compare, the report lines and the files (`files` is also given apart).
+    compare: std::time::Duration,
+    files: std::time::Duration,
+    free: std::time::Duration,
+    buffers: u64,
+    batches: u64,
+    bytes: u64,
+}
+
+impl PassTimes {
+    fn line(&self, total: std::time::Duration, d: &crate::dev::Dev) -> String {
+        let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
+        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
+        format!(
+            "texcheck timing: {:.0} ms in all (the renderer waits this long); fill prepare {:.0} ms; readback buffers {:.0} ms ({} made, host-cached type {}); submissions {:.0} ms ({}); compare {:.0} ms over {} MB (of which files {:.0} ms); free {:.0} ms",
+            ms(total),
+            ms(self.prepare),
+            ms(self.alloc),
+            self.buffers,
+            if d.find_mem(u32::MAX, cached).is_some() { "present" } else { "absent: write-combined fallback" },
+            ms(self.submit),
+            self.batches,
+            ms(self.compare),
+            self.bytes >> 20,
+            ms(self.files),
+            ms(self.free),
+        )
+    }
+}
+
 impl VulkanBackend {
     /// Runs the check; returns the report lines. Writes the worst textures' two contents to
     /// `<dir>/texcheck-<id>-{title,image}.bin`.
@@ -56,6 +92,10 @@ impl VulkanBackend {
             .collect();
         let (mut same, mut differ, mut differ_dirty, mut failed) = (0u64, 0u64, 0u64, 0u64);
         let mut worst: Vec<(f64, u64)> = vec![];
+        // Where the pass's time goes (one "texcheck timing" line): it runs inside a present, so its length
+        // is how long the renderer stops.
+        let t_all = crate::tick::Tick::now();
+        let mut tm = PassTimes::default();
         let mut i = 0;
         while i < ids.len() {
             // One batch: fills prepared, readback buffers made, one submission, compare.
@@ -67,21 +107,38 @@ impl VulkanBackend {
                 i += 1;
                 let (Some(img), Some(info)) = (self.images.get(&id).copied(), self.fill_info.get(&id).cloned()) else { continue };
                 let n0 = work.len();
-                if !matches!(self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, false, true), Ok(crate::fill::Prepared::Yes)) || work.len() != n0 + 1 {
+                let t = crate::tick::Tick::now();
+                let prepared = self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, false, true);
+                tm.prepare += t.elapsed();
+                if !matches!(prepared, Ok(crate::fill::Prepared::Yes)) || work.len() != n0 + 1 {
                     failed += 1;
                     continue;
                 }
                 self.gpu_filled -= 1;
                 let len = work[n0].bytes;
-                let (Ok(a), Ok(b)) = (self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true), self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true)) else {
-                    work.pop();
-                    failed += 1;
-                    continue;
+                // Host-cached readbacks: the compare below reads every byte on the CPU, and the plain
+                // `buffer(.., true)` type is write-combined on RADV, whose uncached reads stopped the
+                // renderer for ~170 s in the city (research/texcheck-stall-20261211.md).
+                let t = crate::tick::Tick::now();
+                let (a, b) = (self.d.buffer_readback(len, vk::BufferUsageFlags::TRANSFER_DST), self.d.buffer_readback(len, vk::BufferUsageFlags::TRANSFER_DST));
+                tm.alloc += t.elapsed();
+                let (a, b) = match (a, b) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (a, b) => {
+                        for buf in [a, b].into_iter().flatten() {
+                            self.d.free_buf(buf);
+                        }
+                        work.pop();
+                        failed += 1;
+                        continue;
+                    },
                 };
+                tm.buffers += 2;
                 bytes += len;
                 batch.push((id, a, b, len));
             }
             let layout = self.detile.1;
+            let t = crate::tick::Tick::now();
             let r = self.one_shot_timed(|cb| unsafe {
                 let d = &self.d;
                 crate::fill::record_detile(d, layout, cb, &work);
@@ -93,11 +150,15 @@ impl VulkanBackend {
                 let bar = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[bar], &[], &[]);
             });
+            tm.submit += t.elapsed();
+            tm.batches += 1;
             if let Err(e) = r {
                 out.push(format!("texcheck: submission failed: {e}"));
                 break;
             }
             for (w, (id, a, b, len)) in work.iter().zip(batch) {
+                let t = crate::tick::Tick::now();
+                tm.bytes += len;
                 let info = self.fill_info[&id].clone();
                 let (ta, tb) = unsafe { (std::slice::from_raw_parts(a.ptr, len as usize), std::slice::from_raw_parts(b.ptr, len as usize)) };
                 // Per subresource: bytes that differ (only those the image holds).
@@ -142,17 +203,24 @@ impl VulkanBackend {
                     ));
                     worst.push((frac, id));
                     if worst.len() <= 6 {
+                        let tf = crate::tick::Tick::now();
                         let _ = std::fs::write(dir.join(format!("texcheck-{id:x}-title.bin")), ta);
                         let _ = std::fs::write(dir.join(format!("texcheck-{id:x}-image.bin")), tb);
+                        tm.files += tf.elapsed();
                     }
                 }
                 let _ = w;
+                tm.compare += t.elapsed();
+                let t = crate::tick::Tick::now();
                 self.d.free_buf(a);
                 self.d.free_buf(b);
+                tm.free += t.elapsed();
             }
+            let t = crate::tick::Tick::now();
             for t in temps {
                 self.d.free_buf(t);
             }
+            tm.free += t.elapsed();
         }
         self.fill_ring = ring;
         self.live = live;
@@ -160,6 +228,7 @@ impl VulkanBackend {
             "texcheck: {} textures shown and GPU-filled: same {same}, differ {differ} (not dirty) + {differ_dirty} (dirty, refill pending), not checked {failed}",
             ids.len()
         ));
+        out.push(tm.line(t_all.elapsed(), &self.d));
         out.extend(self.texcheck_inplace_start());
         out
     }
