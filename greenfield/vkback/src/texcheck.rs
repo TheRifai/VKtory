@@ -52,16 +52,19 @@ struct PassTimes {
 }
 
 impl PassTimes {
-    fn line(&self, total: std::time::Duration, d: &crate::dev::Dev) -> String {
+    /// `main` is the main pass, `in_place` the in-place pass's queueing (its compare comes at a later
+    /// present). The memory type is a device-wide test, not the type each buffer got.
+    fn line(&self, main: std::time::Duration, in_place: std::time::Duration, d: &crate::dev::Dev) -> String {
         let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
         let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
         format!(
-            "texcheck timing: {:.0} ms in all (the renderer waits this long); fill prepare {:.0} ms; readback buffers {:.0} ms ({} made, host-cached type {}); submissions {:.0} ms ({}); compare {:.0} ms over {} MB (of which files {:.0} ms); free {:.0} ms",
-            ms(total),
+            "texcheck timing: main pass {:.0} ms inside one present; in-place queueing {:.0} ms; fill prepare {:.0} ms; readback buffers {:.0} ms ({} made; device has a host-cached coherent type: {}); submissions {:.0} ms ({}); compare {:.0} ms over {} MB (of which files {:.0} ms); free {:.0} ms",
+            ms(main),
+            ms(in_place),
             ms(self.prepare),
             ms(self.alloc),
             self.buffers,
-            if d.find_mem(u32::MAX, cached).is_some() { "present" } else { "absent: write-combined fallback" },
+            if d.find_mem(u32::MAX, cached).is_some() { "yes" } else { "no (write-combined fallback)" },
             ms(self.submit),
             self.batches,
             ms(self.compare),
@@ -228,8 +231,11 @@ impl VulkanBackend {
             "texcheck: {} textures shown and GPU-filled: same {same}, differ {differ} (not dirty) + {differ_dirty} (dirty, refill pending), not checked {failed}",
             ids.len()
         ));
-        out.push(tm.line(t_all.elapsed(), &self.d));
-        out.extend(self.texcheck_inplace_start());
+        let main = t_all.elapsed();
+        let t = crate::tick::Tick::now();
+        let in_place = self.texcheck_inplace_start();
+        out.push(tm.line(main, t.elapsed(), &self.d));
+        out.extend(in_place);
         out
     }
 
