@@ -1,7 +1,6 @@
 //! Parsed `VICTORY_*` switches and the `toggled!` convenience macro.
 
 use std::env::VarError;
-#[cfg(any(windows, test))]
 use victory_core::env::Switch;
 #[cfg(windows)]
 use victory_core::env::{SwitchCheck, validate_switches as validate_switch_list};
@@ -63,6 +62,42 @@ pub(crate) static VKBACK_DEDUPE: Switch<bool> = Switch::new(
     |s| (s == "check").then_some(true).ok_or_else(|| "expected 'check'".to_owned()),
 );
 
+// Owner: victory-gpu write guards. Reduce repeat write faults by leaving a
+// recently opened block writable briefly. Remove when the write tracker no
+// longer needs a rest interval to avoid repeated faults.
+#[cfg(any(windows, test))]
+pub(crate) static GUARD_REST: Switch<std::time::Duration> = Switch::new(
+    "VICTORY_GUARD_REST",
+    || std::time::Duration::from_micros(3000),
+    |s| {
+        s.parse::<u64>()
+            .ok()
+            .filter(|&us| us != 1)
+            .map(std::time::Duration::from_micros)
+            .ok_or_else(|| "expected 0 (off) or a whole number of microseconds of at least 2".to_owned())
+    },
+);
+
+// Owner: victory-gpu DXGI mode reporting. Override the dimensions reported
+// to the title for display-mode checks. Remove when mode reporting uses the
+// host display's dimensions and no longer needs the override.
+pub(crate) static DISPLAY_MODE: Switch<(u32, u32)> = Switch::new(
+    "VICTORY_DISPLAY_MODE",
+    || (3840, 2160),
+    |s| {
+        // These ranges come from fork base a9b1784. Their source is unknown.
+        // Confirm the bounds against documented console mode limits or mode lists
+        // captured on the console with displays at and around both boundaries.
+        const WIDTH: std::ops::RangeInclusive<u32> = 640..=7680;
+        const HEIGHT: std::ops::RangeInclusive<u32> = 360..=4320;
+        let size = s.split_once(['x', 'X']).and_then(|(w, h)| {
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        size.filter(|(w, h)| WIDTH.contains(w) && HEIGHT.contains(h))
+            .ok_or_else(|| format!("expected WxH with width {WIDTH:?} and height {HEIGHT:?}"))
+    },
+);
+
 /// Validates the switches used by victory-gpu before the title is read.
 /// An injected lookup checks values without changing their startup cache.
 pub fn validate_switches(
@@ -70,7 +105,9 @@ pub fn validate_switches(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let switches: [&dyn SwitchCheck; 4] = [&VIEW_THREADS, &FAST_CORES, &SHADER_KEY, &VKBACK_DEDUPE];
+        let switches: [&dyn SwitchCheck; 6] = [
+            &VIEW_THREADS, &FAST_CORES, &SHADER_KEY, &VKBACK_DEDUPE, &GUARD_REST, &DISPLAY_MODE,
+        ];
         validate_switch_list(&switches, lookup)
     }
     #[cfg(not(windows))]
@@ -159,6 +196,45 @@ mod tests {
                 let err = switch.parse_raw(Ok(bad.into())).unwrap_err();
                 assert!(err.contains(name) && err.contains(&format!("{bad:?}")), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn guard_rest_accepts_off_and_counts_of_at_least_two_microseconds() {
+        use std::time::Duration;
+
+        assert_eq!(GUARD_REST.parse_raw(Err(VarError::NotPresent)), Ok(Duration::from_micros(3000)));
+        for zero in ["0", " 0 ", "00", "+0"] {
+            assert_eq!(GUARD_REST.parse_raw(Ok(zero.into())), Ok(Duration::ZERO), "{zero:?}");
+        }
+        for two in ["02", "+2"] {
+            assert_eq!(GUARD_REST.parse_raw(Ok(two.into())), Ok(Duration::from_micros(2)), "{two:?}");
+        }
+        for us in [2, 3000, u64::MAX] {
+            assert_eq!(GUARD_REST.parse_raw(Ok(format!(" {us} "))), Ok(Duration::from_micros(us)));
+        }
+        for bad in ["", "1", "01", "+1", "-2", "2.5", "off", "18446744073709551616"] {
+            let err = GUARD_REST.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_GUARD_REST") && err.contains(&format!("{bad:?}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn display_mode_checks_both_dimension_bounds() {
+        assert_eq!(DISPLAY_MODE.parse_raw(Err(VarError::NotPresent)), Ok((3840, 2160)));
+        for (text, size) in [
+            ("640x360", (640, 360)),
+            ("7680X4320", (7680, 4320)),
+            (" 1920 X 1080 ", (1920, 1080)),
+        ] {
+            assert_eq!(DISPLAY_MODE.parse_raw(Ok(text.into())), Ok(size));
+        }
+        for bad in [
+            "", "1080p", "1920x", "1920x1080x60", "-1920x1080",
+            "639x360", "7681x2160", "640x359", "3840x4321", "4294967296x1080",
+        ] {
+            let err = DISPLAY_MODE.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_DISPLAY_MODE") && err.contains(&format!("{bad:?}")), "{err}");
         }
     }
 
