@@ -1079,6 +1079,9 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
     `BUILD_1_0_2_1`; applied on every run, `windows.rs`): the title's own GPU hang check ends it when a wait
     takes too long (#16, "The title exits with code 1 seconds after reaching the world"). Needed today: removing
     them first needs the cause fixed (what the check measures and why our timing trips it), then delete.
+  - **Four switches that patch the title's own code** (`victory-loader/src/title_fixes.rs`, owner's yes of 2026-12-14
+    for these four only, off by default): an exception to the goal above. Each goes when its removal condition (at its
+    switch's definition) is met. What they are: [learnings/title-bug-fixes.md](learnings/title-bug-fixes.md).
   - **`console_insn` instruction patches:** emulating Zen 2-only instructions (`clzero`, `monitorx`/`mwaitx`) on
     CPUs without them is CPU support and stays; on by default it also *rewrites* the title's code at each such
     place after the first fault (`VICTORY_PATCH_WAITS`, `VICTORY_PATCH_CLZERO`) to avoid the exception cost.

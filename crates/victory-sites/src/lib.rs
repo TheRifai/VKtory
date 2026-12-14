@@ -7,6 +7,13 @@
 //! signatures): docs/asset-policy.md.
 
 mod b1_0_2_1;
+mod title_fixes;
+
+pub use title_fixes::Call;
+
+
+
+
 
 /// One build of the title executable we have facts for.
 #[derive(Debug)]
@@ -19,6 +26,11 @@ pub struct Build {
     pub watchdog: &'static [Patch<'static>],
     /// The range allocator fixes, applied unless `VICTORY_ALLOC_LOCK=0` (victory-loader `hooks.rs`).
     pub range_allocator: Option<RangeAllocator>,
+
+
+
+
+
     /// Functions the diagnostics hook engine may count (`VICTORY_HOOKS`).
     pub sites: &'static [Site],
 }
@@ -143,6 +155,25 @@ mod tests {
         }
     }
 
+    /// Every call the title fixes redirect.
+    fn fix_calls(b: &Build) -> Vec<&Call> {
+        let mut calls = Vec::new();
+
+
+
+        calls
+    }
+
+    #[test]
+    fn title_fix_calls_go_to_their_targets() {
+        for b in BUILDS {
+            for c in fix_calls(b) {
+                assert_eq!(c.goes_to(), Some(c.target), "{}: {} at {:#x}", b.label, c.what, c.rva);
+            }
+        }
+    }
+
+
     #[test]
     fn site_records_are_complete() {
         for b in BUILDS {
@@ -166,6 +197,7 @@ mod tests {
                 ranges.push((r.free_test.what, (r.free_test.rva, r.free_test.expect.len())));
                 ranges.push((r.call_what, r.call_range()));
             }
+            ranges.extend(fix_calls(b).iter().map(|c| (c.what, (c.rva, c.bytes.len()))));
             ranges.extend(b.sites.iter().map(|s| (s.name, (s.rva, s.displaced))));
             for (i, (name, r)) in ranges.iter().enumerate() {
                 for (other, o) in &ranges[..i] {

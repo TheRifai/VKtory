@@ -48,6 +48,10 @@ fxceless (BC7 rotation in BCPack).
   The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
   case set.
 
+
+
+
+
 - Timed pad lines in the keys file (`crates/victory-hle/src/modules/gameinput/script.rs`,
   `gameinput/mod.rs`): own implementation, no code copied. Studied: ReVIctory's step runner pad
   (`crates/victory-hle/src/bench.rs` `BenchPad`/`pad_state()`, 688d587, by zeex64) and larp's input
