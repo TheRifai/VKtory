@@ -215,13 +215,14 @@ const CONVERTER: &str = "libdxil-spirv";
 /// Which file is loaded depends on the probe's run path and on `LD_LIBRARY_PATH`, so the system's
 /// loader is asked (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does: it lists the libraries and does not
 /// start the program). A probe that does not name the library has it linked in, and its own bytes
-/// say everything (a script that starts another probe would hide that one: `VKB_DXIL_PROBE` is the
-/// program itself). `Err`: a file cannot be read, or the probe names the library and the loader does
+/// say everything. That is loud: a script that starts another probe looks the same, and a change of
+/// that one would go unseen (`VKB_DXIL_PROBE` is the program itself). `Err`: a file cannot be read, or the probe names the library and the loader does
 /// not say where it is.
 fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     let mut parts = vec![read(probe)?];
     if !parts[0].windows(CONVERTER.len()).any(|w| w == CONVERTER.as_bytes()) {
+        eprintln!("vkback: WARNING {} does not name {CONVERTER}: the shader cache is keyed by the probe file's bytes alone", probe.display());
         return Ok(parts);
     }
     let o = Command::new(probe).env("LD_TRACE_LOADED_OBJECTS", "1").output().map_err(|e| format!("{}: {e}", probe.display()))?;
@@ -439,3 +440,5 @@ pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod key_tests;

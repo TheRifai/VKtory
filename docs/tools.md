@@ -407,14 +407,21 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   - victory-shader: its `src` in token form (`crates/victory-shader/build/srchash.rs`: comments, doc comments and
     `#[cfg(test)]` code do not count), its Cargo.toml, every `VICTORY_*` switch's value and the host settings;
   - translate-dir: its `main.rs` in token form, its Cargo.toml and its Cargo.lock (every crate it links, at its version);
-  - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one);
+  - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one).
+    A probe that does not name the library is keyed by its own bytes alone, with a WARNING line on stderr;
   - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
-  - vkback's own functions that call these tools and add to their answer (`STORES` in `greenfield/vkback/build.rs`,
-    token form). A new helper of theirs that changes what is stored goes into that list.
+  - the functions of vkback that start these tools for a translation, read and add to their answers and make the row
+    (`STORES` in `greenfield/vkback/build/stores.rs`, token form). `src/shader/key_tests.rs` checks the list: a tool
+    started elsewhere, a row made elsewhere, a constant of ours read by a listed function, or its call of one of ours
+    that is neither in the key nor named there with a reason fails the test. What it cannot see: code that changes a
+    finished row in a function named there (`PASS_ON`) or on the row's way (`Tools::prepare`, `Tools::obtain`, the
+    database's writer). Whoever edits those decides.
 - **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
   `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
   gives every crate (the version line, the edition, the features of thiserror, zlib-rs and blake3). An edition change
   is a change of the translator: bump `TRANSLATOR_VERSION` with it.
+  Also the library's debug variables `DXIL_SPIRV_GRAPHVIZ_PATH` and `DXIL_SPIRV_STRUCTURIZE_TEST_PATH`: only a library
+  built with `DXIL_SPIRV_DEBUG_DUMPING` reads them.
   `rect-gs` is keyed by its bytes inside each database (`Tools::rect_tool`).
 - **To read what the source's token form leaves out:** `cargo test -p victory-shader what_the_key_leaves_out -- --ignored --nocapture`.
 - A new key is cold: its shaders are translated once more, by the warm step or during play.

@@ -179,6 +179,9 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   `libdxil-spirv-c-shared.so.2`, which the probe loads from its build folder. Building the library again at another
   commit left the probe's bytes, the key and every stored SPIR-V as they were. How to spot such a gap: run `ldd` on each tool
   whose bytes stand for "what it does".
+- **A hand-kept list needs a test that reads the code**: the key's list of vkback's own functions was made on 2026-12-14
+  and missed the warm step's own call of translate-dir the same day (a review found it). A change there would have filled
+  an old key with other rows. Now one function starts translate-dir for both ways, and `key_tests.rs` finds a missing one.
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 

@@ -148,8 +148,15 @@ const WRITER_LIMIT: usize = 256 << 20;
 /// One translation as the tools made it.
 struct Made {
     meta: Vec<u8>,
-    spirv: Vec<u8>,
+    spirv: Arc<Vec<u8>>,
     dxil: Option<Vec<u8>>,
+}
+
+impl Made {
+    /// Its row in the database.
+    fn into_row(self, stage: &str, hash: &str) -> Write {
+        Write::Shader { hash: hash.to_owned(), base: push_base_of(stage), meta: self.meta, spirv: self.spirv, dxil: self.dxil }
+    }
 }
 
 /// `spirv_words`' check on a row without reading its SPIR-V: the length
@@ -366,13 +373,12 @@ impl Tools {
         };
         let made = self.make(stage, hash).map_err(&said)?;
         let t = parse(stage, &made.meta).map_err(&said)?;
-        let spirv = Arc::new(made.spirv);
         let key = stem(stage, hash);
         if self.writer.is_some() {
             // Until the writer has committed the row, a maker reads the SPIR-V here.
-            lk(&self.mem.code).insert(key.clone(), spirv.clone());
+            lk(&self.mem.code).insert(key.clone(), made.spirv.clone());
         }
-        self.store(Write::Shader { hash: hash.to_owned(), base: push_base_of(stage), meta: made.meta, spirv, dxil: made.dxil }).map_err(&said)?;
+        self.store(made.into_row(stage, hash)).map_err(&said)?;
         self.mem.made.fetch_add(1, Relaxed);
         Ok(self.keep(key, t))
     }
@@ -461,7 +467,7 @@ impl Tools {
                 stage_of.insert(hash, stage);
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).args(self.host.args()).output();
+        let _ = self.run_translate_dir(&tin, &tout);
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -486,18 +492,14 @@ impl Tools {
                     let i = next.fetch_add(1, Relaxed);
                     let Some((d, hash)) = found.get(i) else { break };
                     let Some(stage) = stage_of.get(hash.as_str()) else { continue };
-                    let Ok(raw) = std::fs::read(d.join(format!("{hash}.meta.json"))) else { continue };
-                    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
                     let Ok(container) = std::fs::read(tin.join(format!("{stage}-{hash}.bin"))) else { continue };
-                    // The base as translate-dir's folder names the stage (the batch always did).
-                    let base = push_base_of(&d.file_name().unwrap().to_string_lossy());
-                    let spv = dir.join(format!("{hash}.b{base}.spv"));
-                    let made = self.probe_one((stage, hash, base), d, meta, &container, &spv);
+                    let spv = dir.join(format!("{hash}.spv"));
+                    let made = self.entry_from(stage, hash, d, &container, &spv);
                     let _ = std::fs::remove_file(&spv);
                     let Ok(made) = made else { continue };
                     let batch = {
                         let mut w = lk(&waiting);
-                        w.push(Write::Shader { hash: hash.clone(), base, meta: made.meta, spirv: Arc::new(made.spirv), dxil: made.dxil });
+                        w.push(made.into_row(stage, hash));
                         if w.len() >= 16 { std::mem::take(&mut *w) } else { vec![] }
                     };
                     if !batch.is_empty() {
@@ -522,13 +524,19 @@ impl Tools {
         r
     }
 
+    /// translate-dir over the containers in `from`, its answers into `to`: what a translation asks
+    /// of it, for one shader (`translate_one`) and for many (`prepare`).
+    fn run_translate_dir(&self, from: &Path, to: &Path) -> std::io::Result<std::process::Output> {
+        Command::new(&self.translate_dir).arg(from).arg(to).args(self.host.args()).output()
+    }
+
     /// translate-dir over the one container in `dir`: the folder its output has the shader in.
     fn translate_one(&self, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
         let (tmp_in, tmp_out) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let o = Command::new(&self.translate_dir).arg(&tmp_in).arg(&tmp_out).args(self.host.args()).output().map_err(|e| e.to_string())?;
+        let o = self.run_translate_dir(&tmp_in, &tmp_out).map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
         }
@@ -544,8 +552,14 @@ impl Tools {
     fn make_in(&self, stage: &str, hash: &str, dir: &Path) -> Result<Made, String> {
         let container = self.container(stage, hash)?;
         let out = self.translate_one(stage, hash, dir, &container)?;
-        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join(format!("{hash}.meta.json"))).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        self.probe_one((stage, hash, push_base_of(stage)), &out, meta, &container, &dir.join("out.spv"))
+        self.entry_from(stage, hash, &out, &container, &dir.join("out.spv"))
+    }
+
+    /// The entry of the shader translate-dir left in `folder`: its meta read, then dxil-probe.
+    fn entry_from(&self, stage: &str, hash: &str, folder: &Path, container: &[u8], spv: &Path) -> Result<Made, String> {
+        let meta = std::fs::read(folder.join(format!("{hash}.meta.json"))).map_err(|e| e.to_string())?;
+        let meta = serde_json::from_slice(&meta).map_err(|e| e.to_string())?;
+        self.probe_one((stage, hash, push_base_of(stage)), folder, meta, container, spv)
     }
 
     /// dxil-probe over the shader translate-dir left in `dir`, writing `spv`: the entry as it is
@@ -575,7 +589,7 @@ impl Tools {
         spirv_words(&spirv).map_err(|e| format!("dxil-spirv: {e}"))?;
         // The DXIL too (the rectangle geometry stage reads it, `dxil`; else a second translate-dir
         // run per shader). Without it the shader still counts: `dxil` makes it again.
-        Ok(Made { meta: serde_json::to_vec(&meta).unwrap(), spirv, dxil: std::fs::read(&dxil).ok() })
+        Ok(Made { meta: serde_json::to_vec(&meta).unwrap(), spirv: Arc::new(spirv), dxil: std::fs::read(&dxil).ok() })
     }
 
     /// For the periodic line: where the run's shaders came from and what is not written yet.
