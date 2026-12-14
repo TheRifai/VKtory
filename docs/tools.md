@@ -69,8 +69,12 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - **Answers:** why a frame with a new pipeline was late: shaders being translated, the workers' queue, the driver, or a
   save of our pipeline cache running beside it (the driver keeps the cache locked while it is copied out).
 - **Run:** any run; `grep -aE 'for pipelines before this present|pipeline cache save' <run>/vk.log`. Both lines carry ms
-  since the backend's start, so one can be laid over the other. Waits are logged from 33.3 ms, the six slowest
-  pipelines named: `[object key queued Q read R driver D ms, done at T, C ms of the driver's beside a save's copy]`.
+  since the backend's start, so one can be laid over the other. A present's line comes when its draws waited 33.3 ms or
+  more in all (or the on-screen text showed): `waited S s` runs to the present and holds the rest of the frame,
+  `N waits from A to B ms, W ms in all` is the waiting alone. The six longest pipelines are named: `[object key queued Q
+  read R driver D ms, done at T, C ms of the driver's beside a save's copy]`. The save at exit is in `log.txt`.
+- **Is the lock real on this driver:** `cargo test -p vkback --lib --locked -- --ignored --nocapture waitlog` in `greenfield`
+  (compiles only, draws nothing; needs a saved cache of 50 MB or more, which it only reads).
 - **Limits:** a pipeline the renderer makes itself (no workers left) is not named; "beside" means at the same time, not
   yet that one waited for the other. Whether the cache was loaded, empty or off is in `log.txt` (`pipeline cache`).
 

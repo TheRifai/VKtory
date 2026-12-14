@@ -123,8 +123,8 @@ pub struct Hold {
     dropped: u64,
     /// The first pipeline wait since the last frame shown.
     stall_began: Option<Instant>,
-    /// The part of the waits since then that went to shaders being translated (waitlog.rs).
-    translating: Duration,
+    /// The draws' waits since the last present, for the log.
+    waits: crate::waitlog::Waits,
     /// The current draw's wait began (for `STUCK`).
     wait_began: Option<Instant>,
     last_line: Option<Instant>,
@@ -291,7 +291,9 @@ impl VulkanBackend {
 
     /// The draw's wait is over (made, failed or given up).
     pub(crate) fn wait_over(&mut self) {
-        self.hold.wait_began = None;
+        if let Some(began) = self.hold.wait_began.take() {
+            self.hold.waits.add(began, Instant::now());
+        }
     }
 
     /// Live: waits for the next translation job to end (5 ms at most, then the caller looks
@@ -304,7 +306,7 @@ impl VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let began = Instant::now();
         crate::xlate::wait(Duration::from_millis(5));
-        self.hold.translating += began.elapsed();
+        self.hold.waits.translating += began.elapsed();
         self.pf(what, t0);
         true
     }
@@ -369,14 +371,14 @@ impl VulkanBackend {
             self.hold.stats.0 += 1;
             self.hold.stats.3 += stalled;
             self.hold.stats.4 = self.hold.stats.4.max(stalled);
-            let translating = std::mem::take(&mut self.hold.translating);
-            if stalled >= crate::waitlog::LOG_WAIT || self.hold.last_line.is_some() {
+            let waits = std::mem::take(&mut self.hold.waits);
+            if waits.total() >= crate::waitlog::LOG_WAIT || self.hold.last_line.is_some() {
                 let (done, total) = self.hold_counts();
                 let key = |id: u64| match self.pipelines.get(&id).and_then(|info| crate::warm::key(info, &self.cfg.shaders)) {
                     Some(k) => k[..4].iter().map(|b| format!("{b:02x}")).collect(),
                     None => "no key".to_string(),
                 };
-                let tail = crate::waitlog::wait_tail(began, began + stalled, translating, &|id| self.hold.batch.contains(&id), &key);
+                let tail = waits.tail(&|id| self.hold.batch.contains(&id), &key);
                 log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up){tail}", stalled.as_secs_f64()));
             }
         }

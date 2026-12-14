@@ -506,7 +506,8 @@ impl Workers {
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::waitlog::making(job.id, job.queued, || make(&dev, cache, &job)))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let made = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let r = if crate::shaderstore::is_warm_id(job.id) { made() } else { crate::waitlog::making(job.id, job.queued, made) };
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
                 }
