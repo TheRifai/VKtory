@@ -621,7 +621,7 @@ impl Tools {
     /// The build of the `rect-gs` tool (BLAKE3 of the binary, as `tools_fingerprint` keys the
     /// shader cache): part of a rectangle geometry stage's key, so a changed `rect_list_gs` is not
     /// hidden by stages an older tool made.
-    pub(super) fn rect_tool(&self) -> &'static str {
+    pub(crate) fn rect_tool(&self) -> &'static str {
         static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         TOOL.get_or_init(|| std::fs::read(self.translate_dir.with_file_name("rect-gs")).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
     }

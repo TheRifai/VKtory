@@ -33,7 +33,7 @@
 //! "Key" here is [`mark_key`]: on RADV, the pipeline's key without the depth bias numbers.
 //!
 //! The built mark: a pipeline let go is marked in the translations database (one per translator
-//! key) with this driver's id (`shaderdb::Write::Built`, `pipejob::driver_id`), and later runs read
+//! key) under this driver's, its cache folder's and our recipe's name (`shaderdb::Write::Built`, marks.rs), and later runs read
 //! the marks at their start (`shaderstore::read_start`) and do not build those again. The hold: the
 //! title's input poll (victory-hle `gameinput`, PE side) asks [`hold_state`] through `OP_LIVE_HOLD`
 //! and sees pads at rest and no keys while it is held.
@@ -100,28 +100,14 @@ pub fn parse(on: Option<&str>, hold: Option<&str>, limit: Option<&str>) -> Resul
     Ok(Switches { on, hold, hold_limit: Duration::from_secs(secs) })
 }
 
-/// What a built mark stands for: this driver (`pipejob::driver_id`) and the Mesa disk cache that
-/// holds the builds, named by its folder (`MESA_SHADER_CACHE_DIR`; unset: Mesa's default, "default").
-/// A run with another folder (a cold test) keeps marks of its own, so it neither trusts nor spoils
-/// the normal ones. `None`, no marks read or written, when Mesa's disk cache is off
-/// (`MESA_SHADER_CACHE_DISABLE` = true or 1): nothing would keep the builds.
-pub fn mark_scope(driver: &str, disable: Option<&std::ffi::OsStr>, dir: Option<&std::ffi::OsStr>) -> Option<String> {
-    if disable.is_some_and(|v| v == "true" || v == "1") {
-        return None;
-    }
-    let folder = match dir {
-        Some(d) => blake3::hash(d.as_encoded_bytes()).to_hex()[..16].to_string(),
-        None => "default".into(),
-    };
-    Some(format!("{driver}-mesa-{folder}"))
-}
-
 /// The live start: the build-ahead state if `VKB_BUILD_AHEAD=1` (a bad value stops the start).
-pub fn init(driver: Option<String>) -> Option<Ahead> {
+/// `marks`: the name of this run's marks (marks.rs), asked for only then.
+pub fn init(marks: impl FnOnce() -> Result<String, String>) -> Option<Ahead> {
     let s = parse(crate::envc!("VKB_BUILD_AHEAD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD").ok(), crate::envc!("VKB_BUILD_AHEAD_HOLD_S").ok()).unwrap_or_else(|e| panic!("{e}"));
     if !s.hold {
         HOLD_OVER.store(true, Relaxed);
     }
+    let driver = s.on.then(marks).and_then(|m| m.map_err(|e| eprintln!("vkback: build ahead: no built marks read or kept in this run: {e}")).ok());
     Ahead::at_start(s, driver)
 }
 
@@ -486,7 +472,7 @@ pub struct Ahead {
     /// Keys built ahead by this translator and driver: in this run, and in earlier runs as the
     /// store's `built` table says (`loaded`). The mark is written when a build is let go.
     built: FxSet<[u8; 16]>,
-    /// [`mark_scope`]: what the mark stands for; `None`: no marks.
+    /// marks.rs: what the mark stands for; `None`: no marks.
     pub driver: Option<String>,
     pub hold: Hold,
     listed: u64,
@@ -1155,18 +1141,6 @@ mod tests {
             assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64);
         }
         assert!(kept >= 1000 && let_go >= 1000, "both orders seen ({kept} kept, {let_go} let go)");
-    }
-
-    #[test]
-    fn a_mark_names_the_mesa_cache_it_relies_on() {
-        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
-        assert_eq!(mark_scope("1002-7550-aa", None, None).as_deref(), Some("1002-7550-aa-mesa-default"));
-        let cold = mark_scope("1002-7550-aa", None, os("/tmp/cold")).unwrap();
-        assert!(cold.starts_with("1002-7550-aa-mesa-") && cold != "1002-7550-aa-mesa-default");
-        assert_ne!(mark_scope("d", None, os("/tmp/a")), mark_scope("d", None, os("/tmp/b")));
-        assert_eq!(mark_scope("d", os("true"), None), None, "no disk cache: no marks");
-        assert_eq!(mark_scope("d", os("1"), os("/x")), None);
-        assert!(mark_scope("d", os("false"), None).is_some());
     }
 
     #[test]

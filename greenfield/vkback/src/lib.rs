@@ -85,6 +85,7 @@ use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
 mod listrec;
 mod sync;
 pub mod maporder;
+pub mod marks;
 pub(crate) mod gpuprof;
 pub mod notes;
 pub mod landing;
