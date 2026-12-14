@@ -422,7 +422,7 @@ pub(crate) extern "system" fn create_uav(
 /// such view is made here, so the table, its records and vkback all see the one view.
 fn placed_view(unordered: bool, resource: [u32; 14], desc: [u32; 16], clean: bool) -> View {
     if clean {
-        View::Placed(unordered, crate::resource::without_filler(&resource), clean::view_words(unordered, &desc))
+        View::Placed(unordered, crate::resource::without_filler(&resource), clean::view_words(unordered, resource[0], &desc))
     } else {
         View::Placed(unordered, resource, desc)
     }
@@ -854,7 +854,7 @@ mod tests {
         // What a view read back from its record has: no filler words, no junk.
         let bare = crate::resource::without_filler(&resource);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
-        let cleaned = |unordered: bool, desc: &[u32; 16]| Some(View::Placed(unordered, bare, clean::view_words(unordered, desc)));
+        let cleaned = |unordered: bool, desc: &[u32; 16]| Some(View::Placed(unordered, bare, clean::view_words(unordered, bare[0], desc)));
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource || *r == bare,

@@ -6,9 +6,11 @@ says when the last one naming a shape is gone.
 
 ## Current state (2026-12-14)
 
-- **The table still grows.** Two causes were measured; one is fixed, one is open.
-- **Cause 1, fixed: junk between the fields.** `descriptor/clean.rs` zeroes the words of a placed view's
-  description that no field covers, where the view is made. `VICTORY_VIEW_CLEAN=0` keeps them.
+- **The table still grows.** Two causes were measured; a fix for one is in, not yet confirmed in the game;
+  the other is open.
+- **Cause 1: junk between the fields.** `descriptor/clean.rs` zeroes the words of a placed view's
+  description that no field covers, where the view is made. `VICTORY_VIEW_CLEAN=0` keeps them. Only unit
+  tests so far.
 - **Cause 2, open: buffers of ever new sizes.** A buffer view's shape holds NumElements, the stride and
   the buffer's width, so each new combination is a new shape.
 - Past 4,194,304 shapes each new placed view is a table entry, kept for the run.
@@ -43,6 +45,5 @@ city, untimed, counters on every new shape, commit ed553fd plus a diagnostic.
 - **A view of no known dimension** keeps its whole union.
 - **No reader sees a difference:** vkback's `viewdesc` test decodes random descriptions as the title wrote
   them and cleaned.
-- **A view that does not fit its resource** (a texture view of a buffer) would lose words vkback's buffer
-  decoder reads, since that one goes by the resource. The run above made none: every view of a buffer had
-  the buffer dimension.
+- **A view of a buffer that says it is something else** keeps its whole union: vkback's slot write and
+  `range::buffer_range` go by the resource and read it as a buffer view. The run above logged none.

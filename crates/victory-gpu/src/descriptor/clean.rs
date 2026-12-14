@@ -150,7 +150,11 @@ const fn used_words(unordered: bool, dimension: u32) -> Option<usize> {
 
 /// `desc`, the 16 words of a placed view's description, with zeros where no field is: the padding
 /// before a shader view's union, the union past what the view's dimension uses, and [`CONSOLE`].
-pub(crate) fn view_words(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+/// `resource` is the dimension of the resource it describes. A view of a buffer that says it is of
+/// anything else keeps its whole union: `range::buffer_range` and vkback's slot write take such a
+/// view for a buffer's, by its resource, and read that view's fields.
+pub(crate) fn view_words(unordered: bool, resource: u32, desc: &[u32; 16]) -> [u32; 16] {
+    const BUFFER: u32 = 1;
     let mut words = *desc;
     let union = if unordered {
         offset_of!(UavDesc, union)
@@ -160,7 +164,8 @@ pub(crate) fn view_words(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     if !unordered {
         words[SRV_PADDING].fill(0);
     }
-    if let Some(used) = used_words(unordered, desc[1]) {
+    let fits = resource != BUFFER || desc[1] == BUFFER;
+    if let Some(used) = used_words(unordered, desc[1]).filter(|_| fits) {
         words[union + used..DESCRIPTION].fill(0);
     }
     words[CONSOLE].fill(0);

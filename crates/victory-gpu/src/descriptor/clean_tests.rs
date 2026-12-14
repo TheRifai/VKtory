@@ -33,10 +33,29 @@ const UAV_USED: [(u32, usize); 8] = [
 /// No view dimension: such a view keeps its whole union.
 const NO_DIMENSION: u32 = 0x40;
 
-/// Every kind of placed view: whether it is unordered access, its dimension, and which of its 16
-/// words are its own (the rest is junk).
-fn kinds() -> Vec<(bool, u32, [bool; 16])> {
-    let kind = |unordered: bool, dimension: u32, used: usize| {
+/// A kind of placed view.
+struct Kind {
+    unordered: bool,
+    dimension: u32,
+    /// The dimension of the resource it describes.
+    of: u32,
+    /// Which of its 16 words are its own (the rest is junk).
+    own: [bool; 16],
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let view = if self.unordered { "UAV" } else { "SRV" };
+        write!(f, "{view} {} of a resource {}", self.dimension, self.of)
+    }
+}
+
+/// Every kind of placed view, and the views of buffers that say they are something else: those are
+/// read as buffer views (`range::buffer_range`, vkback), so they keep their whole union.
+fn kinds() -> Vec<Kind> {
+    const BUFFER: u32 = 1;
+    const TEXTURE_2D: u32 = 3;
+    let kind = |unordered: bool, dimension: u32, of: u32, used: usize| {
         let union = if unordered { 2 } else { 4 };
         let own = std::array::from_fn(|k| {
             k < union && (unordered || k != 3)
@@ -44,18 +63,37 @@ fn kinds() -> Vec<(bool, u32, [bool; 16])> {
                 || k == 10
                 || k == 11
         });
-        (unordered, dimension, own)
+        Kind {
+            unordered,
+            dimension,
+            of,
+            own,
+        }
     };
-    let srv = SRV_USED.iter().map(|&(d, used)| kind(false, d, used));
-    let uav = UAV_USED.iter().map(|&(d, used)| kind(true, d, used));
-    srv.chain(uav)
-        .chain([kind(false, NO_DIMENSION, 6), kind(true, NO_DIMENSION, 8)])
-        .collect()
+    let mut all = Vec::new();
+    for (unordered, table, whole) in [(false, &SRV_USED[..], 6), (true, &UAV_USED[..], 8)] {
+        for &(dimension, used) in table {
+            let of = if dimension == BUFFER {
+                BUFFER
+            } else {
+                TEXTURE_2D
+            };
+            all.push(kind(unordered, dimension, of, used));
+            if dimension != BUFFER {
+                all.push(kind(unordered, dimension, BUFFER, whole));
+            }
+        }
+        all.push(kind(unordered, NO_DIMENSION, TEXTURE_2D, whole));
+    }
+    all
 }
 
-/// A resource description no other test uses (the table is one for all of them).
-fn resource_of(test: u32, kind: usize) -> [u32; 14] {
-    std::array::from_fn(|k| 0x5ee0_0000 | test << 16 | (kind as u32) << 8 | k as u32)
+/// A resource description of dimension `of` that no other test uses (the table is one for all).
+fn resource_of(test: u32, kind: usize, of: u32) -> [u32; 14] {
+    let mut words =
+        std::array::from_fn(|k| 0x5ee0_0000 | test << 16 | (kind as u32) << 8 | k as u32);
+    words[0] = of;
+    words
 }
 
 /// A word that differs for every `n`.
@@ -96,8 +134,14 @@ fn junk_between_a_views_fields_makes_no_new_views() {
     let slots = [0u64; 4];
     let at = slots.as_ptr() as u64;
     let mut found = Vec::new();
-    for (i, (unordered, dimension, own)) in kinds().into_iter().enumerate() {
-        let mut resource = resource_of(1, i);
+    for (i, kind) in kinds().into_iter().enumerate() {
+        let Kind {
+            unordered,
+            dimension,
+            of,
+            own,
+        } = kind;
+        let mut resource = resource_of(1, i, of);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         desc[1] = dimension;
         for n in 0..VIEWS {
@@ -112,20 +156,15 @@ fn junk_between_a_views_fields_makes_no_new_views() {
             place(unordered, &resource, &desc, at);
         }
         let (shapes, entries) = held(&resource);
-        found.push((
-            if unordered { "UAV" } else { "SRV" },
-            dimension,
-            shapes,
-            entries,
-        ));
+        found.push((kind.to_string(), shapes, entries));
     }
     let wrong: Vec<_> = found
         .iter()
-        .filter(|&&(_, _, shapes, entries)| (shapes, entries) != (1, 1))
+        .filter(|&&(_, shapes, entries)| (shapes, entries) != (1, 1))
         .collect();
     assert!(
         wrong.is_empty(),
-        "(view, dimension, shapes, entries) of {VIEWS} views each, want 1 and 1: {wrong:?}"
+        "(view, shapes, entries) of {VIEWS} views each, want 1 and 1: {wrong:?}"
     );
 }
 
@@ -135,8 +174,14 @@ fn every_word_of_a_view_tells_it_apart() {
     let slots = [0u64; 4];
     let at = slots.as_ptr() as u64;
     let words = || unsafe { *(at as *const [u32; 3]) };
-    for (i, (unordered, dimension, own)) in kinds().into_iter().enumerate() {
-        let resource = resource_of(2, i);
+    for (i, kind) in kinds().into_iter().enumerate() {
+        let Kind {
+            unordered,
+            dimension,
+            of,
+            own,
+        } = kind;
+        let resource = resource_of(2, i, of);
         // Past 1 TiB too: a table entry.
         for high in [0xd, 0x100] {
             let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
@@ -149,29 +194,19 @@ fn every_word_of_a_view_tells_it_apart() {
                 let mut other = desc;
                 other[k] ^= 1;
                 place(unordered, &resource, &other, at);
-                assert!(
-                    seen.insert(words()),
-                    "unordered {unordered} dimension {dimension} word {k}"
-                );
+                assert!(seen.insert(words()), "{kind} word {k}");
             }
             for k in (0..14).filter(|k| ![1, 13].contains(k)) {
                 let mut other = resource;
                 other[k] ^= 0x100_0000;
                 place(unordered, &other, &desc, at);
-                assert!(
-                    seen.insert(words()),
-                    "unordered {unordered} dimension {dimension} resource word {k}"
-                );
+                assert!(seen.insert(words()), "{kind} resource word {k}");
             }
             for k in (0..16).filter(|&k| !own[k]) {
                 let mut other = desc;
                 other[k] ^= 1;
                 place(unordered, &resource, &other, at);
-                assert_eq!(
-                    words(),
-                    first,
-                    "unordered {unordered} dimension {dimension} junk word {k}"
-                );
+                assert_eq!(words(), first, "{kind} junk word {k}");
             }
         }
     }
@@ -182,8 +217,14 @@ fn every_word_of_a_view_tells_it_apart() {
 fn a_record_gives_back_the_view_without_its_junk() {
     let slots = [0u64; 4];
     let at = slots.as_ptr() as u64;
-    for (i, (unordered, dimension, own)) in kinds().into_iter().enumerate() {
-        let resource = resource_of(3, i);
+    for (i, kind) in kinds().into_iter().enumerate() {
+        let Kind {
+            unordered,
+            dimension,
+            of,
+            own,
+        } = kind;
+        let resource = resource_of(3, i, of);
         let mut bare = resource;
         (bare[1], bare[13]) = (0, 0);
         for high in [0xd, 0x100] {
@@ -194,7 +235,7 @@ fn a_record_gives_back_the_view_without_its_junk() {
             assert_eq!(
                 view(at),
                 Some(View::Placed(unordered, bare, want)),
-                "unordered {unordered} dimension {dimension}"
+                "{kind}"
             );
         }
     }
@@ -203,8 +244,17 @@ fn a_record_gives_back_the_view_without_its_junk() {
 /// `VICTORY_VIEW_CLEAN=0`: the view as the title wrote it, so its record too.
 #[test]
 fn switched_off_every_word_stays() {
-    for (i, (unordered, dimension, _)) in kinds().into_iter().enumerate() {
-        let resource = resource_of(4, i);
+    for (
+        i,
+        Kind {
+            unordered,
+            dimension,
+            of,
+            ..
+        },
+    ) in kinds().into_iter().enumerate()
+    {
+        let resource = resource_of(4, i, of);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         desc[1] = dimension;
         assert_eq!(

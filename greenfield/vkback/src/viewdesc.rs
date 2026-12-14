@@ -156,6 +156,12 @@ pub fn structure(d: &[u32; 10]) -> u64 {
     u64::from(d[o]) | u64::from(d[o + 1]) << 32
 }
 
+/// Whether a placed view is a buffer view: by the resource it describes, not by the dimension it
+/// states (a ray-tracing structure's view aside, which is asked first).
+pub fn placed_buffer(resource: &[u32; 14]) -> bool {
+    resource[0] == 1
+}
+
 /// A buffer view's `(FirstElement, NumElements, StructureByteStride, raw)`.
 pub fn buffer(srv: bool, d: &[u32; 10]) -> (u64, u64, u32, bool) {
     let at = |o: usize, field: usize| d[o + word(field)];
@@ -439,8 +445,8 @@ mod tests {
         let mut changed = 0;
         for srv in [true, false] {
             // Every dimension, and values that are none.
-            for dimension in (0..=12).chain([0x40, u32::MAX]) {
-                for n in 0..4_000u32 {
+            for (dimension, resource) in (0..=12).chain([0x40, u32::MAX]).flat_map(|d| (0..=4).map(move |r| (d, r))) {
+                for n in 0..1_000u32 {
                     let mut raw: [u32; 16] = std::array::from_fn(|_| next());
                     // Small values too: mips, slices and planes that exist, flags and formats that count.
                     if n % 2 == 0 {
@@ -448,14 +454,15 @@ mod tests {
                     }
                     raw[0] = if n % 3 == 0 { [22, 47, 120, 88, 93, 39, 0][n as usize / 3 % 7] } else { raw[0] % 133 };
                     raw[1] = dimension;
-                    let cleaned = clean::view_words(!srv, &raw);
+                    let cleaned = clean::view_words(!srv, resource, &raw);
+                    let of_buffer = placed_buffer(&std::array::from_fn(|k| if k == 0 { resource } else { 0 }));
                     changed += u32::from(cleaned != raw);
                     let (a, b): (&[u32; 10], &[u32; 10]) = (raw.first_chunk().unwrap(), cleaned.first_chunk().unwrap());
                     let read = |d: &[u32; 10]| {
                         (
                             (d[0], d[1]),
                             // The readers of one kind of view are asked for that kind, as `write_slot` does.
-                            (dimension == 1).then(|| buffer(srv, d)),
+                            of_buffer.then(|| buffer(srv, d)),
                             (srv && dimension == SRV_STRUCTURE).then(|| structure(d)),
                             [(1, 1), (9, 6), (15, 4096)].map(|(mips, layers)| range(srv, d, mips, layers)),
                             srv.then(|| srv_min_lod(d).to_bits()),
@@ -465,12 +472,12 @@ mod tests {
                             (srv && dimension == 4).then(|| d[SRV_UNION]),
                         )
                     };
-                    assert_eq!(read(a), read(b), "srv {srv}: {raw:x?}");
+                    assert_eq!(read(a), read(b), "srv {srv} resource {resource}: {raw:x?}");
                     assert_eq!(raw[10..12], cleaned[10..12], "the address");
                 }
             }
         }
-        assert!(changed > 100_000, "the descriptions had junk to take out: {changed}");
+        assert!(changed > 120_000, "the descriptions had junk to take out: {changed}");
     }
 
     #[test]

@@ -114,7 +114,8 @@ mod tests {
         for n in 0..20_000u32 {
             let mut resource: [u32; 14] = std::array::from_fn(|_| next());
             let mut desc: [u32; 16] = std::array::from_fn(|_| next());
-            (resource[0], desc[1], desc[11]) = (1, 1, 0xd);
+            // Every view dimension: a view of a buffer is read as a buffer view, whatever it says it is.
+            (resource[0], desc[1], desc[11]) = (1, n % 13, 0xd);
             desc[0] %= 133;
             for unordered in [false, true] {
                 // The 64-bit first element stays small: its product with the stride is no overflow test.
