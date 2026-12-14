@@ -179,9 +179,13 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   `libdxil-spirv-c-shared.so.2`, which the probe loads from its build folder. Building the library again at another
   commit left the probe's bytes, the key and every stored SPIR-V as they were. How to spot such a gap: run `ldd` on each tool
   whose bytes stand for "what it does".
-- **A hand-kept list needs a test that reads the code**: the key's list of vkback's own functions was made on 2026-12-14
-  and missed the warm step's own call of translate-dir the same day (a review found it). A change there would have filled
-  an old key with other rows. Now one function starts translate-dir for both ways, and `key_tests.rs` finds a missing one.
+- **Key on a file, not on a list of functions**: on 2026-12-14 the key first named vkback's own functions one by one. The
+  list missed the warm step's own call of translate-dir the same day, and the test that was to find such gaps had to
+  guess from names what Rust's compiler knows (43 exceptions for 187 lines of code, and three gaps in it at the next
+  review). Now all that decides a row is in one file, `shader/row.rs`; the key takes the file, the compiler keeps the
+  row's parts private, and a short test says that nobody else starts the tools or makes a row.
+- **The batch lost a row when one hash was asked for under two stages** (until 2026-12-14): it kept the stage by hash, and
+  translate-dir's answer does not say which stage was asked for. Each stage has its own folder and run now.
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 

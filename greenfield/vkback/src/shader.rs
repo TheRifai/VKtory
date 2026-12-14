@@ -41,7 +41,7 @@ pub struct Translated {
     /// The wave sizes dxil-spirv reads from the DXIL (`Waves`); `None` from a cache made before
     /// vkback kept them in the meta.
     pub waves: Option<Waves>,
-    /// A vertex shader's input signature, from its container (`fmt::input_signature`: semantic
+    /// A vertex shader's input signature, from its container (`input_signature`: semantic
     /// name, index, register, system value), for the pipeline's vertex input. Kept in the meta
     /// (`vs_inputs`) when the shader is translated, so the renderer needs no container.
     pub inputs: Option<Vec<(String, u32, u32, u32)>>,
@@ -51,46 +51,6 @@ pub struct Translated {
     pub kept_per_lane: Option<String>,
 }
 
-/// A program's wave sizes as dxil-spirv reports them (dxil-probe's `wave` and `hwave`, from
-/// `dxil_spv_converter_get_compute_wave_size_range` and `..._heuristic_{min,max}_wave_size`): the
-/// `[WaveSize]` range the DXIL declares (victory-shader sets it where the console's lanes matter,
-/// lower.rs `s.wave_size`) and dxil-spirv's suggestion (wave32 for groups of up to 32 threads with
-/// subgroup operations). vkd3d-proton picks the subgroup size from the same numbers
-/// (vkd3d-shader dxil.c:1713-1765, state.c:3195-3283); `pipejob::subgroup_size` mirrors it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Waves {
-    pub min: u32,
-    pub max: u32,
-    pub preferred: u32,
-    pub heuristic_min: u32,
-    pub heuristic_max: u32,
-}
-
-impl Waves {
-    /// From dxil-probe's JSON line.
-    pub fn from_probe(stdout: &str) -> Option<Waves> {
-        let line = stdout.lines().find(|l| l.contains("\"status\""))?;
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        Self::from_meta(&serde_json::json!({ "waves": { "wave": v["wave"], "hwave": v["hwave"] } }))
-    }
-
-    /// From a cached meta file's `waves` (written by `keep_in_meta`).
-    fn from_meta(meta: &serde_json::Value) -> Option<Waves> {
-        let a = |k: &str, i: usize| meta["waves"][k][i].as_u64().map(|x| x as u32);
-        Some(Waves { min: a("wave", 0)?, max: a("wave", 1)?, preferred: a("wave", 2)?, heuristic_min: a("hwave", 0)?, heuristic_max: a("hwave", 1)? })
-    }
-
-    /// Keeps the numbers in a meta file's JSON (the one place their format is written).
-    fn keep_in_meta(self, meta: &mut serde_json::Value) {
-        meta["waves"] = serde_json::json!({ "wave": [self.min, self.max, self.preferred], "hwave": [self.heuristic_min, self.heuristic_max] });
-    }
-}
-
-/// Push block base (words) of a console stage.
-pub fn push_base_of(stage: &str) -> u32 {
-    if stage == "pixel" || stage == "PS" { 32 } else { 0 }
-}
-
 /// A translation's key in `Mem`: the hash, with the push base when it is not 0 (the stem of the
 /// SPIR-V file's name while the cache was files).
 fn stem(stage: &str, hash: &str) -> String {
@@ -98,11 +58,6 @@ fn stem(stage: &str, hash: &str) -> String {
         0 => hash.to_owned(),
         base => format!("{hash}.b{base}"),
     }
-}
-
-/// A console stage whose container carries the input signature the pipeline needs.
-fn has_inputs(stage: &str) -> bool {
-    stage == "vertex"
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,17 +111,6 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// What the translator is told of the device (victory-shader `set_vkback_host`): its widest subgroup
-/// and whether it is AMD hardware. translate-dir's `--host`, so in its fingerprint and the cache's key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Host {
-    pub lanes: u32,
-    pub rdna: bool,
-    /// dxil-probe's `--device` with `lanes`: the smallest subgroup, DenormPreserve for 16- and 64-bit floats.
-    pub min_lanes: u32,
-    pub denorm: [bool; 2],
-}
-
 impl Host {
     pub fn of(instance: &ash::Instance, phys: ash::vk::PhysicalDevice) -> Result<Host, String> {
         let (mut v12, mut v13) = (ash::vk::PhysicalDeviceVulkan12Properties::default(), ash::vk::PhysicalDeviceVulkan13Properties::default());
@@ -194,14 +138,6 @@ impl Host {
             instance.destroy_instance(None);
             host
         }
-    }
-
-    pub(crate) fn args(self) -> [String; 2] {
-        ["--host".into(), format!("{},{}", self.lanes, self.rdna as u8)]
-    }
-
-    pub fn probe_args(self) -> [String; 2] {
-        ["--device".into(), format!("{},{},{},{}", self.min_lanes, self.lanes, self.denorm[0] as u8, self.denorm[1] as u8)]
     }
 }
 
@@ -253,14 +189,14 @@ fn tools_fingerprint(translate_dir: &Path, converter: &[Vec<u8>]) -> Result<Stri
     Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
-/// `cache_folder`'s name: BLAKE3 of translate-dir's two words, vkback's own (`VKBACK_STORES_HASH`,
-/// build.rs: what it asks of the tools and adds to their answer), `converter`'s parts, what
+/// `cache_folder`'s name: BLAKE3 of translate-dir's two words, vkback's own (`VKBACK_ROW_HASH`,
+/// build.rs: row.rs, what it asks of the tools and adds to their answer), `converter`'s parts, what
 /// dxil-probe is told of the device, and the value of `DXIL_SPIRV_CONFIG` (`config`), from which the
 /// library takes settings that change what it writes.
-fn folder_name(said: &str, stores: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
+fn folder_name(said: &str, row: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
     let mut h = blake3::Hasher::new();
     // Each part by its own hash: no two lists of parts read as one text.
-    for part in [said.as_bytes(), stores.as_bytes(), host.probe_args()[1].as_bytes()] {
+    for part in [said.as_bytes(), row.as_bytes(), host.probe_args()[1].as_bytes()] {
         h.update(blake3::hash(part).as_bytes());
     }
     // Not set and set to nothing are two settings.
@@ -333,7 +269,7 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(S
     if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-14? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
-    Ok((folder_name(&said, env!("VKBACK_STORES_HASH"), &converter, host, std::env::var_os("DXIL_SPIRV_CONFIG").as_deref()), build))
+    Ok((folder_name(&said, env!("VKBACK_ROW_HASH"), &converter, host, std::env::var_os("DXIL_SPIRV_CONFIG").as_deref()), build))
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the
@@ -402,36 +338,17 @@ pub fn samplers(meta: &serde_json::Value) -> Vec<SamplerDesc> {
         .unwrap_or_default()
 }
 
-/// (user dwords, root descriptors in the order the probe numbers them). `Err`: the meta is not
-/// of the shape translate-dir writes (an object with a `user_data` list of number rows and
-/// number lists of roots); it was `unwrap`ped, a panic on the translation thread (audit A25).
-pub fn interface(meta: &serde_json::Value) -> Result<(u32, Vec<(char, u32)>), String> {
-    let rows = meta["user_data"].as_array().ok_or("meta: no user_data list")?;
-    let mut max = 0u64;
-    for u in rows {
-        max = max.max(u[0].as_u64().ok_or_else(|| format!("meta: user_data entry {u} has no index"))? + 1);
-    }
-    let dwords = (max as u32).div_ceil(4) * 4;
-    let mut roots = vec![];
-    for (k, c) in [("root_cbvs", 'c'), ("root_srvs", 's'), ("root_uavs", 'u')] {
-        for s in meta[k].as_array().into_iter().flatten() {
-            roots.push((c, s.as_u64().ok_or_else(|| format!("meta: {k} entry {s} is not a number"))? as u32));
-        }
-    }
-    Ok((dwords, roots))
-}
-
 /// An entry of the cache as it was kept in files (before 2026-11-28), checked as a row is checked
 /// when it is read, for the import (`vk-store import`): its meta as a row holds it. A vertex
 /// shader's (`vertex_container`) gets the container's input signature, which a translation made
-/// now has from the start (`Tools::probe_one`).
+/// now has from the start (row.rs `probe_one`).
 pub fn checked_meta(meta: &[u8], spirv: &[u8], vertex_container: Option<&[u8]>) -> Result<Vec<u8>, String> {
     spirv_words(spirv)?;
     parse("", meta)?;
     let Some(container) = vertex_container else { return Ok(meta.to_vec()) };
     let mut v: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
     if v.get("vs_inputs").is_none() {
-        v["vs_inputs"] = serde_json::json!(crate::fmt::input_signature(container));
+        v["vs_inputs"] = serde_json::json!(input_signature(container));
     }
     Ok(serde_json::to_vec(&v).unwrap())
 }
@@ -440,7 +357,10 @@ fn samplers_len(m: &serde_json::Value) -> u32 {
     m["static_samplers"].as_u64().unwrap_or(0) as u32
 }
 
+mod row;
 mod tools;
+pub use row::{input_signature, interface, push_base_of, Host, Waves};
+use row::has_inputs;
 pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS};
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 //! The translator's tools over the shader databases: `Tools` (translate, look up, keep) and `Mem`
 //! (what a live run knows in memory, so its renderer reads no file). shader.rs has the overview.
+use super::row::{rect_ps, Made, Programs};
 use super::*;
 use crate::fx::{FxMap, FxSet};
 use crate::shaderdb::{self, Kind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -126,9 +126,7 @@ pub struct ToolSet {
     /// A folder for the tools' input and output files while they run (they are processes that
     /// read and write files); each call makes its own folder in it and removes it.
     pub scratch: PathBuf,
-    pub translate_dir: PathBuf,
-    pub probe: PathBuf,
-    pub host: Host,
+    pub(super) programs: Programs,
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
     pub writer: Option<Arc<shaderdb::Writer>>,
@@ -145,20 +143,6 @@ impl std::ops::Deref for Tools {
 /// about a thousand translations.
 const WRITER_LIMIT: usize = 256 << 20;
 
-/// One translation as the tools made it.
-struct Made {
-    meta: Vec<u8>,
-    spirv: Arc<Vec<u8>>,
-    dxil: Option<Vec<u8>>,
-}
-
-impl Made {
-    /// Its row in the database.
-    fn into_row(self, stage: &str, hash: &str) -> Write {
-        Write::Shader { hash: hash.to_owned(), base: push_base_of(stage), meta: self.meta, spirv: self.spirv, dxil: self.dxil }
-    }
-}
-
 /// `spirv_words`' check on a row without reading its SPIR-V: the length
 /// (`shaderdb::Interface` says why no more). The words are checked by whoever reads them.
 fn looks_whole(len: u64) -> Result<(), String> {
@@ -172,7 +156,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf, host: Host) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, db, scratch, translate_dir, probe, host, mem: Arc::default(), writer: None }))
+        Tools(Arc::new(ToolSet { containers, db, scratch, programs: Programs { translate_dir, probe, host }, mem: Arc::default(), writer: None }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -182,7 +166,7 @@ impl Tools {
         let m2 = mem.clone();
         let writer = shaderdb::Writer::start(Some(db.clone()), source.clone(), WRITER_LIMIT, Box::new(move |w| m2.written(w)));
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, translate_dir, probe, host, mem, writer: Some(writer) }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, programs: Programs { translate_dir, probe, host }, mem, writer: Some(writer) }))
     }
 
     /// The tool binaries a live run cannot do without, each with why: `translate-dir` and
@@ -190,8 +174,8 @@ impl Tools {
     /// it every rectangle list quietly draws as triangles, the half-square grid over the screen
     /// (2026-11-27, faces f1: a copied translate-dir without rect-gs). Empty when all are there.
     pub fn missing(&self) -> Vec<String> {
-        let rect = self.translate_dir.with_file_name("rect-gs");
-        [(&self.translate_dir, "translate-dir (no shader translates)"), (&self.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
+        let rect = self.programs.translate_dir.with_file_name("rect-gs");
+        [(&self.programs.translate_dir, "translate-dir (no shader translates)"), (&self.programs.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
             .into_iter()
             .filter(|(p, _)| !p.is_file())
             .map(|(p, why)| format!("{} missing: {why}", p.display()))
@@ -305,7 +289,7 @@ impl Tools {
     /// start, on a translation thread): how many interfaces.
     pub fn preload(&self) -> Result<usize, String> {
         let mut rows = vec![];
-        let tool = self.rect_tool();
+        let tool = self.programs.rect_tool();
         let stages = shaderdb::with(&self.db, Kind::Translations, |d| {
             d.interfaces(|hash, base, row| {
                 if looks_whole(row.spirv_len).is_ok() {
@@ -329,7 +313,7 @@ impl Tools {
         let mut t = parse(stage, &row.meta)?;
         if has_inputs(stage) && t.inputs.is_none() {
             // A row without the signature (none is written so; the import adds it): from the container.
-            t.inputs = Some(crate::fmt::input_signature(&self.container(stage, hash)?));
+            t.inputs = Some(input_signature(&self.container(stage, hash)?));
         }
         Ok(t)
     }
@@ -372,13 +356,13 @@ impl Tools {
             None => e,
         };
         let made = self.make(stage, hash).map_err(&said)?;
-        let t = parse(stage, &made.meta).map_err(&said)?;
+        let t = parse(stage, made.meta()).map_err(&said)?;
         let key = stem(stage, hash);
         if self.writer.is_some() {
             // Until the writer has committed the row, a maker reads the SPIR-V here.
-            lk(&self.mem.code).insert(key.clone(), made.spirv.clone());
+            lk(&self.mem.code).insert(key.clone(), made.spirv().clone());
         }
-        self.store(made.into_row(stage, hash)).map_err(&said)?;
+        self.store(made.into_row()).map_err(&said)?;
         self.mem.made.fetch_add(1, Relaxed);
         Ok(self.keep(key, t))
     }
@@ -447,8 +431,8 @@ impl Tools {
         }
     }
 
-    /// Translates many shaders at once: translate-dir over a folder a stage (parallel; its answers
-    /// do not say which stage was asked for), then dxil-probe in threads; written by this process, some shaders a transaction, so another process's writes
+    /// Translates many shaders at once: translate-dir (`Programs::batch`), then dxil-probe in
+    /// threads; written by this process, some shaders a transaction, so another process's writes
     /// get their turn and a kill loses little. How many were made.
     pub fn prepare(&self, wanted: &[(String, String)]) -> usize {
         // Not there, or there and unusable (made again, counted: `usable`).
@@ -457,26 +441,7 @@ impl Tools {
             return 0;
         }
         let Ok(dir) = self.scratch_new("batch") else { return 0 };
-        let stages: std::collections::BTreeSet<&str> = todo.iter().map(|(stage, _)| stage.as_str()).collect();
-        // (stage, folder, hash) of every translated shader
-        let mut found = vec![];
-        for stage in stages {
-            let (tin, tout) = (dir.join(stage).join("in"), dir.join(stage).join("out"));
-            std::fs::create_dir_all(&tin).unwrap();
-            for (_, hash) in todo.iter().filter(|(st, _)| st == stage) {
-                if let Ok(c) = self.container(stage, hash) {
-                    let _ = std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c);
-                }
-            }
-            let _ = self.run_translate_dir(&tin, &tout);
-            for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
-                for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                    if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
-                        found.push((stage, d.path(), h.to_owned()));
-                    }
-                }
-            }
-        }
+        let found = self.programs.batch(&todo, |stage, hash| self.container(stage, hash).ok(), &dir);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let ok = std::sync::atomic::AtomicUsize::new(0);
         let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
@@ -490,15 +455,11 @@ impl Tools {
             for _ in 0..8 {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
-                    let Some((stage, d, hash)) = found.get(i) else { break };
-                    let Ok(container) = std::fs::read(dir.join(stage).join("in").join(format!("{stage}-{hash}.bin"))) else { continue };
-                    let spv = dir.join(stage).join(format!("{hash}.spv"));
-                    let made = self.entry_from(stage, hash, d, &container, &spv);
-                    let _ = std::fs::remove_file(&spv);
-                    let Ok(made) = made else { continue };
+                    let Some(answered) = found.get(i) else { break };
+                    let Ok(made) = self.programs.finish(answered) else { continue };
                     let batch = {
                         let mut w = lk(&waiting);
-                        w.push(made.into_row(stage, hash));
+                        w.push(made.into_row());
                         if w.len() >= 16 { std::mem::take(&mut *w) } else { vec![] }
                     };
                     if !batch.is_empty() {
@@ -518,77 +479,9 @@ impl Tools {
     /// Translates the shader: translate-dir, then dxil-probe, in a scratch folder of this call.
     fn make(&self, stage: &str, hash: &str) -> Result<Made, String> {
         let dir = self.scratch_new(hash)?;
-        let r = self.make_in(stage, hash, &dir);
+        let r = self.container(stage, hash).and_then(|c| self.programs.one(stage, hash, &c, &dir));
         let _ = std::fs::remove_dir_all(&dir);
         r
-    }
-
-    /// translate-dir over the containers in `from`, its answers into `to`: what a translation asks
-    /// of it, for one shader (`translate_one`) and for many (`prepare`).
-    fn run_translate_dir(&self, from: &Path, to: &Path) -> std::io::Result<std::process::Output> {
-        Command::new(&self.translate_dir).arg(from).arg(to).args(self.host.args()).output()
-    }
-
-    /// translate-dir over the one container in `dir`: the folder its output has the shader in.
-    fn translate_one(&self, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
-        let (tmp_in, tmp_out) = (dir.join("in"), dir.join("out"));
-        std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
-        let name = format!("{stage}-{hash}.bin");
-        std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let o = self.run_translate_dir(&tmp_in, &tmp_out).map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
-        }
-        let mut found = None;
-        for d in std::fs::read_dir(&tmp_out).map_err(|e| e.to_string())?.flatten() {
-            if d.path().join(format!("{hash}.dxil")).exists() {
-                found = Some(d.path());
-            }
-        }
-        found.ok_or_else(|| format!("victory-shader failed on {name}: {}", std::fs::read_to_string(tmp_out.join("failures.tsv")).unwrap_or_default()))
-    }
-
-    fn make_in(&self, stage: &str, hash: &str, dir: &Path) -> Result<Made, String> {
-        let container = self.container(stage, hash)?;
-        let out = self.translate_one(stage, hash, dir, &container)?;
-        self.entry_from(stage, hash, &out, &container, &dir.join("out.spv"))
-    }
-
-    /// The entry of the shader translate-dir left in `folder`: its meta read, then dxil-probe.
-    fn entry_from(&self, stage: &str, hash: &str, folder: &Path, container: &[u8], spv: &Path) -> Result<Made, String> {
-        let meta = std::fs::read(folder.join(format!("{hash}.meta.json"))).map_err(|e| e.to_string())?;
-        let meta = serde_json::from_slice(&meta).map_err(|e| e.to_string())?;
-        self.probe_one((stage, hash, push_base_of(stage)), folder, meta, container, spv)
-    }
-
-    /// dxil-probe over the shader translate-dir left in `dir`, writing `spv`: the entry as it is
-    /// kept. The meta is translate-dir's with the probe's wave sizes and, for a vertex shader, its
-    /// container's input signature.
-    fn probe_one(&self, (stage, hash, base): (&str, &str, u32), dir: &Path, mut meta: serde_json::Value, container: &[u8], spv: &Path) -> Result<Made, String> {
-        let (dwords, roots) = interface(&meta)?;
-        let root_arg = roots.iter().map(|(c, s)| format!("{c}:{s}")).collect::<Vec<_>>().join(",");
-        let dxil = dir.join(format!("{hash}.dxil"));
-        let mut cmd = Command::new(&self.probe);
-        cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string()).args(self.host.probe_args());
-        if !root_arg.is_empty() {
-            cmd.arg("--root").arg(&root_arg);
-        }
-        let said = cmd.output().map_err(|e| e.to_string()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let out = match said {
-            Ok(out) if out.contains("\"status\":\"ok\"") => out,
-            other => return Err(format!("dxil-spirv: {}", other.unwrap_or_else(|e| e))),
-        };
-        if let Some(w) = Waves::from_probe(&out) {
-            w.keep_in_meta(&mut meta);
-        }
-        if has_inputs(stage) {
-            meta["vs_inputs"] = serde_json::json!(crate::fmt::input_signature(container));
-        }
-        let spirv = std::fs::read(spv).map_err(|e| format!("dxil-spirv: {}: {e}", spv.display()))?;
-        spirv_words(&spirv).map_err(|e| format!("dxil-spirv: {e}"))?;
-        // The DXIL too (the rectangle geometry stage reads it, `dxil`; else a second translate-dir
-        // run per shader). Without it the shader still counts: `dxil` makes it again.
-        Ok(Made { meta: serde_json::to_vec(&meta).unwrap(), spirv: Arc::new(spirv), dxil: std::fs::read(&dxil).ok() })
     }
 
     /// For the periodic line: where the run's shaders came from and what is not written yet.
@@ -622,27 +515,19 @@ impl Tools {
             Err(e) => db_error(&e),
         }
         let dir = self.scratch_new(&format!("dxil-{hash}"))?;
-        let r = self.container(stage, hash).and_then(|c| self.translate_one(stage, hash, &dir, &c)).and_then(|out| std::fs::read(out.join(format!("{hash}.dxil"))).map_err(|e| e.to_string()));
+        let r = self.container(stage, hash).and_then(|c| self.programs.dxil(stage, hash, &c, &dir));
         let _ = std::fs::remove_dir_all(&dir);
-        let dxil = r.map_err(|e| format!("translate-dir made no DXIL of {stage}-{hash}: {e}"))?;
-        if let Err(e) = self.store(Write::Dxil { hash: hash.to_owned(), dxil: dxil.clone() }) {
+        let (dxil, row) = r.map_err(|e| format!("translate-dir made no DXIL of {stage}-{hash}: {e}"))?;
+        if let Err(e) = self.store(row) {
             db_error(&e);
         }
         Ok(dxil)
     }
 
-    /// The build of the `rect-gs` tool (BLAKE3 of the binary, as `cache_folder` keys dxil-probe in the
-    /// shader cache): part of a rectangle geometry stage's key, so a changed `rect_list_gs` is not
-    /// hidden by stages an older tool made.
-    pub(super) fn rect_tool(&self) -> &'static str {
-        static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        TOOL.get_or_init(|| std::fs::read(self.translate_dir.with_file_name("rect-gs")).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
-    }
-
     /// The rectangle-list geometry stage of vertex shader `vs` with pixel shader `ps`, if memory
     /// has it (the renderer's lookup: nothing is read). `None`: `rect_gs` brings it.
     pub fn rect_ready(&self, vs: &str, ps: Option<&str>) -> Option<Arc<Vec<u32>>> {
-        lk(&self.mem.rect).get(&format!("{vs}-{}", ps.unwrap_or("none"))).cloned()
+        lk(&self.mem.rect).get(&format!("{vs}-{}", rect_ps(ps))).cloned()
     }
 
     /// The geometry stage victory-gpu gives a pipeline made for rectangle lists (topology type 19,
@@ -652,7 +537,7 @@ impl Tools {
     /// every kind of draw. From memory, else the database, else made (both shaders must be
     /// translated first): on a translation thread.
     pub fn rect_gs(&self, vs: (&str, &str), ps: Option<(&str, &str)>) -> Result<Arc<Vec<u32>>, String> {
-        let psn = ps.map_or("none", |p| p.1);
+        let psn = rect_ps(ps.map(|p| p.1));
         if let Some(c) = self.rect_ready(vs.1, ps.map(|p| p.1)) {
             return Ok(c);
         }
@@ -662,7 +547,7 @@ impl Tools {
             lk(&self.mem.rect).insert(key.clone(), c.clone());
             c
         };
-        let tool = self.rect_tool();
+        let tool = self.programs.rect_tool();
         match shaderdb::with(&self.db, Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
             Ok(Some(b)) => match spirv_words(&b) {
                 Ok(w) => return Ok(keep(w)),
@@ -676,40 +561,16 @@ impl Tools {
             Ok(None) => {}
             Err(e) => db_error(&e),
         }
+        let vs_dxil = self.dxil(vs.0, vs.1)?;
+        let ps_dxil = ps.map(|(stage, hash)| self.dxil(stage, hash)).transpose()?;
         let dir = self.scratch_new(&format!("rectgs-{key}"))?;
-        let r = self.rect_make(vs, ps, &dir);
+        let r = self.programs.rect((vs.1, &vs_dxil), ps.map(|p| p.1).zip(ps_dxil.as_deref()), &dir);
         let _ = std::fs::remove_dir_all(&dir);
-        let bytes = r?;
-        let words = spirv_words(&bytes).map_err(|e| format!("dxil-spirv (rect gs): {e}"))?;
+        let (words, row) = r?;
         // Kept in memory for the run either way; the row is for later runs.
-        if let Err(e) = self.store(Write::RectGs { tool: tool.to_owned(), vs: vs.1.to_owned(), ps: psn.to_owned(), spirv: Arc::new(bytes) }) {
+        if let Err(e) = self.store(row) {
             db_error(&e);
         }
         Ok(keep(words))
-    }
-
-    fn rect_make(&self, vs: (&str, &str), ps: Option<(&str, &str)>, dir: &Path) -> Result<Vec<u8>, String> {
-        let put = |name: &str, bytes: &[u8]| {
-            let p = dir.join(name);
-            std::fs::write(&p, bytes).map(|_| p).map_err(|e| e.to_string())
-        };
-        let vs_dxil = put("vs.dxil", &self.dxil(vs.0, vs.1)?)?;
-        let ps_dxil = match ps {
-            Some((st, h)) => put("ps.dxil", &self.dxil(st, h)?)?.display().to_string(),
-            None => "-".into(),
-        };
-        let gs_dxil = dir.join("gs.dxil");
-        let tool = self.translate_dir.with_file_name("rect-gs");
-        let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
-        if !o.status.success() {
-            return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
-        }
-        let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").args(self.host.probe_args()).output().map_err(|e| e.to_string())?;
-        let said = String::from_utf8_lossy(&o.stdout);
-        if !said.contains("\"status\":\"ok\"") {
-            return Err(format!("dxil-spirv (rect gs): {said}"));
-        }
-        std::fs::read(&spv).map_err(|e| e.to_string())
     }
 }

@@ -104,7 +104,7 @@ fn offline(name: &str) -> (PathBuf, Tools) {
 
 /// The same files and database as `t`, nothing in memory: what another run starts with.
 fn again(t: &Tools) -> Tools {
-    Tools::offline(t.containers.clone(), t.db.clone(), t.translate_dir.clone(), t.probe.clone(), t.host)
+    Tools::offline(t.containers.clone(), t.db.clone(), t.programs.translate_dir.clone(), t.programs.probe.clone(), t.programs.host)
 }
 
 fn files(dir: &Path) -> Vec<String> {
@@ -122,7 +122,8 @@ fn rows(t: &Tools) -> (u64, u64) {
     (db.count("shaders").unwrap(), db.count("dxil").unwrap())
 }
 
-/// One container under two stages: the batch makes both rows, each with its stage's push base.
+/// One container under two stages: the batch makes both rows, each with its stage's push base. The
+/// DXIL table has no stage (`shaderdb`): it keeps one of the two, whichever was written first.
 #[test]
 fn the_batch_keeps_two_stages_of_one_hash_apart() {
     let (d, tools) = offline("stages");
@@ -279,7 +280,7 @@ fn a_live_run_keeps_in_memory_what_is_not_written_yet() {
     tools.store(Write::Pipeline { key: e.key(), line: e.line() }).unwrap();
     // And a rectangle geometry stage an earlier run made is in memory after the start read.
     let gs: Vec<u8> = [SPIRV_MAGIC, 0x10000, 0, 8, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
-    tools.store(Write::RectGs { tool: tools.rect_tool().into(), vs: hash.clone(), ps: "none".into(), spirv: Arc::new(gs) }).unwrap();
+    tools.store(Write::RectGs { tool: tools.programs.rect_tool().into(), vs: hash.clone(), ps: "none".into(), spirv: Arc::new(gs) }).unwrap();
     assert!(next.rect_ready(&hash, None).is_none());
     assert!(writer.flush(std::time::Duration::from_secs(20)));
     let s = crate::shaderstore::read_start(&next, Some(&source));

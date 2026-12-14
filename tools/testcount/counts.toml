@@ -12,7 +12,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p victor
 [root.floor]
 "victory_core src/lib.rs" = 18
 "victory_formats src/lib.rs" = 49
-"victory_shader src/lib.rs" = 265
+"victory_shader src/lib.rs" = 264
 "victory_sites src/lib.rs" = 6
 "xtask src/main.rs" = 8
 
@@ -40,7 +40,7 @@ cmd = "cargo test -p umem -p frame -p vkback --lib --locked"
 [greenfield.floor]
 "frame src/lib.rs" = 20
 "umem src/lib.rs" = 22
-"vkback src/lib.rs" = 267
+"vkback src/lib.rs" = 265
 
 [policy]
 dir = "greenfield"

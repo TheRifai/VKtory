@@ -10,21 +10,20 @@ use std::process::Command;
 #[path = "../../crates/victory-shader/build/srchash.rs"]
 mod srchash;
 
-#[path = "build/stores.rs"]
-mod stores;
-
-fn stores_hash() -> String {
+/// vkback's own part of the translator key (`shader::cache_folder`): the file that decides what a
+/// stored translation holds, whole, in token form. Until 2026-12-14 translate-dir's bytes were in
+/// the key, which moved at nearly every build and hid that this was missing.
+fn row_hash() -> String {
+    let file = "src/shader/row.rs";
+    println!("cargo:rerun-if-changed={file}");
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
     let mut h = srchash::Fnv::start();
-    for (file, names) in stores::STORES {
-        println!("cargo:rerun-if-changed={file}");
-        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
-        h.part(file, srchash::functions(&text, names).iter().map(String::as_str));
-    }
+    h.part(file, srchash::lex(&text).iter().map(String::as_str));
     h.hex()
 }
 
 fn main() {
-    println!("cargo:rustc-env=VKBACK_STORES_HASH={}", stores_hash());
+    println!("cargo:rustc-env=VKBACK_ROW_HASH={}", row_hash());
     let out = std::env::var("OUT_DIR").unwrap();
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
     println!("cargo:rerun-if-env-changed=GLSLC");

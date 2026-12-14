@@ -2,7 +2,7 @@
 //! rectangle lists (topology 17): victory-shader's `rect_list_gs` over the translated vertex shader
 //! and, if the pipeline has one, the translated pixel shader (victory-gpu pipeline/host.rs, where it
 //! makes `rect_gs`). A separate binary with a key of its own: vkback keys the stages it makes by this
-//! binary's bytes, inside each translations database (`Tools::rect_tool`).
+//! binary's bytes, inside each translations database (vkback's row.rs, `rect_tool`).
 use std::fs;
 
 fn main() {

@@ -410,20 +410,25 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one).
     A probe that does not name the library is keyed by its own bytes alone, with a WARNING line on stderr;
   - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
-  - the functions of vkback that start these tools for a translation, read and add to their answers and make the row
-    (`STORES` in `greenfield/vkback/build/stores.rs`, token form). `src/shader/key_tests.rs` checks the list: a tool
-    started or its answer read elsewhere, a row made elsewhere, a constant of ours read by a listed function, or one of
-    our functions called or handed on there that is neither in the key nor named in the test with a reason fails it.
-    What it cannot see: code that changes a finished row in a function named there (`PASS_ON`) or on the row's way
-    (`Tools::prepare`, `Tools::obtain`, the database's writer), and what a listed function takes from a macro, a type
-    (an enum's numbers) or another crate. Whoever edits those decides.
+  - `greenfield/vkback/src/shader/row.rs`, whole, in token form: what vkback asks of these tools, reads from their
+    answers and adds to them, which answer belongs to which shader, and the row. Code that can change a row belongs
+    there. `src/shader/key_tests.rs` fails when another file starts a tool or makes a row, and when row.rs takes
+    something from the rest of the repository that the test does not name.
+- **What the key does not see:**
+  - the database's writer (`shaderdb.rs`), which stores a row's parts as it gets them;
+  - another version of a crate vkback uses, such as serde_json;
+  - an import that hides a name on purpose (`use std::process::Command as C`).
+
+  A change there goes on using the rows made before it. The planned net is the warm step's check after a change of the
+  tools' build: some hundred rows made again and compared. Until it exists, whoever changes one of these says so in the
+  PR and translates into an empty store to compare.
 - **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
   `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
   gives every crate (the version line, the edition, the features of thiserror, zlib-rs and blake3). An edition change
   is a change of the translator: bump `TRANSLATOR_VERSION` with it.
   Also the library's debug variables `DXIL_SPIRV_GRAPHVIZ_PATH` and `DXIL_SPIRV_STRUCTURIZE_TEST_PATH`: only a library
   built with `DXIL_SPIRV_DEBUG_DUMPING` reads them.
-  `rect-gs` is keyed by its bytes inside each database (`Tools::rect_tool`).
+  `rect-gs` is keyed by its bytes inside each database (`rect_tool` in row.rs).
 - **To read what the source's token form leaves out:** `cargo test -p victory-shader what_the_key_leaves_out -- --ignored --nocapture`.
 - A new key is cold: its shaders are translated once more, by the warm step or during play.
 
