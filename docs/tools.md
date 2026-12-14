@@ -397,7 +397,9 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   integration tests pass.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` *(to complete: question + command)*.
+- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` (warm, seed, import, compact, stat): the
+  shader store's tool; commands and what they cost: `docs/learnings/shader-db.md`, "Tools", and the top of
+  `greenfield/vkback/src/bin/vk-store.rs`.
 
 ### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
 - **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding

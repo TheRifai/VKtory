@@ -15,6 +15,13 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   the backup):
   - `source.sqlite`: `containers` (the list: stage, hash, length) and `container_code` (the bytes), `states`,
     `pipelines` (was `pipelines.jsonl`), `wanted` (was `shaders.txt`). Independent of any translator. 221 MB.
+  - **A state's name** is the hash of its blob with the padding cleared (`shaderstore::clean_state`,
+    `frame::gfx::clear_padding`): 3 bytes after each target's write mask and 2 after the stencil masks, which the title
+    leaves as its stack had them. Builds from before 2026-12-14 hashed the blob as it came, so one state got a
+    row for each padding it came with: 5,369,267 rows (2.9 GB) for 1,580 states, 9,909 pipeline lines for 5,354
+    pipelines (22,290 rows on 2026-11-28). How much a run adds varies: a 30-minute city run on 2026-12-14 added 145.
+    Such rows stay readable: the start read looks up only the states the pipeline lines name and takes each pipeline once
+    (`shaderstore::recorded`). An old build on the same store goes on adding its names; nothing is lost either way.
   - `db/tr-<key>.sqlite`: one per translator key (`shader::cache_folder`, unchanged, audit A24): `shaders` (the
     interface: meta and SPIR-V length, by hash and push base), `spirv` (the code), `dxil`, `rectgs`. 932 MB for
     3,819 shaders (693 MB SPIR-V, the largest 1.4 MB;
@@ -44,7 +51,9 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   0 dropped, 0 lost, store warm-up 3,515 of 3,515 made.
 - **Tools**: `vk-store warm` (into the key's database; nothing linked; 1 s when the key is filled, 179 s cold at nice 19 beside a game run, 70 s for the old tool on a quieter machine),
   `vk-store import [<cache folder>.. | -]` (the old files into the databases, repeatable, the files stay),
-  `vk-store stat [--check]`, `vk-store seed <dir>..`. `<scratch>/shader-db/compare.py a.sqlite b.sqlite` compares
+  `vk-store stat [--check]`, `vk-store seed <dir>..`, `vk-store compact <source.sqlite> <new file>` (every container and
+  wanted shader, each state and pipeline once, into a new file, checked against the old one, which it opens to read
+  only; to use it: no game and no vk-store running, move the old file with its `-wal` and `-shm` away, the new one in). `<scratch>/shader-db/compare.py a.sqlite b.sqlite` compares
   two translations databases byte for byte.
 - **The tool must be of the run's build.** `int/store-warm.sh` takes `vk-store` beside `VKB_TRANSLATE_DIR` (the
   bin folder), else the old `int/vk-store`. An old tool with a new `.so` fills folders nothing reads and the run
@@ -106,6 +115,17 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   Nothing waits for it, but measure it on a quiet disk. The start read's queries on a cold page cache (coldread.py, while a game
   ran and the mass delete went on): interfaces 15.2 MB read -> 1.0 MB, container list 190.5 MB -> 2.6 MB,
   states 16.8 MB (one pass instead of a lookup per pipeline), pipelines 2.4 MB, rectangle stages 0.8 MB.
+  *Superseded 2026-12-14:* one pass was cheaper for 21,731 states; for 5,369,267 it was most of the start read. Now a
+  lookup per state a pipeline names:
+
+  | Start read, outside the game (release, median of 3) | time, files cached | time, files not cached | peak memory |
+  |---|---|---|---|
+  | one pass over `states`, 5,369,412 rows | 1.56 s | 2.16 s | 3,600 MB |
+  | lookup per named state, the same store | 0.06 s | 0.87 s | 28 MB |
+  | lookup per named state, compacted store | 0.04 s | 0.15 s | 24 MB |
+
+  In the game the first one took 3.3 s (vk.log, 2026-12-14). `vk-store compact` made 208.6 MB of 3,494.6 MB in 8.7 s:
+  19,166 containers, 1,580 states, 5,354 pipelines; both stores gave the warm-up the same 5,354 pipelines.
 - **Unit tests** (`cargo test -p vkback --lib -- shaderdb:: shader:: shaderstore:: xlate:: warm:: pipejob::
   pipewait::`: 29 pass; `--test policy`: 5 pass):
   two processes and a writer thread writing one file with rows in common while a reader reads; a writer killed
@@ -116,6 +136,12 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
 
 ## Pitfalls found
 
+- **A struct copied whole carries its padding.** victory-gpu wrote `D3D12_BLEND_DESC` and `D3D12_DEPTH_STENCIL_DESC`
+  as raw bytes, stack leftovers in the padding included (reading them is undefined behaviour in Rust as well), and
+  the store named states by those bytes. The run logs showed the start read growing from 0.23 s (2026-12-02) to
+  3.3 s (2026-12-14) and nobody looked: a count that should settle (here `states`) and keeps growing is a
+  bug. What is hashed or compared as bytes is written field by field (`host.rs` `put_blend`, `put_depth`; `Packed`
+  marks the types that may be copied whole).
 - **A finite read loop can finish before any writer commits.** On WSL2, the concurrent-writer test
   failed at its reader assertion even though every row passed the final integrity check. Child A now
   holds its second transaction open until the reader verifies that its first row is visible and its
