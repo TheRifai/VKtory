@@ -239,9 +239,10 @@ def classify(x):
 for x in frames:
     x['cls'], _ = classify(x)
 # Frames with fresh shader work (user rule, 2026-11-29: a one-time cost, exempt from the 30 fps goal): translations
-# that missed the PE side's cache (frec `pexl`), vkback translations (`xl`: store misses) and pipelines made in the
-# frame (`pipe`: not made by the store's warm-up). Reported apart, left out of the distribution, the classes and the
-# ranking. With a warmed cache any of them during gameplay is a precompilation gap (a finding).
+# that missed the PE side's cache (frec `pexl`), vkback translations (`xl`: store misses) and pipelines made while
+# the frame ran (`pipe`: by any maker thread, for a draw or ahead of one). Reported apart, left out of the
+# distribution, the classes and the ranking. With a warmed cache any of them during gameplay is a precompilation gap
+# (a finding).
 fresh = lambda x: x['fr'].get('pexl', 0) or x['fr'].get('xl', 0) or x['fr'].get('pipe', 0)
 ovlf = [x for x in frames if fresh(x)]
 frames = [x for x in frames if not fresh(x)]
@@ -360,8 +361,8 @@ pa = lambda q: ea[min(len(ea) - 1, int(q * len(ea)))]
 eo = [f for f in ea if f > MIN]
 print(f'every frame counted: {len(ea)} frames, mean {sum(ea)/len(ea):.1f} ms ({1000*len(ea)/sum(ea):.2f} fps), p50 {pa(.5):.1f} p90 {pa(.9):.1f} '
       f'p99 {pa(.99):.1f} max {ea[-1]:.1f}; over {MIN:g} ms: {len(eo)} frames ({100*len(eo)/len(ea):.1f} %), {sum(f-MIN for f in eo):.0f} ms above '
-      f'the line; >= 50 ms: {sum(f >= 50 for f in ea)}, >= 100 ms: {sum(f >= 100 for f in ea)}; with shader or pipeline work: {len(ovlf)} frames, '
-      f'{sum(x["f"] for x in ovlf):.0f} ms, {sum(x["f"] > MIN for x in ovlf)} over {MIN:g} ms'
+      f'the line; >= 50 ms: {sum(f >= 50 for f in ea)}, >= 100 ms: {sum(f >= 100 for f in ea)}; the frames with fresh shader work among them: '
+      f'{len(ovlf)}, {sum(x["f"] for x in ovlf):.0f} ms of whole frames, {sum(x["f"] > MIN for x in ovlf)} over {MIN:g} ms'
       + (f', longest {max(x["f"] for x in ovlf):.1f} ms' if ovlf else ''))
 qs = sorted((b - a_) / 1e6 for a_, b in zip(qpres, qpres[1:]) if A <= (b - world) / 1e9 < B)
 if qs: print(f'display side (qpresent): {len(qs)} shown, p50 {qs[len(qs)//2]:.1f} p90 {qs[int(.9*len(qs))]:.1f} p99 {qs[int(.99*len(qs))]:.1f} max {qs[-1]:.1f} ms')

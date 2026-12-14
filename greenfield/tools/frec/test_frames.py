@@ -40,9 +40,12 @@ class EveryFrame(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def run_tool(self, frames, *args):
+        return subprocess.run([sys.executable, '-I', os.path.join(HERE, 'frames.py'), make_run(self.tmp.name, frames), '0', '60', '--no-perf', '-n', '0', *args],
+                              capture_output=True, text=True)
+
     def report(self, frames, *args):
-        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'frames.py'), make_run(self.tmp.name, frames), '0', '60', '--no-perf', '-n', '0', *args],
-                           capture_output=True, text=True)
+        r = self.run_tool(frames, *args)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -51,31 +54,53 @@ class EveryFrame(unittest.TestCase):
         self.assertEqual(len(found), 1, (start, out))
         return found[0]
 
-    def test_a_long_frame_that_made_a_pipeline_is_in_the_second_count_only(self):
-        out = self.report([(30, 'pipe=0')] * 97 + [(60, 'pipe=0'), (1300, 'pipe=2'), (40, 'xl=1')])
-        self.assertRegex(out, r'(?m)^98 frames, world 0\.\.\d+ s: mean 30\.3 ms .* p99 60\.0 max 60\.0; over 33\.3 ms: 1 frames \(1\.0 %\), 27 ms above the line$')
-        every = self.line(out, 'every frame counted: ')
-        self.assertIn('100 frames, mean 43.1 ms (23.20 fps), p50 30.0 p90 30.0 p99 1300.0 max 1300.0; over 33.3 ms: 3 frames (3.0 %), 1300 ms above the line', every)
-        self.assertIn('>= 50 ms: 2, >= 100 ms: 1', every)
-        self.assertIn('with shader or pipeline work: 2 frames, 1340 ms, 2 over 33.3 ms, longest 1300.0 ms', every)
+    def test_every_number_of_the_line(self):
+        # No two of the numbers are equal: fresh frames of 45, 120 and 36 ms (the last with two kinds of work, one
+        # frame), and the longest of all made nothing.
+        out = self.report([(20, 'pipe=0')] * 10 + [(30, 'pipe=0')] * 50 + [(34, 'pipe=0')] * 35 + [(60, 'pipe=0'), (150, 'pipe=0')]
+                          + [(45, 'pipe=2'), (120, 'xl=1'), (36, 'pexl=1 pipe=1')])
+        self.assertRegex(out, r'(?m)^97 frames, world 0\.\.\d+ s: mean 32\.0 ms .* p50 30\.0 p90 34\.0 p99 150\.0 max 150\.0; over 33\.3 ms: 37 frames \(38\.1 %\), 168 ms above the line$')
+        self.assertEqual(self.line(out, 'every frame counted: '),
+                         'every frame counted: 100 frames, mean 33.0 ms (30.29 fps), p50 30.0 p90 34.0 p99 150.0 max 150.0; over 33.3 ms: 40 frames '
+                         '(40.0 %), 269 ms above the line; >= 50 ms: 3, >= 100 ms: 2; the frames with fresh shader work among them: 3, 201 ms of whole '
+                         'frames, 3 over 33.3 ms, longest 120.0 ms')
+
+    def test_the_percentiles_are_the_first_lines_rule_on_every_frame(self):
+        out = self.report([(10 + i / 10, 'pipe=0') for i in range(200)] + [(50 + i, 'pipe=1') for i in range(50)])
+        self.assertIn('p50 22.5 p90 75.0 p99 97.0 max 99.0;', self.line(out, 'every frame counted: '))
 
     def test_each_kind_of_shader_work_is_counted(self):
         out = self.report([(30, 'pipe=0 xl=0 pexl=0')] * 5 + [(30, 'pipe=1'), (30, 'xl=1'), (30, 'pexl=1')])
-        self.assertIn('with shader or pipeline work: 3 frames, 90 ms, 0 over 33.3 ms, longest 30.0 ms', self.line(out, 'every frame counted: '))
+        self.assertIn('among them: 3, 90 ms of whole frames, 0 over 33.3 ms, longest 30.0 ms', self.line(out, 'every frame counted: '))
 
     def test_without_shader_work_both_counts_are_the_same(self):
         out = self.report([(30, 'pipe=0')] * 9 + [(70, 'pipe=0')])
-        first = self.line(out, '10 frames, world ')
-        every = self.line(out, 'every frame counted: ')
         numbers = lambda l: re.search(r'mean .* ms above the line', l)[0]
-        self.assertEqual(numbers(first), numbers(every))
-        self.assertIn('with shader or pipeline work: 0 frames, 0 ms, 0 over 33.3 ms', every)
+        every = self.line(out, 'every frame counted: ')
+        self.assertEqual(numbers(self.line(out, '10 frames, world ')), numbers(every))
+        self.assertTrue(every.endswith('; >= 50 ms: 1, >= 100 ms: 0; the frames with fresh shader work among them: 0, 0 ms of whole frames, 0 over 33.3 ms'), every)
 
-    def test_the_limit_of_the_first_line_is_the_limit_of_the_second(self):
-        out = self.report([(34, 'pipe=0')] * 9 + [(36, 'pipe=1')], '-m', '35')
-        self.assertIn('over 35 ms: 1 frames (10.0 %), 1 ms above the line', self.line(out, 'every frame counted: '))
-        # abba.py takes the first `over 35 ms` of the report: still the one without the fresh frames.
-        self.assertEqual(re.search(r'over 35 ms: \d+ frames \(([\d.]+) %\)', out)[1], '0.0')
+    def test_a_frame_on_a_limit(self):
+        # Over a limit means longer than it; 50 and 100 ms count from there on.
+        out = self.report([(30, 'pipe=0')] * 6 + [(35, 'pipe=0'), (35, 'pipe=1'), (50, 'pipe=1'), (100, 'pipe=0')], '-m', '35')
+        every = self.line(out, 'every frame counted: ')
+        self.assertIn('over 35 ms: 2 frames (20.0 %), 80 ms above the line; >= 50 ms: 2, >= 100 ms: 1;', every)
+        self.assertTrue(every.endswith('among them: 2, 85 ms of whole frames, 1 over 35 ms, longest 50.0 ms'), every)
+
+    def test_abba_still_reads_the_first_line(self):
+        # orchestra/abba.py takes the first match of these two in the report: the line without the fresh frames.
+        out = self.report([(34, 'pipe=0')] * 8 + [(40, 'pipe=0'), (90, 'pipe=1')], '-m', '35')
+        self.assertEqual(re.search(r'over 35 ms: \d+ frames \(([\d.]+) %\)', out)[1], '11.1')
+        self.assertEqual(re.search(r'\((?:[\d.]+) %\), (\d+) ms above the line', out)[1], '5')
+
+    def test_a_frame_outside_the_window_is_in_neither_count(self):
+        out = self.report([(1000, 'pipe=0')] * 59 + [(900, 'pipe=0'), (200, 'pipe=1')])
+        self.assertIn('every frame counted: 60 frames', self.line(out, 'every frame counted: '))
+
+    def test_a_window_of_fresh_frames_only_is_refused(self):
+        r = self.run_tool([(30, 'pipe=1')] * 5)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn('every frame counted', r.stdout)
 
 
 if __name__ == '__main__':
