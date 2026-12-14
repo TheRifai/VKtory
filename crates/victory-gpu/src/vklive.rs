@@ -352,21 +352,20 @@ pub(crate) fn append(events: &[u8]) {
 /// Sends what `b` (the locked [`BUF`]) holds. Split: the batch is queued in [`TAKEN`] under
 /// [`BUF`] (so in sequence order), [`BUF`] is let go at once, and the batches queued so far go out
 /// in order under [`SENDING`] while the other threads append. The call returns only once its batch
-/// (and every one before it) is with the unix side, as before: a queue call's batch is there when
-/// the title's call returns. (The whole hand-over under [`BUF`] made the title's five list-recording
-/// threads wait 4-10 ms a frame each, twait t2; the A/B switch `VICTORY_LIVE_SEND_SPLIT` was removed in
-/// the merge, rule 28: [`BUF`] waits 52-55 -> 8 s per 45 s of stream-in, title-waits.md.)
+/// (and every one before it) is with the unix side: a queue call's batch is there when the title's
+/// call returns. With `b` empty it still sends what is queued: another thread may have taken this
+/// caller's events out of [`BUF`] and not sent them yet (#119). (Holding [`BUF`] over the whole
+/// hand-over made the title's five list-recording threads wait 4-10 ms a frame each, title-waits.md.)
 fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
-    if b.is_empty() {
-        return;
-    }
-    {
+    if !b.is_empty() {
         let mut t = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         let spare = t.1.pop().unwrap_or_default();
         let batch = std::mem::replace(&mut *b, spare);
         t.0.push_back((batch, queue));
     }
     drop(b);
+    #[cfg(test)]
+    tap::pause_if_asked();
     let _sending = lock_counted(&SENDING, 2);
     loop {
         let next = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).0.pop_front();
@@ -458,7 +457,7 @@ pub(crate) fn live() -> bool {
     client().is_some()
 }
 
-/// Hands what is buffered to the unix side.
+/// Hands what is buffered, and what was taken and not sent yet, to the unix side.
 pub(crate) fn flush() {
     hand_over(lock_counted(&BUF, 0), true);
 }
@@ -501,8 +500,25 @@ fn send(b: &mut Vec<u8>, queue: bool) {
 #[cfg(test)]
 pub(crate) mod tap {
     use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender};
 
     static TAPPED: Mutex<(usize, Vec<u8>)> = Mutex::new((0, Vec::new()));
+
+    thread_local! {
+        static PAUSE: std::cell::RefCell<Option<(Sender<()>, Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// This thread's next hand-over stops between taking its batch and sending it: it tells `taken`, then waits for `go`.
+    pub(super) fn pause_next(taken: Sender<()>, go: Receiver<()>) {
+        PAUSE.set(Some((taken, go)));
+    }
+
+    pub(super) fn pause_if_asked() {
+        if let Some((taken, go)) = PAUSE.take() {
+            taken.send(()).unwrap();
+            go.recv().unwrap();
+        }
+    }
 
     /// Events are kept while one of these lives.
     pub(crate) struct Tap(());
@@ -516,8 +532,6 @@ pub(crate) mod tap {
         /// The events so far, of all tests' threads: kind, number, payload.
         pub(crate) fn events(&self) -> Vec<(u8, u64, Vec<u8>)> {
             super::flush();
-            // (Batches queued before the flush may still be on their way on another thread.)
-            let _sent = super::SENDING.lock().unwrap();
             let bytes = &TAPPED.lock().unwrap().1;
             let (mut at, mut out) = (0, Vec::new());
             while at < bytes.len() {
@@ -544,5 +558,36 @@ pub(crate) mod tap {
         if t.0 > 0 {
             t.1.extend_from_slice(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tap::{Tap, pause_next};
+    use crate::record::{CALL, Entry};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::channel;
+
+    /// A flush with nothing buffered still sends what another thread has taken and not sent yet (#119).
+    #[test]
+    fn a_flush_sends_the_batch_another_thread_just_took() {
+        let tap = Tap::new();
+        // A queue call is handed over under the same buffer lock that appends it. Its queue's address is odd, so no
+        // other test's object has it.
+        let name = 0x119_0001_u64.to_le_bytes();
+        let execute = [&(Entry::Execute as u16).to_le_bytes()[..], &name].concat();
+        let ((taken, was_taken), (go, gone_on)) = (channel(), channel());
+        let other = std::thread::spawn({
+            let execute = execute.clone();
+            move || {
+                pause_next(taken, gone_on);
+                super::write(&[(CALL, &execute)], &AtomicU64::new(0));
+            }
+        });
+        was_taken.recv().unwrap();
+        let sent = tap.events().iter().any(|(kind, _, payload)| *kind == CALL && *payload == execute);
+        go.send(()).unwrap();
+        other.join().unwrap();
+        assert!(sent, "the flush returned before the other thread's batch was sent");
     }
 }

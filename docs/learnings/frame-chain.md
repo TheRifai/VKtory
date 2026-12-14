@@ -29,6 +29,11 @@ about 0.2 and broke ordering).
   `classify`) puts a frame in this class when title wait is its largest share and the sync is 30 % of that
   wait or more; the report then counts the frame's whole time above 33.3 ms under the class. The sync's own
   time in those frames is about half the class's ms (city 7,295 of 15,870; boat 5,995 of 13,002).
+- **The event hand-over must send what is queued even with an empty buffer** (2026-12-14, #119): a thread moves
+  `BUF` into `TAKEN` and only then sends it under `SENDING`. In between, `BUF` is empty while other threads' events
+  wait in `TAKEN` or are on their way, and a `flush` (the present's FRAME marker) that found `BUF` empty returned
+  before they were with the unix side. An empty buffer does not mean everything is sent. *Solid* (test `a_flush_sends_the_batch_another_thread_just_took`, red before the
+  fix).
 
 ## The threads
 
