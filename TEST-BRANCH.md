@@ -24,7 +24,11 @@ has not happened. We say so when it has.
 - Not finished: a 2-hour run, a long drive and the speed comparison.
 - Known risk: a texture can stay missing when the title empties its slot and later writes the same texture back
   (issue #128). Main has this fault too; the fix makes it more likely. One empty slot in our runs has no explanation yet.
-- The leak fix and PR 124 have not run together before this branch.
+- The leak fix and PR 124 first ran together on this branch: one 190 s city run, no fault.
+- Speed with the leak fix is not settled in the city. Our timed runs found no slowdown in the prison. In the city, fps and
+  the slowest frames did not move, but frames just over 35 ms and renderer time leaned slightly against the fix. If you
+  compare speed, run the same build with and without `VICTORY_VIEW_CLEAN=0` and report both.
+- PR 124 spends up to 0.34 ms a frame on the submitting thread. That work moves to other threads in a later version.
 
 ## Before the first run
 
