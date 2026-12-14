@@ -1,6 +1,46 @@
 # Standalone heap sync (greenfield/heap-sync, 2026-11-27)
 
-## Current state (2026-11-27)
+## Current state (2026-12-14): what the sync remembers is what it sent
+
+- **The rule:** after an Execute, for each slot of a watched heap, the words vkback has are the ones the sync
+  last saw, or the slot's page is still marked written (or kept as not read yet). So a slot the title stops writing is right after one more Execute (once its page can be read;
+  one case is not covered, see issue #123 below).
+  Tests: `descriptor/sync_tests.rs` (the events applied in order as vkback does, held against title memory).
+- **Eight ways around it are closed,** each with a test. On the code before (e17b78f) six of the tests fail and the
+  fourth way's does not (the page compare healed it already). The fifth way is open there too, but its test came
+  later and was only seen failing on the first version of the fix. So was the second half of the seventh way's:
+
+  | Way | Closed by |
+  |---|---|
+  | A call's own sending was unknown to the sync: a record put back after it looked unchanged | `SentSlots::send` marks the slot, the next look at its page sends it again |
+  | The record was read once to compare and once more to send | `Copied::read`: one read, remembered and sent |
+  | A watch query without an answer read as "nothing written" | `Tracked::take` gives `None`: the whole heap is read |
+  | A sync's older words go out after a call's newer ones | the mark again; healed by the page compare before, for a view only |
+  | The same where the newer write leaves no view: the resend was skipped as "no view, none sent" | a marked slot is sent whatever it holds |
+  | Two Executes at once: waiting slots taken and written in two steps | one step (`record_call`) |
+  | A page whose write was taken but that could not be read was forgotten, and so was all after it on its 64 KiB watch page | it alone (4 KiB) is kept and tried every round; the pages beside it are read |
+  | A second Execute went out without what the first one's sync had found | the records are held from asking to handing on |
+
+- **Wrong assumption:** "the sync heals whatever a call did, because the call's write marks the page". It heals
+  only what differs from the words last *seen*, and those were not the words last *sent*.
+- **Not known:** whether any of the eight shows in the game. No run tells yet.
+- **A page that stays away costs a fault in every round.** It is not dropped when the title takes it away for good:
+  given back, it holds zeros, and no write marks it. Whether the title does this to a heap in use is not known; the
+  frame line "the heaps' records that could not be read" counts the pages (no line: none).
+- **Who sends a marked slot again:** the sync's look at its page, under the same lock as the compare
+  (`SentSlots::look`). A mark on a page no look comes by waits, and may: nothing was written there since the last
+  look, so what the call read and sent are the words that look remembered. (A record the title copies onto itself
+  writes nothing, `VICTORY_SAME_RECORDS`.) First the submitting thread sent all marked slots: at most 4,400 a frame and
+  0.25 ms in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the boat (2026-12-14, ba5b100).
+- **Not covered (issue #123):** a page the title takes away and gives back between two syncs, with nothing else
+  written on it. It holds zeros then, no write marks it, and vkback keeps the views it had.
+- **Not covered, older than this (issue #118):** a heap made or released while another thread submits (its slots can go out before
+  vkback knows the heap), and a heap made where a released one was: vkback keeps the old heap's entries in
+  `slot_cache` and the descriptor buffers.
+- **Not covered, older than this, none seen:** two live shader-visible heaps over the same memory. A call's slot is
+  sent and marked for the first of them only (`descriptor::mirror`).
+
+## State of 2026-11-27
 
 - Known: in standalone the HostHeap is never made (the standalone bind returns before asking
   for it), so `heap.host` stays unset and victory-gpu sent vkback only slots a table read names.
@@ -27,6 +67,9 @@
   (`heap.host.get()` None), so its standalone `resend` code never ran.
 
 ## The fix
+
+(*Superseded 2026-12-14:* `Sink` and the host heap are gone, `SentSlots` is the only receiver; the read, the
+compare and the sending are one step, see the current state.)
 
 - victory-gpu 9d3dfbff: a shader-visible heap made standalone gets `descriptor::sent::SentSlots`
   at creation (records last seen, `host::Copied`; a bit per slot "last sent held a view";
@@ -74,9 +117,9 @@
 ## Open
 
 - hs8 decides whether f5815f81 brings back vk50's picture without the stopgaps.
-- vkback never removes released heaps from `heaps`/`view_heaps`, and several shader-visible view
-  heaps share one index space (pre-existing).
+- Several shader-visible view heaps share one index space (pre-existing). (*Superseded 2026-12-14:* "vkback never
+  removes released heaps from `heaps`/`view_heaps`". It does, in `destroy_object`; what stays is in the current state.)
 - Grass inside a rectangle only (hs3): a separate culling or streaming effect, not looked into.
-- `VKB_PROBE_SLOTS` (geometry): its removal condition ("once that is fixed") is met.
+- (*Done:* `VKB_PROBE_SLOTS` is gone.)
 - Non-placed shader-visible heaps have no write watch on either path: raw title writes into them
   would go unseen (none seen; creations and copies are sent).
