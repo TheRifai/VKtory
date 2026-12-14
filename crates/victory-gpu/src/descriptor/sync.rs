@@ -10,10 +10,10 @@ fn sync_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
 }
 
-// A record that straddles the ends of a range of pages read is left to the range that holds its
-// first byte (`sync_heaps`), so one across a watch page end would be missed when only its second
-// page was written. A page holds whole view and sampler records (our own constants, checked
-// here); the heap's start on a record is the title's data (checked in `create_heap`).
+// Only records that lie whole in a range of pages are looked at (`sync_heaps`), so one across the
+// end of a range would be missed. None is: a page holds whole view and sampler records (our own
+// constants, checked here), and the heap's start on a record is the title's data (checked in
+// `create_heap`).
 const _: () = {
     let page = crate::watch::PAGE as u64;
     let (views, samplers) = (INCREMENTS[VIEWS_KIND as usize] as u64, INCREMENTS[SAMPLERS as usize] as u64);
@@ -49,20 +49,17 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        // Capped host heaps have no counterparts for the title slots reserved
-        // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(sent.count());
         let pages_a_job = sync_jobs();
         // Held from here until what was found is with the waiting slots: another submission that
         // finds these writes taken waits here, and does not go out without them.
-        let mut copied = sent.copied_begin(step as usize);
+        let (copied, mut ranges) = sent.copied_begin(step as usize);
         // Ranges of the heap to look at.
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: asking");
         let taken = written.take(start as usize, end as usize);
         phase.end();
         spent[0] += since(began);
-        let mut ranges = copied.take_unread();
         // All of the heap: in its first round (`SentSlots::first_look`), and when the question
         // what was written got no answer, which is not "nothing".
         if sent.first_look() || taken.is_none() {
@@ -107,8 +104,7 @@ pub(crate) fn sync_heaps() {
             let mut out = SyncPart::default();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
+                // The records that lie whole in the range: all of them (see the check above).
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
                 let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
@@ -118,23 +114,22 @@ pub(crate) fn sync_heaps() {
                 out.looked += count;
                 // SAFETY: the parts are ranges of the heap apart from one another, and only
                 // records that lie whole in one are its.
-                if let Some(unread) = unsafe { sent.look(&copied, first as u32, count as u32, start, step, &mut out.finds) } {
-                    out.unread.push((unread, to));
-                }
+                unsafe { sent.look(&copied, first as u32, count as u32, start, step, &mut out.finds) };
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
         let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len() + 1);
+        let mut unread = Vec::new();
         for part in std::iter::once(marked).chain(found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
-            short[0] += part.unread.len() as u64;
+            short[0] += part.finds.unread.len() as u64;
             short[1] += part.finds.kept;
             mirrored += part.finds.found;
-            copied.leave_unread(part.unread);
+            unread.extend(part.finds.unread);
             for (ns, n) in job_ns.iter_mut().zip(part.finds.ns) {
                 *ns += n;
             }
@@ -150,7 +145,7 @@ pub(crate) fn sync_heaps() {
             super::sync_tests::pause::here(super::sync_tests::pause::LOOKED);
         }
         crate::record::extend_loose(&loose_batches);
-        drop(copied);
+        copied.leave_unread(unread);
         phase.end();
         spent[2] += since(began);
     }
@@ -172,9 +167,9 @@ pub(crate) fn sync_heaps() {
     }
 }
 
-/// Since the last frame line: parts of pages [`sync_heaps`] could not read,
-/// and slots marked to be sent again that it could not read. The next round
-/// looks at them again.
+/// Since the last frame line, over all rounds: pages (4 KiB) [`sync_heaps`]
+/// could not read, and slots marked to be sent again that it could not read.
+/// The next round looks at them again, at the cost of a fault each.
 static SYNC_SHORT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// How often [`sync_heaps`] got no answer to what was written.
@@ -208,8 +203,6 @@ struct SyncPart {
     bytes: u64,
     looked: u64,
     finds: sent::Looked,
-    /// What of the pages could not be read ([`SYNC_SHORT`]).
-    unread: Vec<(usize, usize)>,
 }
 
 /// `ranges` cut at the watch pages' ends, in order, none of it twice: what two threads are given
@@ -257,7 +250,7 @@ pub(crate) fn sync_line(frames: f64) {
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
     let short = [0, 1].map(|i| SYNC_SHORT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if short != [0, 0] {
-        tracing::info!("the heaps' records that could not be read, looked at again next round: {} parts of pages, {} slots a call sent", short[0], short[1]);
+        tracing::info!("the heaps' records that could not be read, looked at again next round, a fault each (per frame): {:.1} pages of 4 KiB, {:.1} slots a call sent", short[0] as f64 / frames, short[1] as f64 / frames);
     }
     if pages == 0 {
         return;
@@ -286,7 +279,7 @@ pub(crate) fn sync_line(frames: f64) {
     );
 }
 
-/// Title descriptor slots in a changed byte range that have host counterparts.
+/// Title descriptor slots in a changed byte range, of those that are sent.
 /// `range_end` is exclusive.
 pub(super) fn changed_slots(
     range_from: usize,

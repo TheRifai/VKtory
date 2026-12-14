@@ -29,32 +29,31 @@ pub(crate) struct Room {
 }
 
 // SAFETY: the bytes are reached through the unsafe methods alone, whose callers take slots apart
-// from one another; the ranges not read yet take `&mut self`; the guard stays with the thread that
-// has it.
+// from one another; the guard is touched only by `leave_unread`, which takes the whole of this and
+// so stays with the thread that has it.
 unsafe impl Sync for Copied<'_> {}
 
 impl<'a> Copied<'a> {
     /// The records last seen of `count` slots of `step` bytes each, kept in `seen`
-    /// (made on first use), held until dropped.
-    pub(crate) fn of(seen: &'a Mutex<Seen>, count: u32, step: usize) -> Self {
+    /// (made on first use), held until dropped; and the ranges the rounds before left over
+    /// ([`Copied::leave_unread`]), for this one to look at.
+    pub(crate) fn of(seen: &'a Mutex<Seen>, count: u32, step: usize) -> (Self, Vec<(usize, usize)>) {
         let mut held = seen.lock().unwrap_or_else(|e| e.into_inner());
         if held.records.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
             held.records.resize(count as usize * step, 0);
         }
+        let unread = std::mem::take(&mut held.unread);
+        // Last: while `at` is in use nothing may borrow what the guard holds.
         let (at, len) = (held.records.as_mut_ptr(), held.records.len());
-        Copied { at, len, step, held }
+        (Copied { at, len, step, held }, unread)
     }
 
-    /// The ranges left over from the rounds before, for this one to look at (taken).
-    pub(crate) fn take_unread(&mut self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut self.held.unread)
-    }
-
-    /// Ranges whose writes were taken and which could not be read: the next round looks at them.
-    pub(crate) fn leave_unread(&mut self, ranges: Vec<(usize, usize)>) {
-        self.held.unread.extend(ranges);
+    /// Done with the records. Ranges whose writes were taken and which could not be read: the next
+    /// round looks at them.
+    pub(crate) fn leave_unread(mut self, ranges: Vec<(usize, usize)>) {
+        self.held.unread = ranges;
     }
 
     /// Reads the `count` records of title memory at `title` (slot `first` on), each once. Those
@@ -71,8 +70,8 @@ impl<'a> Copied<'a> {
             // SAFETY: the caller's.
             return unsafe { self.changes_in_place(first, title as *const u8, count, &mut room.bits, changed) };
         }
-        // Through the kernel, into a copy: a page the title unmaps meanwhile fails the read where
-        // reads in place would fault.
+        // Into a copy first (`safecopy`'s, or the kernel's with `VICTORY_SAFE_COPY=0`): it fails as a
+        // whole where a page is not there.
         let began = std::time::Instant::now();
         room.bytes.resize(count * self.step, 0);
         let whole = crate::safecopy::read_into(title as *const u8, &mut room.bytes);
@@ -97,9 +96,8 @@ impl<'a> Copied<'a> {
 
     /// The slots of `records` (as the title has them now, from slot `first`
     /// on) that are not the ones last seen, which they are from here on.
-    /// (`records`: as the caller read them, through the kernel, which fails on
-    /// a page the title unmapped meanwhile where a read in place would fault:
-    /// the title unmaps heap pages too.)
+    /// (`records`: as the caller copied them out, by a copy that fails where a
+    /// page is not there: the title unmaps heap pages too.)
     ///
     /// # Safety
     /// No other call beside this one has any of these slots.

@@ -1,5 +1,5 @@
 //! The heap sync seen from vkback's side: what the event stream leaves in a slot, held against title memory. The title's
-//! own calls and byte copies go in; [`Model`] applies the slot events in order, as vkback does.
+//! own calls and byte copies go in; [`Title`] applies the slot events in order, as vkback does.
 //!
 //! The rule under test: after an Execute, a slot holds the words last remembered for it, or its page is still marked
 //! written or kept as not read yet, or it is marked to be sent again. So once the title stops writing, one more Execute makes every slot right.
@@ -8,6 +8,7 @@ use super::{Heap, VIEW_TAG, copy_simple, create_heap, create_placed_srv};
 use crate::object::{S_OK, This, guid};
 use crate::record::{CALL, Entry, SLOTS};
 use crate::vklive::tap::Tap;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard, mpsc};
@@ -24,9 +25,15 @@ pub(crate) mod pause {
     pub(crate) const LOOKED: usize = 1;
     /// An Execute took the waiting slots and has not written them yet.
     pub(crate) const TAKEN: usize = 2;
+    /// The marked slots of a block were read again and are not numbered yet.
+    pub(crate) const READ_AGAIN: usize = 3;
+    /// A call's own sending read a slot's words and has not numbered them yet.
+    pub(crate) const CALL_READ: usize = 4;
+    /// A slot is being marked to be sent again: its word of marks was read and is not written yet.
+    pub(crate) const MARKING: usize = 5;
 
     type Step = Box<dyn FnOnce() + Send>;
-    static AT: [Mutex<Option<Step>>; 3] = [const { Mutex::new(None) }; 3];
+    static AT: [Mutex<Option<Step>>; 6] = [const { Mutex::new(None) }; 6];
 
     pub(super) fn set(at: usize, step: impl FnOnce() + Send + 'static) {
         *AT[at].lock().unwrap() = Some(Box::new(step));
@@ -48,7 +55,7 @@ const SLOT: u64 = 32;
 const PAGE: usize = crate::watch::PAGE;
 /// Three watch pages of views.
 const COUNT: u32 = (3 * PAGE / SLOT as usize) as u32;
-/// How long a step waits for a thread that the fixed code makes wait for that very step.
+/// How long a step waits for a thread that the code under test makes wait for that very step.
 const PATIENCE: Duration = Duration::from_millis(400);
 
 type Record = [u64; 4];
@@ -63,11 +70,16 @@ pub(crate) fn alone() -> MutexGuard<'static, ()> {
 struct Title {
     _alone: MutexGuard<'static, ()>,
     tap: Tap,
-    heap: &'static Heap,
+    /// Released when this ends.
+    heap: *const Heap,
     start: u64,
     /// Views the title made outside the heap.
     views: Vec<Record>,
+    /// The words vkback holds, by slot, after the events read so far.
+    held: RefCell<Held>,
 }
+
+type Held = HashMap<u32, [u32; 3]>;
 
 /// A write as the title's: plain bytes, no call.
 fn put(to: u64, record: Record) {
@@ -90,6 +102,30 @@ fn execute_without_sync(queue: usize) {
     crate::queue::execute(queue as This, 0, std::ptr::null());
 }
 
+/// At step `at`, another thread does `what`, and the step waits for it: until it is done, or, where the code under test
+/// makes it wait for this very step, for [`PATIENCE`]. Gives the thread, to be joined.
+pub(crate) fn meanwhile(at: usize, what: impl FnOnce() + Send + 'static) -> mpsc::Receiver<std::thread::JoinHandle<()>> {
+    let (joined, joining) = mpsc::channel();
+    pause::set(at, move || {
+        let (tell, told) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let _ = tell.send(());
+            what();
+            let _ = tell.send(());
+        });
+        // It runs; from here on it has its time.
+        told.recv().unwrap();
+        let _ = told.recv_timeout(PATIENCE);
+        joined.send(other).unwrap();
+    });
+    joining
+}
+
+/// Waits for the thread of [`meanwhile`]; its step must have come by.
+pub(crate) fn join(other: mpsc::Receiver<std::thread::JoinHandle<()>>) {
+    other.try_recv().expect("the step came by").join().unwrap();
+}
+
 impl Title {
     /// A placed, shader-visible heap of [`COUNT`] views in write-watched memory, synced once.
     fn new() -> Title {
@@ -98,7 +134,7 @@ impl Title {
         let alone = alone();
         pause::clear();
         let size = COUNT as usize * SLOT as usize;
-        // SAFETY: a fresh allocation. Never freed: the heap in it stays registered.
+        // SAFETY: a fresh allocation. Never freed (the heap in it is released: `drop`).
         let start = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
         assert_ne!(start, 0);
         // The description, then where the title wants it.
@@ -106,12 +142,12 @@ impl Title {
         let iid = guid(0x8efb_471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
         let mut out = std::ptr::null();
         assert_eq!(create_heap(std::ptr::null(), desc.as_ptr().cast(), &iid, &mut out), S_OK);
-        // SAFETY: just made, never released.
-        let heap = unsafe { &*out.cast::<Heap>() };
-        assert_eq!(heap.start, start);
-        assert!(heap.written.is_some(), "the heap's memory is watched");
+        // SAFETY: just made, released when the title ends.
+        let made = unsafe { &*out.cast::<Heap>() };
+        assert_eq!(made.start, start);
+        assert!(made.written.is_some(), "the heap's memory is watched");
         let views = (0..16u64).map(Title::view).collect();
-        let title = Title { _alone: alone, tap: Tap::new(), heap, start, views };
+        let title = Title { _alone: alone, tap: Tap::new(), heap: out.cast(), start, views, held: RefCell::default() };
         execute(1);
         title
     }
@@ -131,33 +167,42 @@ impl Title {
         self.start + u64::from(slot) * SLOT
     }
 
-    /// The events so far as vkback takes them: the slots' words, and what they were at each Execute (its queue).
-    fn model(&self) -> Model {
-        let (mut now, mut executes) = (HashMap::new(), vec![]);
-        for (kind, _, payload) in self.tap.events() {
+    /// Reads the events since the last look, as vkback takes them. What it held at the first Execute among them on
+    /// `queue`, if there is one.
+    fn look(&self, queue: Option<usize>) -> Option<Held> {
+        let (mut held, mut then) = (self.held.borrow_mut(), None);
+        for (kind, _, payload) in self.tap.more() {
             if kind == SLOTS {
                 for s in payload.chunks_exact(20) {
                     let word = |i: usize| u32::from_le_bytes(s[8 + 4 * i..12 + 4 * i].try_into().unwrap());
                     let at = u64::from_le_bytes(s[..8].try_into().unwrap());
                     if (self.start..self.at(COUNT)).contains(&at) {
-                        now.insert(((at - self.start) / SLOT) as u32, [word(0), word(1), word(2)]);
+                        held.insert(((at - self.start) / SLOT) as u32, [word(0), word(1), word(2)]);
                     }
                 }
-            } else if kind == CALL && payload[..2] == (Entry::Execute as u16).to_le_bytes() {
-                executes.push((u64::from_le_bytes(payload[2..10].try_into().unwrap()) as usize, now.clone()));
+            } else if kind == CALL && then.is_none() && payload[..2] == (Entry::Execute as u16).to_le_bytes() {
+                let on = u64::from_le_bytes(payload[2..10].try_into().unwrap()) as usize;
+                then = (queue == Some(on)).then(|| held.clone());
             }
         }
-        Model { now, executes }
+        then
+    }
+
+    /// The words vkback holds for `slot` now.
+    fn held(&self, slot: u32) -> Option<[u32; 3]> {
+        self.look(None);
+        self.held.borrow().get(&slot).copied()
     }
 
     /// The slots where vkback holds other words than title memory. (No view in memory and none there: the same.)
     fn wrong(&self) -> Vec<u32> {
-        let model = self.model();
+        self.look(None);
+        let now = self.held.borrow();
         (0..COUNT)
             .filter(|&slot| {
                 let r = get(self.at(slot));
                 let memory = [r[0] as u32, (r[0] >> 32) as u32, r[1] as u32];
-                let held = model.now.get(&slot).copied().unwrap_or_default();
+                let held = now.get(&slot).copied().unwrap_or_default();
                 held != memory && (held[0] == VIEW_TAG || memory[0] == VIEW_TAG)
             })
             .collect()
@@ -167,12 +212,9 @@ impl Title {
 impl Drop for Title {
     fn drop(&mut self) {
         pause::clear();
+        // So that the next test's Executes do not sync this one's heap too. (The threads are joined.)
+        crate::object::release_boxed::<Heap>(self.heap.cast());
     }
-}
-
-struct Model {
-    now: HashMap<u32, [u32; 3]>,
-    executes: Vec<(usize, HashMap<u32, [u32; 3]>)>,
 }
 
 fn words(r: Record) -> [u32; 3] {
@@ -185,7 +227,7 @@ fn bytes_the_title_copies_reach_vkback() {
     put(t.at(5), t.views[0]);
     put(t.at(COUNT - 1), t.views[1]);
     execute(1);
-    assert_eq!(t.model().now.get(&5), Some(&words(t.views[0])));
+    assert_eq!(t.held(5), Some(words(t.views[0])));
     assert_eq!(t.wrong(), []);
     put(t.at(5), [0; 4]);
     execute(1);
@@ -243,19 +285,62 @@ fn an_older_find_that_lands_last_in_an_emptied_slot_is_repaired() {
     an_older_find_lands_last(|_| [0; 4]);
 }
 
+/// What a call that wrote slot `index`, at `at`, of the heap at `heap` does next. (Without the list of heaps, which the
+/// thread a step runs on may hold.)
+fn call_sends(heap: usize, index: u32, at: u64) {
+    // SAFETY: the test's heap, released only after its threads are joined.
+    unsafe { &*(heap as *const Heap) }.sent.as_ref().unwrap().send(index, at);
+}
+
+/// One thread reads slot 5 (V) at step `at`; another writes N there and sends it before the first numbers what it read.
+/// N is the later read, so N must win, without any sync to repair it. `first`: the read that comes to that step;
+/// `second`: the one that meets it.
+fn the_later_read_wins(step: usize, first: fn(usize, u64), second: fn(usize, u64)) {
+    let t = Title::new();
+    let (v, n, at, heap) = (t.views[0], t.views[1], t.at(5), t.heap as usize);
+    put(at, v);
+    if step == pause::READ_AGAIN {
+        // The page is no longer marked, the slot is: only the sending again reads it in the round below.
+        execute(1);
+        call_sends(heap, 5, at);
+    }
+    let other = meanwhile(step, move || {
+        put(at, n);
+        second(heap, at);
+    });
+    first(heap, at);
+    join(other);
+    execute_without_sync(1);
+    assert_eq!(t.held(5), Some(words(n)));
+}
+
+#[test]
+fn a_call_that_reads_after_a_look_has_the_higher_number() {
+    the_later_read_wins(pause::COMPARED, |_, _| execute(1), |heap, at| call_sends(heap, 5, at));
+}
+
+#[test]
+fn a_call_that_reads_after_a_sending_again_has_the_higher_number() {
+    the_later_read_wins(pause::READ_AGAIN, |_, _| execute(1), |heap, at| call_sends(heap, 5, at));
+}
+
+#[test]
+fn a_look_that_reads_after_a_call_has_the_higher_number() {
+    the_later_read_wins(pause::CALL_READ, |heap, at| call_sends(heap, 5, at), |_, _| execute(2));
+}
+
 fn an_older_find_lands_last(newer: fn(&[Record]) -> Record) {
     let t = Title::new();
-    let (v, n, at, heap) = (t.views[0], newer(&t.views), t.at(5), std::ptr::from_ref(t.heap) as usize);
+    let (v, n, at, heap) = (t.views[0], newer(&t.views), t.at(5), t.heap as usize);
     put(at, v);
     pause::set(pause::LOOKED, move || {
         // As a call does it (`record`), without the list of heaps, which this thread holds.
         put(at, n);
-        // SAFETY: the test's heap, which is never released.
-        unsafe { &*(heap as *const Heap) }.sent.as_ref().unwrap().send(5, at);
+        call_sends(heap, 5, at);
         execute_without_sync(2);
     });
     execute(1);
-    assert_eq!(t.model().now.get(&5), Some(&words(v)), "the order this test is about");
+    assert_eq!(t.held(5), Some(words(v)), "the order this test is about");
     execute(1);
     assert_eq!(t.wrong(), []);
 }
@@ -266,23 +351,12 @@ fn slots_go_out_in_the_order_they_were_taken() {
     let t = Title::new();
     let (v, n, at) = (t.views[0], t.views[1], t.at(5));
     put(at, v);
-    let (done, wait) = mpsc::channel();
-    pause::set(pause::TAKEN, move || {
-        std::thread::spawn(move || {
-            put(at, n);
-            execute(2);
-            let _ = done.send(());
-        });
-        let _ = wait.recv_timeout(PATIENCE);
+    let other = meanwhile(pause::TAKEN, move || {
+        put(at, n);
+        execute(2);
     });
     execute(1);
-    // The other queue may have been made to wait for this one: let it finish.
-    for _ in 0..100 {
-        if t.model().executes.iter().any(|e| e.0 == 2) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    join(other);
     execute(1);
     assert_eq!(get(at), n);
     assert_eq!(t.wrong(), []);
@@ -311,26 +385,43 @@ fn a_page_not_there_for_one_round_is_not_lost() {
     assert_eq!(t.wrong(), []);
 }
 
+/// While a page cannot be read, what is written on the other pages of its watch page goes out all the same, round after
+/// round; what was written on the page itself goes out once it can be read.
+#[test]
+fn a_page_not_there_hides_no_other_page() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+    let t = Title::new();
+    // The second watch page, and a slot on each of its pages. The first of these goes.
+    let base = t.start + PAGE as u64;
+    let slots: Vec<u32> = (0..PAGE as u64 / 4096).map(|page| ((base + page * 4096 - t.start) / SLOT) as u32 + 7).collect();
+    let protect = |to: u32| {
+        let mut old = 0;
+        // SAFETY: a page of the test's heap.
+        assert_ne!(unsafe { VirtualProtect(base as *const _, 4096, to, &mut old) }, 0);
+    };
+    put(t.at(slots[0]), t.views[9]);
+    for round in 0..3 {
+        slots[1..].iter().for_each(|&slot| put(t.at(slot), t.views[round]));
+        protect(PAGE_NOACCESS);
+        execute(1);
+        let hidden: Vec<u32> = slots[1..].iter().copied().filter(|&slot| t.held(slot) != Some(words(t.views[round]))).collect();
+        assert_eq!(hidden, [], "round {round}");
+    }
+    protect(PAGE_READWRITE);
+    execute(1);
+    assert_eq!(t.wrong(), []);
+}
+
 /// A second Execute, while the first has taken the heap's writes and not yet passed them on, does not go out without them.
 #[test]
 fn a_second_execute_waits_for_what_the_first_found() {
     let t = Title::new();
     put(t.at(5), t.views[0]);
-    let (done, wait) = mpsc::channel();
-    let (joined, joining) = mpsc::channel();
-    pause::set(pause::LOOKED, move || {
-        let other = std::thread::spawn(move || {
-            execute(2);
-            let _ = done.send(());
-        });
-        let _ = wait.recv_timeout(PATIENCE);
-        joined.send(other).unwrap();
-    });
+    let other = meanwhile(pause::LOOKED, || execute(2));
     execute(1);
-    joining.recv().unwrap().join().unwrap();
-    let model = t.model();
-    let second = &model.executes.iter().find(|e| e.0 == 2).unwrap().1;
-    assert_eq!(second.get(&5), Some(&words(t.views[0])));
+    join(other);
+    let then = t.look(Some(2)).expect("the second Execute went out");
+    assert_eq!(then.get(&5), Some(&words(t.views[0])));
 }
 
 /// Title threads that write bytes and make calls, beside two that submit. When all stop, one more Execute and every slot

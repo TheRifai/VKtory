@@ -4,10 +4,11 @@
 
 - **The rule:** after an Execute, for each slot of a watched heap, the words vkback has are the ones the sync
   last saw, or the slot's page is still marked written (or kept as not read yet), or the slot is marked to be
-  sent again. So a slot the title stops writing is right after one more Execute.
+  sent again. So a slot the title stops writing is right after one more Execute (once its page can be read).
   Tests: `descriptor/sync_tests.rs` (the events applied in order as vkback does, held against title memory).
-- **Eight ways around it are closed,** each with a test. Six of the tests fail on the code before; the fourth way's
-  does not (the page compare healed it already), and the fifth's was seen failing on the first version of the fix:
+- **Eight ways around it are closed,** each with a test. On the code before (e17b78f) six of the tests fail and the
+  fourth way's does not (the page compare healed it already). The fifth way is open there too, but its test came
+  later and was only seen failing on the first version of the fix. So was the second half of the seventh way's:
 
   | Way | Closed by |
   |---|---|
@@ -17,13 +18,18 @@
   | A sync's older words go out after a call's newer ones | the mark again; healed by the page compare before, for a view only |
   | The same where the newer write leaves no view: the resend was skipped as "no view, none sent" | a marked slot is sent whatever it holds |
   | Two Executes at once: waiting slots taken and written in two steps | one step (`record_call`) |
-  | A page whose write was taken but that could not be read was forgotten | kept for the next round |
+  | A page whose write was taken but that could not be read was forgotten, and so was all after it on its 64 KiB watch page | it alone (4 KiB) is kept and tried every round; the pages beside it are read |
   | A second Execute went out without what the first one's sync had found | the records are held from asking to handing on |
 
 - **Wrong assumption:** "the sync heals whatever a call did, because the call's write marks the page". It heals
   only what differs from the words last *seen*, and those were not the words last *sent*.
 - **Not known:** whether any of the eight shows in the game. No run tells yet.
-- **Not covered:** a heap released and another made at the same address: vkback keeps the old slots.
+- **A page that stays away costs a fault in every round.** It is not dropped when the title takes it away for good:
+  given back, it holds zeros, and no write marks it. Whether the title does this to a heap in use is not known; the
+  frame line "the heaps' records that could not be read" counts the pages (no line: none).
+- **Not covered, older than this (issue #118):** a heap made or released while another thread submits (its slots can go out before
+  vkback knows the heap), and a heap made where a released one was: vkback keeps the old heap's entries in
+  `slot_cache` and the descriptor buffers.
 
 ## State of 2026-11-27
 
@@ -102,9 +108,9 @@ compare and the sending are one step, see the current state.)
 ## Open
 
 - hs8 decides whether f5815f81 brings back vk50's picture without the stopgaps.
-- vkback never removes released heaps from `heaps`/`view_heaps`, and several shader-visible view
-  heaps share one index space (pre-existing).
+- Several shader-visible view heaps share one index space (pre-existing). (*Superseded 2026-12-14:* "vkback never
+  removes released heaps from `heaps`/`view_heaps`". It does, in `destroy_object`; what stays is in the current state.)
 - Grass inside a rectangle only (hs3): a separate culling or streaming effect, not looked into.
-- `VKB_PROBE_SLOTS` (geometry): its removal condition ("once that is fixed") is met.
+- (*Done:* `VKB_PROBE_SLOTS` is gone.)
 - Non-placed shader-visible heaps have no write watch on either path: raw title writes into them
   would go unseen (none seen; creations and copies are sent).
