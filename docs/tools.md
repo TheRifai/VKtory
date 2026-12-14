@@ -397,7 +397,9 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   integration tests pass.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-scopetest`: on-card memory-scope probe (known-wrong).
+- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` (warm, seed, import, compact, stat, gc): the
+  shader store's tool; commands and what they cost: `docs/learnings/shader-db.md`, "Tools", and the top of
+  `greenfield/vkback/src/bin/vk-store.rs`.
 
 ### Shader store warm step, warm key and clean-up (vk-store, store-warm.sh, play.sh)
 - **Answers:** whether a run started with every recorded shader already translated under the translator key it

@@ -192,7 +192,33 @@ pub struct Db {
     path: PathBuf,
 }
 
+fn ids(c: &Connection) -> rusqlite::Result<(i64, i64)> {
+    Ok((c.query_row("PRAGMA application_id", [], |r| r.get(0))?, c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+}
+
 impl Db {
+    /// The database at `path`, which must be there, to read only: nothing can be written through it, and all its
+    /// reads see one moment of the file (a read transaction held until it is dropped), also beside a running game.
+    pub fn open_to_read(path: &Path, kind: Kind) -> Result<Db, String> {
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(said(path))?;
+        c.busy_timeout(BUSY).map_err(said(path))?;
+        c.execute_batch("PRAGMA mmap_size=0; BEGIN;").map_err(said(path))?;
+        Self::checked(c, path, kind)
+    }
+
+    /// `c` as a database of `kind` and of this build's version, or what it is instead.
+    fn checked(c: Connection, path: &Path, kind: Kind) -> Result<Db, String> {
+        let (app, version) = ids(&c).map_err(said(path))?;
+        if app != kind.app() || version != VERSION {
+            return Err(format!(
+                "{}: not a {kind:?} shader database of version {VERSION} (application id {app:#x}, version {version}); made by another build: move it away{}",
+                path.display(),
+                if kind == Kind::Translations { " (derived data, it is translated again)" } else { " (and import it with that build's tools)" }
+            ));
+        }
+        Ok(Db { c, path: path.to_owned() })
+    }
+
     /// Opens (and makes) the database at `path`: WAL mode, no mapped data, the tables of `kind`.
     pub fn open(path: &Path, kind: Kind) -> Result<Db, String> {
         if let Some(d) = path.parent() {
@@ -221,7 +247,6 @@ impl Db {
         }
         // The WAL is checkpointed into the file every ~8 MB of writes and cut back to 64 MB at most.
         c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=2000; PRAGMA journal_size_limit=67108864;").map_err(said(path))?;
-        let ids = |c: &Connection| -> rusqlite::Result<(i64, i64)> { Ok((c.query_row("PRAGMA application_id", [], |r| r.get(0))?, c.query_row("PRAGMA user_version", [], |r| r.get(0))?)) };
         if ids(&c).map_err(said(path))? == (0, 0) {
             // A new file. Under the write lock, so two processes making it do so in turn.
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(said(path))?;
@@ -231,16 +256,9 @@ impl Db {
             }
             tx.commit().map_err(said(path))?;
         }
-        let (app, version) = ids(&c).map_err(said(path))?;
-        if app != kind.app() || version != VERSION {
-            return Err(format!(
-                "{}: not a {kind:?} shader database of version {VERSION} (application id {app:#x}, version {version}); made by another build: move it away{}",
-                path.display(),
-                if kind == Kind::Translations { " (derived data, it is translated again)" } else { " (and import it with that build's tools)" }
-            ));
-        }
-        c.execute_batch(kind.added()).map_err(said(path))?;
-        Ok(Db { c, path: path.to_owned() })
+        let d = Self::checked(c, path, kind)?;
+        d.c.execute_batch(kind.added()).map_err(said(path))?;
+        Ok(d)
     }
 
     fn e(&self) -> impl Fn(rusqlite::Error) -> String + '_ {
@@ -306,17 +324,34 @@ impl Db {
         rows.collect::<Result<_, _>>().map_err(self.e())
     }
 
-    /// Every state blob with its hash (they are small: 16 MB for 21,731; one pass over the
-    /// table is cheaper than a lookup per recorded pipeline).
-    pub fn states(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+    /// Every state row: `f(hash, blob)`, until it fails. One row in memory at a time: older builds filled the
+    /// table with millions (docs/learnings/shader-db.md). Not for a run: that reads the states its pipelines name
+    /// (`shaderstore::recorded`).
+    pub fn each_state(&self, mut f: impl FnMut(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
         let mut st = self.c.prepare("SELECT hash, blob FROM states").map_err(self.e())?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(self.e())?;
-        rows.collect::<Result<_, _>>().map_err(self.e())
+        let mut rows = st.query([]).map_err(self.e())?;
+        while let Some(r) = rows.next().map_err(self.e())? {
+            let get = |i| r.get_ref(i).map_err(self.e());
+            f(get(0)?.as_str().map_err(|e| self.e()(e.into()))?, get(1)?.as_blob().map_err(|e| self.e()(e.into()))?)?;
+        }
+        Ok(())
     }
 
     /// The recorded pipelines' lines, oldest first.
     pub fn pipelines(&self) -> Result<Vec<String>, String> {
-        let mut st = self.c.prepare("SELECT line FROM pipelines ORDER BY rowid").map_err(self.e())?;
+        Ok(self.pipeline_rows()?.into_iter().map(|(_, line)| line).collect())
+    }
+
+    /// The recorded pipelines' keys and lines, oldest first.
+    pub fn pipeline_rows(&self) -> Result<Vec<(Vec<u8>, String)>, String> {
+        let mut st = self.c.prepare("SELECT key, line FROM pipelines ORDER BY rowid").map_err(self.e())?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(self.e())?;
+        rows.collect::<Result<_, _>>().map_err(self.e())
+    }
+
+    /// The names of the file's tables.
+    pub fn tables(&self) -> Result<Vec<String>, String> {
+        let mut st = self.c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map_err(self.e())?;
         let rows = st.query_map([], |r| r.get(0)).map_err(self.e())?;
         rows.collect::<Result<_, _>>().map_err(self.e())
     }
@@ -353,6 +388,33 @@ impl Db {
             apply(&tx, w).map_err(said(&path))?;
         }
         tx.commit().map_err(said(&path))
+    }
+}
+
+/// Collects writes and writes them some MB a transaction: a kill loses little, and another process's writes get
+/// their turn. For tools (vk-store); a run writes through the [`Writer`].
+pub struct Batch {
+    pub db: Db,
+    waiting: Vec<Write>,
+    bytes: usize,
+}
+
+impl Batch {
+    pub fn new(path: &Path, kind: Kind) -> Result<Batch, String> {
+        Ok(Batch { db: Db::open(path, kind)?, waiting: vec![], bytes: 0 })
+    }
+
+    pub fn add(&mut self, w: Write, bytes: usize) -> Result<(), String> {
+        self.waiting.push(w);
+        self.bytes += bytes;
+        if self.bytes >= 8 << 20 || self.waiting.len() >= 512 { self.flush() } else { Ok(()) }
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.db.write(&self.waiting)?;
+        self.waiting.clear();
+        self.bytes = 0;
+        Ok(())
     }
 }
 
