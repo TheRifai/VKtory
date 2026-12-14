@@ -6,6 +6,7 @@ use crate::TintLookup;
 
 use crate::WeatherFix;
 
+use crate::RainRange;
 
 
 pub(crate) const BUILD: Build = Build {
@@ -18,6 +19,7 @@ pub(crate) const BUILD: Build = Build {
 
     weather: Some(WEATHER),
 
+    rain_range: Some(RAIN_RANGE),
 
 
     sites: SITES,
@@ -108,6 +110,17 @@ const WEATHER: WeatherFix = WeatherFix {
     calendar_rules: 0xab46538,
 };
 
+/// The rain's height range. Found by gamingwithhomie (larp `rainrange.rs`) and in Mandy
+/// `title_fixes.rs` (e620718e4), both GPL-3.0; the draws' call is ours. Checked in the executable on
+/// 2026-12-14 (docs/learnings/title-bug-fixes.md).
+const RAIN_RANGE: RainRange = RainRange {
+    copy_view: Call { what: "rain: save the range with the view", rva: 0x200e0ce, bytes: [0xe8, 0x8d, 0x24, 0xf3, 0x03], target: 0x5f40560 },
+    draw_view: Call { what: "rain: note the draws of a copy", rva: 0x32987fe, bytes: [0xe8, 0xdd, 0xb6, 0xd6, 0x01], target: 0x5003ee0 },
+    build_low: Call { what: "rain: the low end of the build's range", rva: 0x359defd, bytes: [0xe8, 0x2e, 0xb5, 0xc0, 0xfd], target: 0x11a9430 },
+    build_high: Call { what: "rain: the high end of the build's range", rva: 0x359df10, bytes: [0xe8, 0x1b, 0xb5, 0xc0, 0xfd], target: 0x11a9430 },
+    view: 0x7c0,
+    range: 0xf50,
+};
 
 
 const SITES: &[Site] = &[];

@@ -55,6 +55,8 @@ fxceless (BC7 rotation in BCPack).
   (def1129, Tim-van-Oudheusden), which follows PengVIn #1209 (5f1a28797f); first leads from sov87/larp-weather-fix
   (4a675df), GPL-3.0-or-later.
 
+- Rain height range (`VICTORY_RAIN_RANGE`, `title_fixes/rain.rs`): adapted from larp `rainrange.rs` (gamingwithhomie)
+  and Mandy `title_fixes.rs` (e620718e4), GPL-3.0.
 
 
 - Timed pad lines in the keys file (`crates/victory-hle/src/modules/gameinput/script.rs`,

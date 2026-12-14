@@ -80,4 +80,24 @@ impl WeatherFix {
     }
 }
 
+/// The rain's height range (victory-loader `title_fixes/rain.rs`).
+#[derive(Debug)]
+pub struct RainRange {
+    /// The copy of the view for the draws.
+    pub copy_view: Call,
+    /// The draws take that copy.
+    pub draw_view: Call,
+    /// The build asks for the rain object: for the range's low end, then for its high end.
+    pub build_low: Call,
+    pub build_high: Call,
+    /// In the rain object: the copied view, and the range (two `f32`).
+    pub view: usize,
+    pub range: usize,
+}
+
+impl RainRange {
+    pub fn calls(&self) -> [&Call; 4] {
+        [&self.copy_view, &self.draw_view, &self.build_low, &self.build_high]
+    }
+}
 

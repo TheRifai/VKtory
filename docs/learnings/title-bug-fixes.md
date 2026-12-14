@@ -60,6 +60,19 @@ own functions with a calendar of ours:
   calendar's now; ReVIctory's `weather_fix.rs` takes the offsets out of the check instead.
 - **Not covered** (ReVIctory's is): a script that sets a weather as not lasting, and a weather the calendar lacks.
 
+## `VICTORY_RAIN_RANGE` (0, count, fix): the rain map's height range
+
+- **What it is:** the rain's height map is drawn from a copy of its view (+0x200e0ce copies 0x730 bytes to the rain
+  object +0x7c0). The map's height range is at +0xf50 and +0xf54 of the same object, outside the copy, and the build
+  of the map (+0x359ded0) reads it from the object later. When the rain's update (+0xe4b120) writes in between, one
+  frame's heights are read with another frame's range.
+- **Seen in the code; not yet seen to happen with our layer.** `count` is for that: it changes nothing the title reads.
+- **`fix`** gives the build the range that was saved in the same call that copied the view.
+- **Rule before `fix` is used:** a `count` run in rain with ranges that differ, at least 1,000 copies closed with their
+  draws and then their build, and **0 split** (built before its draws, or only one of the two). The title keeps one
+  copy, so a copy between one frame's draws and its build would make the saved range the wrong one. Each copy gets a
+  number and is judged when the next one closes it. The last copy of a run proves nothing and is printed apart: judge by
+  the last line in which it is drawn and built, or neither, and the very last line must say 0 split too.
 
 
 ## Rules

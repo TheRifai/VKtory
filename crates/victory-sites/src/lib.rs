@@ -15,6 +15,7 @@ pub use title_fixes::TintLookup;
 
 pub use title_fixes::WeatherFix;
 
+pub use title_fixes::RainRange;
 
 
 /// One build of the title executable we have facts for.
@@ -35,6 +36,8 @@ pub struct Build {
     /// The weather schedule that gets stuck (`VICTORY_WEATHER_FIX`, off by default).
     pub weather: Option<WeatherFix>,
 
+    /// The rain's height range (`VICTORY_RAIN_RANGE`, off by default).
+    pub rain_range: Option<RainRange>,
 
 
     /// Functions the diagnostics hook engine may count (`VICTORY_HOOKS`).
@@ -166,6 +169,7 @@ mod tests {
         let mut calls = Vec::new();
         calls.extend(b.weather.iter().flat_map(|w| w.calls()));
 
+        calls.extend(b.rain_range.iter().flat_map(|r| r.calls()));
 
 
         calls

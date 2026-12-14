@@ -30,6 +30,7 @@ mod tint;
 
 mod weather;
 
+mod rain;
 
 
 use block::Block;
@@ -50,6 +51,8 @@ pub(crate) unsafe fn start(base: usize, hash: &blake3::Hash) {
     // SAFETY: from this function's contract; the places are this build's.
     counts.extend(unsafe { weather::start(base, build.and_then(|b| b.weather.as_ref())) });
 
+    // SAFETY: from this function's contract; the places are this build's.
+    counts.extend(unsafe { rain::start(base, build.and_then(|b| b.rain_range.as_ref())) });
 
 
     report::every_ten_seconds(counts);
