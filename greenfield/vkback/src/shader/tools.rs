@@ -452,7 +452,10 @@ impl Tools {
         }
         let Ok(dir) = self.scratch_new("batch") else { return 0 };
         let (tin, tout) = (dir.join("in"), dir.join("out"));
-        std::fs::create_dir_all(&tin).unwrap();
+        if let Err(e) = std::fs::create_dir_all(&tin) {
+            eprintln!("vkback: {}: {e}: {} shaders not translated", tin.display(), todo.len());
+            return 0;
+        }
         let mut stage_of: FxMap<&str, &str> = FxMap::default();
         for (stage, hash) in &todo {
             if let Ok(c) = self.container(stage, hash)
@@ -461,7 +464,12 @@ impl Tools {
                 stage_of.insert(hash, stage);
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).args(self.host.args()).output();
+        match Command::new(&self.translate_dir).arg(&tin).arg(&tout).args(self.host.args()).output() {
+            // (No code: ended by a signal, such as the kernel's for want of memory.)
+            Ok(o) if o.status.code().is_none() => eprintln!("vkback: translate-dir was killed in a batch of {} shaders: {}", todo.len(), o.status),
+            Ok(_) => {}
+            Err(e) => eprintln!("vkback: {}: {e}", self.translate_dir.display()),
+        }
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -560,11 +568,11 @@ impl Tools {
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }
-        let said = cmd.output().map_err(|e| e.to_string()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let out = match said {
-            Ok(out) if out.contains("\"status\":\"ok\"") => out,
-            other => return Err(format!("dxil-spirv: {}", other.unwrap_or_else(|e| e))),
-        };
+        let o = cmd.output().map_err(|e| format!("dxil-spirv: {e}"))?;
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        if !out.contains("\"status\":\"ok\"") {
+            return Err(format!("dxil-spirv ({}): {} {}", o.status, out.trim(), String::from_utf8_lossy(&o.stderr).trim()));
+        }
         if let Some(w) = Waves::from_probe(&out) {
             w.keep_in_meta(&mut meta);
         }

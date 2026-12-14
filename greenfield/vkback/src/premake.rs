@@ -111,6 +111,12 @@ pub fn init(marks: impl FnOnce() -> Result<String, String>) -> Option<Ahead> {
     Ahead::at_start(s, driver)
 }
 
+/// How long after a build its mark waits. The driver hands a finished build to Mesa's own threads, which write it to
+/// the disk at the lowest priority (util/disk_cache.c), and the game's process ends without a word to us or to Mesa: a
+/// mark stored at once could outlive a build that never reached the disk. A mark lost costs only another build ahead,
+/// which the driver answers from its cache.
+const SETTLE: Duration = Duration::from_secs(30);
+
 // ---- the book: jobs on the workers, and the choice to let one go (larp `release_if_unasked`) ----
 
 /// What a draw (or the warm-up) that wants a pipeline being made learns from the book.
@@ -470,10 +476,12 @@ pub struct Ahead {
     /// first use: the start puts it in as the warm-up does, `warm_inserted`).
     infos: FxMap<u64, PipelineInfo>,
     /// Keys built ahead by this translator and driver: in this run, and in earlier runs as the
-    /// store's `built` table says (`loaded`). The mark is written when a build is let go.
+    /// store's `built` table says (`loaded`). The mark is written a while after a build is let go (`settling`).
     built: FxSet<[u8; 16]>,
     /// marks.rs: what the mark stands for; `None`: no marks.
     pub driver: Option<String>,
+    /// Keys built in this run whose mark is not stored yet, with when the build was let go ([`SETTLE`]).
+    settling: VecDeque<(Instant, [u8; 16])>,
     pub hold: Hold,
     listed: u64,
     /// Created again with a key built ahead already, and given up (parked too often or failed to start).
@@ -519,6 +527,7 @@ impl Ahead {
             infos: FxMap::default(),
             built: FxSet::default(),
             driver: None,
+            settling: VecDeque::new(),
             hold: Hold::new(s.hold, s.hold_limit),
             listed: 0,
             skipped_built: 0,
@@ -766,6 +775,12 @@ impl Ahead {
         self.built.insert(k).then_some(k)
     }
 
+    /// The keys whose marks may be stored now: let go [`SETTLE`] ago or longer.
+    fn settled(&mut self, now: Instant) -> Vec<[u8; 16]> {
+        let n = self.settling.iter().take_while(|(at, _)| now.saturating_duration_since(*at) >= SETTLE).count();
+        self.settling.drain(..n).map(|(_, k)| k).collect()
+    }
+
     /// `id`'s build ahead failed with no draw asking.
     fn build_failed(&mut self, id: u64) {
         if let Some(k) = self.keys.get(&id) {
@@ -821,6 +836,9 @@ impl Ahead {
         if self.skipped_failed > 0 {
             line += &format!("; {} more not built: their key's build failed", self.skipped_failed);
         }
+        if !self.settling.is_empty() {
+            line += &format!("; {} marks not stored yet", self.settling.len());
+        }
         if self.waiting {
             line += ", waiting for the start read";
         }
@@ -839,6 +857,16 @@ impl crate::VulkanBackend {
             return false;
         }
         let now = Instant::now();
+        let marks = a.settled(now);
+        if let (false, Some(driver)) = (marks.is_empty(), a.driver.clone()) {
+            for key in marks {
+                // For later runs: on the store's writer thread.
+                if let Err(e) = self.cfg.tools.store(crate::shaderdb::Write::Built { key, driver: driver.clone() }) {
+                    self.note("build ahead: mark not stored", || e);
+                }
+            }
+        }
+        let Some(a) = self.ahead.as_mut() else { return false };
         a.jobs_ended(crate::xlate::ENDED.load(Relaxed), now);
         a.unpark(self.frame_no);
         let budget = if at_menu { MENU_BUDGET } else { WORLD_BUDGET };
@@ -918,11 +946,8 @@ impl crate::VulkanBackend {
     pub(crate) fn ahead_released(&mut self, id: u64, n: u64, part: crate::PartPipe) {
         if let Some(a) = self.ahead.as_mut() {
             a.book.collected(id, n);
-            if let (Some(key), Some(driver)) = (a.released(id), a.driver.clone()) {
-                // The mark for later runs: on the store's writer thread.
-                if let Err(e) = self.cfg.tools.store(crate::shaderdb::Write::Built { key, driver }) {
-                    self.note("build ahead: mark not stored", || e);
-                }
+            if let (Some(key), true) = (a.released(id), a.driver.is_some()) {
+                a.settling.push_back((Instant::now(), key));
             }
         }
         self.ahead_out(id, part);
@@ -1313,6 +1338,20 @@ mod tests {
         assert_eq!(a.todo, [(3, None)]);
         assert_eq!((a.listed, a.skipped_built, a.left()), (1, 2, 1));
         assert_eq!((a.keys.len(), a.infos.len()), (1, 1), "nothing kept of what left");
+    }
+
+    /// A mark waits until Mesa has surely written the build; what still waits when the run ends is never stored.
+    #[test]
+    fn a_mark_waits_for_the_disk() {
+        let mut a = Ahead::new(Switches { on: true, hold: false, hold_limit: Duration::ZERO });
+        let t = Instant::now();
+        a.settling.extend([(t, [1; 16]), (t + Duration::from_secs(10), [2; 16])]);
+        assert!(a.settled(t + SETTLE - Duration::from_millis(1)).is_empty());
+        assert!(a.report().contains("2 marks not stored yet"), "{}", a.report());
+        assert_eq!(a.settled(t + SETTLE), [[1; 16]]);
+        assert_eq!(a.settled(t + SETTLE), [[0u8; 16]; 0], "once");
+        assert_eq!(a.settled(t + SETTLE * 2), [[2; 16]]);
+        assert!(!a.report().contains("not stored yet"));
     }
 
     /// Until the start read is in (with marks or without, or dead) nothing starts and the hold

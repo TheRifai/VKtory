@@ -36,11 +36,12 @@ CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER = "{root}/tools/proton-run.sh"
 
 [greenfield]
 dir = "greenfield"
-cmd = "cargo test -p umem -p frame -p vkback --lib --locked"
+cmd = "cargo test -p umem -p frame -p vkback --lib --bin vk-store --locked"
 [greenfield.floor]
 "frame src/lib.rs" = 20
 "umem src/lib.rs" = 22
-"vkback src/lib.rs" = 278
+"vkback src/lib.rs" = 288
+"vk_store src/bin/vk-store.rs" = 8
 
 [policy]
 dir = "greenfield"

@@ -10,61 +10,18 @@ use std::process::Command;
 #[path = "../../crates/victory-shader/build/srchash.rs"]
 mod srchash;
 
-/// The recipe's name (src/marks.rs): everything in our code that decides what the driver is given for a recorded
-/// pipeline, in token form. Whole files, and the parts of the two large ones, each by how it begins. More than needed
-/// costs one more build ahead (the driver has it and answers at once); less, and an old mark is believed.
-const RECIPE: [(&str, &[&str]); 11] = [
-    ("src/pipejob.rs", &[]),
-    ("src/pipestate.rs", &[]),
-    ("src/layout.rs", &[]),
-    ("src/viewdesc.rs", &[]),
-    ("src/fmt.rs", &[]),
-    ("src/coherent.rs", &[]),
-    ("src/dualsrc.rs", &[]),
-    ("../frame/src/gfx.rs", &[]),
-    ("src/lib.rs", &["fn build_pipeline_lane(", "fn pipeline_layout(", "fn vertex_input(", "fn vs_signature("]),
-    ("src/xlate.rs", &["fn rect_stage("]),
-    // The device's features and extensions.
-    ("../umem/src/lib.rs", &["pub fn new(cfg: Config)"]),
-];
-
-/// The item in `tokens` that begins with `start`, to the end of its body.
-fn item(tokens: &[String], start: &str) -> Vec<String> {
-    let start = srchash::lex(start);
-    let at: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i..].starts_with(&start)).collect();
-    let [at] = at[..] else { panic!("build.rs RECIPE: {start:?} is there {} times, not once: name what makes the pipelines now", at.len()) };
-    let mut depth = 0;
-    for (i, t) in tokens.iter().enumerate().skip(at) {
-        match t.as_str() {
-            "{" => depth += 1,
-            "}" if depth == 1 => return tokens[at..=i].to_vec(),
-            "}" => depth -= 1,
-            _ => {}
-        }
-    }
-    panic!("build.rs RECIPE: {start:?} has no end");
-}
-
-fn recipe() -> String {
-    let mut h = srchash::Fnv::start();
-    for (file, parts) in RECIPE {
-        println!("cargo:rerun-if-changed={file}");
-        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("build.rs RECIPE: {file}: {e}"));
-        let (tokens, _) = srchash::strip(&text);
-        if parts.is_empty() {
-            h.part(file, tokens.iter().map(String::as_str));
-        }
-        for p in parts {
-            h.part(&format!("{file} {p}"), item(&tokens, p).iter().map(String::as_str));
-        }
-    }
-    h.hex()
-}
+#[path = "build/recipe.rs"]
+mod recipe;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../crates/victory-shader/build/srchash.rs");
-    println!("cargo:rustc-env=VKBACK_RECIPE={}", recipe());
+    println!("cargo:rerun-if-changed=build/recipe.rs");
+    let recipe = recipe::of(|file| {
+        println!("cargo:rerun-if-changed={file}");
+        std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))
+    });
+    println!("cargo:rustc-env=VKBACK_RECIPE={}", recipe.unwrap_or_else(|e| panic!("build/recipe.rs RECIPE: {e}")));
     let out = std::env::var("OUT_DIR").unwrap();
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
     println!("cargo:rerun-if-env-changed=GLSLC");

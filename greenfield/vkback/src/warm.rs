@@ -86,7 +86,7 @@ impl crate::VulkanBackend {
     pub fn warm_init(&mut self) {
         self.warm = Some(Warm::default());
         let driver = crate::pipejob::driver_id(&unsafe { self.d.instance.get_physical_device_properties(self.d.phys) });
-        self.ahead = crate::premake::init(|| crate::marks::of_run(&driver, self.cfg.tools.rect_tool()));
+        self.ahead = crate::premake::init(|| crate::marks::of_run(&driver));
         let radv = crate::dev::is_radv(&self.d.instance, self.d.phys);
         if let Some(a) = self.ahead.as_mut() {
             a.radv = radv;

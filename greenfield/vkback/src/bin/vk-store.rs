@@ -195,9 +195,6 @@ fn run_key() -> Result<RunKey, String> {
 fn warm(store: &Path, every: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let base = db_base(store);
-    if every {
-        all::start(&base).map_err(|e| format!("warm {e}"))?;
-    }
     let RunKey { folder, translate_dir, probe, host } = run_key().map_err(|e| format!("warm: {e}"))?;
     let source = shaderstore::source_path(store);
     let db = shaderdb::tr_path(&base, &folder);
@@ -207,6 +204,9 @@ fn warm(store: &Path, every: bool) -> Result<(), String> {
         return Err(format!("warm: {}", missing.join("; ")));
     }
     let swept = tools.sweep_scratch();
+    if every {
+        all::start(&base).map_err(|e| format!("warm {e}"))?;
+    }
     let mut wanted = shaderstore::wanted_shaders(&source)?;
     let recorded = shaderstore::entries(&source)?.len();
     let containers = shaderdb::with(&source, Kind::Source, |d| d.containers())?;
@@ -218,25 +218,28 @@ fn warm(store: &Path, every: bool) -> Result<(), String> {
     let have: Vec<(String, String)> = wanted.iter().filter(|(st, h)| tools.container_written(st, h)).cloned().collect();
     let no_container = wanted.len() - have.len();
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
-    let ok = if every { all::prepare(&tools, &have, &base)? } else { tools.prepare(&have) };
+    let made = if every { all::prepare(&tools, &have, &base) } else { Ok(tools.prepare(&have)) };
     let t_translate = t0.elapsed();
     // The key's "last used" for `gc`: a run that only reads a full database may write nothing to it.
     if let Err(e) = std::fs::File::options().write(true).open(&db).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
         eprintln!("vk-store warm: {} not marked as used (gc may count it idle): {e}", db.display());
     }
-    let failed: Vec<&(String, String)> = have.iter().filter(|(st, h)| !tools.usable(st, h)).collect();
+    let mut ok = made.map_err(|e| format!("warm {e}"))?;
+    let failed = || have.iter().filter(|(st, h)| !tools.usable(st, h)).collect::<Vec<_>>();
+    let (alone, reasons) = if every { all::again(&tools, &failed()) } else { (0, vec![]) };
+    ok += alone;
     println!(
         "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
         wanted.len(),
         db.display(),
         t_translate.as_secs_f64(),
-        failed.len(),
+        failed().len(),
         vkback::shader::cache_remade_report(),
         vkback::shader::DB_ERRORS.load(std::sync::atomic::Ordering::Relaxed),
         t0.elapsed().as_secs_f64()
     );
-    if every {
-        all::name(&tools, &failed);
+    for l in reasons {
+        println!("{l}");
     }
     Ok(())
 }

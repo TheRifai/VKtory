@@ -23,6 +23,21 @@ pub mod walk;
 #[path = "../build/srchash.rs"]
 mod srchash;
 
+/// The translator's own tree: its test files are left out, its code files are in.
+#[cfg(test)]
+#[test]
+fn this_crates_tree_leaves_out_its_test_files() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let names: Vec<String> = srchash::tree(&src, |p| std::fs::read_to_string(p).unwrap()).into_iter().map(|(rel, _)| rel).collect();
+    assert!(names.iter().any(|n| n == "emit/mod.rs"), "{names:?}");
+    assert!(names.iter().any(|n| n == "lib.rs"), "{names:?}");
+    assert!(!names.iter().any(|n| n.ends_with("_tests.rs")), "{names:?}");
+    // The key hashes this crate's source only: a path dependency's source would not be in it
+    // (crates.io ones are, at their locked version, through translate-dir's Cargo.lock).
+    let manifest = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("path ="), "victory-shader has a path dependency: add its source to the key (build.rs)");
+}
+
 /// The version of what the translator makes, part of the key of every
 /// cached translation (`victory-gpu`'s `shader_cache`): **bump it with any
 /// change that changes the translation of a shader** (its DXIL or what the

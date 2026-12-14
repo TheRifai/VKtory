@@ -140,9 +140,12 @@ ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
 MESA_SHADER_CACHE_DIR            external  build-ahead marks are kept per Mesa cache folder (marks.rs)
 MESA_SHADER_CACHE_DISABLE        external  no build-ahead marks without Mesa's disk cache (marks.rs)
-RADV_DEBUG                       external  RADV's own switches: part of the name build-ahead marks are kept under (marks.rs)
-RADV_PERFTEST                    external  as RADV_DEBUG
-ACO_DEBUG                        external  as RADV_DEBUG (its shader compiler's)
+MESA_GLSL_CACHE_DIR              external  as MESA_SHADER_CACHE_DIR (its old name, which Mesa still reads)
+MESA_GLSL_CACHE_DISABLE          external  as MESA_SHADER_CACHE_DISABLE (its old name)
+RADV_DEBUG                       external  no build-ahead marks with it: RADV keeps no builds under some of its values (marks.rs; every other RADV_, ACO_, NIR_, AMD_ variable is part of the marks' name)
+ACO_DEBUG                        external  as RADV_DEBUG
+MESA_GLSL_DISABLE_IO_OPT         external  as RADV_DEBUG
+MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ  external  as RADV_DEBUG
 MESA_DISK_CACHE_MULTI_FILE       external  which kind of folder Mesa's cache uses: build-ahead marks are kept per kind (marks.rs)
 MESA_DISK_CACHE_DATABASE         external  as MESA_DISK_CACHE_MULTI_FILE
 MESA_DISK_CACHE_SINGLE_FILE      external  as MESA_DISK_CACHE_MULTI_FILE

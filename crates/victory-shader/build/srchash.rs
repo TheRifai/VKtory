@@ -441,18 +441,4 @@ mod tests {
         assert_eq!(kept, ["emit/mod.rs", "emit/x_tests_not.rs", "emit/y.rs", "lib.rs"]);
         assert_eq!(module_dir(Path::new("/src/emit/y.rs")), Path::new("/src/emit/y"));
     }
-
-    /// The translator's own tree: its test files are left out, its code files are in.
-    #[test]
-    fn this_crates_tree_leaves_out_its_test_files() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let names: Vec<String> = tree(&src, |p| std::fs::read_to_string(p).unwrap()).into_iter().map(|(rel, _)| rel).collect();
-        assert!(names.iter().any(|n| n == "emit/mod.rs"), "{names:?}");
-        assert!(names.iter().any(|n| n == "lib.rs"), "{names:?}");
-        assert!(!names.iter().any(|n| n.ends_with("_tests.rs")), "{names:?}");
-        // The key hashes this crate's source only: a path dependency's source would not be in it
-        // (crates.io ones are, at their locked version, through translate-dir's Cargo.lock).
-        let manifest = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
-        assert!(!manifest.contains("path ="), "victory-shader has a path dependency: add its source to the key (build.rs)");
-    }
 }
