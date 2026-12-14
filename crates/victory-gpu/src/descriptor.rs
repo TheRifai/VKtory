@@ -24,6 +24,8 @@ mod views;
 pub(crate) use views::*;
 #[cfg(windows)]
 mod sync;
+#[cfg(all(test, windows))]
+pub(crate) mod sync_tests;
 #[cfg(windows)]
 pub(crate) use sync::{sync_heaps, sync_line};
 

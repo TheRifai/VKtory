@@ -331,6 +331,8 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     if entry == Entry::Execute {
         // The slots made by index since the last submission, right before it (one unit).
         let loose = take_loose();
+        #[cfg(test)]
+        crate::descriptor::sync_tests::pause::here(crate::descriptor::sync_tests::pause::TAKEN);
         if !loose.is_empty() {
             write_all(&[(SLOTS, loose.as_slice()), (CALL, &payload)]);
             return None;

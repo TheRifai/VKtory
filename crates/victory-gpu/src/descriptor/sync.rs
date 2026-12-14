@@ -186,6 +186,8 @@ pub(crate) fn sync_heaps() {
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
                     out.ns[1] += since(at);
                 }
+                #[cfg(test)]
+                super::sync_tests::pause::here(super::sync_tests::pause::COMPARED);
                 let at = std::time::Instant::now();
                 if !changed.is_empty() {
                     out.mirrored += changed.len() as u64;
@@ -216,6 +218,10 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
+        #[cfg(test)]
+        if !loose_batches.is_empty() {
+            super::sync_tests::pause::here(super::sync_tests::pause::LOOKED);
+        }
         crate::record::extend_loose(&loose_batches);
         phase.end();
         spent[2] += since(began);

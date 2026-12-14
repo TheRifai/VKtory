@@ -427,12 +427,20 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// A test's: the next [`Tracked::take`] gets no answer.
+#[cfg(test)]
+pub(crate) static FAIL_A_TAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if FAIL_A_TAKE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Vec::new();
         }
         let Some((_, pages)) = writes(from, to, true) else {
