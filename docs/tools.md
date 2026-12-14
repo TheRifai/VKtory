@@ -65,6 +65,15 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - vk.log, after each `vkback live:` line: `present skips so far: previous present queued N, previous blit not done N,
   no free image N, minimised N, swapchain out of date N` (title frames, counted since the start).
 
+### What a frame waited for a pipeline, and the pipeline cache's saves (waitlog.rs, always on)
+- **Answers:** why a frame with a new pipeline was late: shaders being translated, the workers' queue, the driver, or a
+  save of our pipeline cache running beside it (the driver keeps the cache locked while it is copied out).
+- **Run:** any run; `grep -aE 'for pipelines before this present|pipeline cache save' <run>/vk.log`. Both lines carry ms
+  since the backend's start, so one can be laid over the other. Waits are logged from 33.3 ms, the six slowest
+  pipelines named: `[object key queued Q read R driver D ms, done at T, C ms of the driver's beside a save's copy]`.
+- **Limits:** a pipeline the renderer makes itself (no workers left) is not named; "beside" means at the same time, not
+  yet that one waited for the other. Whether the cache was loaded, empty or off is in `log.txt` (`pipeline cache`).
+
 ### Performance panel in the game (overlay.rs)
 - Press **F8** in the game window to show or hide it, or start with `VKB_OVERLAY=1`. Scripted: `echo F8 >> <run>/keys.txt`.
 - Top left: frames made and shown in the last second, a bar per recent frame (line at 33.3 ms), the 99 % and 99.9 %
