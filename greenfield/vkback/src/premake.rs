@@ -178,10 +178,9 @@ impl Book {
     /// Request `n` for object `id` goes to the workers as a build ahead (before it is sent).
     pub fn start(&self, id: u64, n: u64) {
         let mut b = self.lock();
-        if b.jobs.insert(id, Entry { n, asked: false, released: false, failed: false }).is_some() {
-            // An older request for the same object (made again by the title): its result is stale.
-            b.counts.gone += 1;
-        }
+        // An older request for the same object (made again by the title): its result is stale.
+        let old = b.jobs.insert(id, Entry { n, asked: false, released: false, failed: false });
+        b.counts.gone += u64::from(old.is_some_and(|o| !o.released));
         b.counts.started += 1;
     }
 
@@ -191,8 +190,9 @@ impl Book {
         let mut b = self.lock();
         let Some(e) = b.jobs.get_mut(&id) else { return Ask::NotAhead };
         if e.n != n {
+            let counted = e.released;
             b.jobs.remove(&id);
-            b.counts.gone += 1;
+            b.counts.gone += u64::from(!counted);
             return Ask::NotAhead;
         }
         if e.released {
@@ -441,7 +441,7 @@ enum Turn {
     Build,
     /// Not ours any more (counted): a draw or the warm-up has it, or it has no key.
     Elsewhere,
-    /// Its key was built in this run or an earlier one (counted).
+    /// Its key was built in this run or an earlier one, or its build failed in this one (counted).
     Built,
     /// Its key is being built for another object: later, without using up a try.
     Wait,
@@ -517,6 +517,10 @@ pub struct Ahead {
     with_bias: u64,
     /// Keys whose build was let go in this run (`built` also has earlier runs' marks).
     let_go: FxSet<[u8; 16]>,
+    /// Keys whose build failed in this run with no draw asking: not tried again for another object.
+    failed: FxSet<[u8; 16]>,
+    /// Objects left out because their key is one of those.
+    skipped_failed: u64,
 }
 
 impl Ahead {
@@ -545,6 +549,8 @@ impl Ahead {
             radv: false,
             with_bias: 0,
             let_go: FxSet::default(),
+            failed: FxSet::default(),
+            skipped_failed: 0,
         }
     }
 
@@ -619,7 +625,7 @@ impl Ahead {
         let other = self.started.get(&key).copied().filter(|&o| o != id);
         if self.built.contains(&key) || other.is_some_and(|o| !self.book.holds(o)) {
             self.done_with(id);
-            self.skipped_built += 1;
+            *(if self.failed.contains(&key) { &mut self.skipped_failed } else { &mut self.skipped_built }) += 1;
             self.listed -= 1;
             return Turn::Built;
         }
@@ -698,6 +704,8 @@ impl Ahead {
             "waiting"
         } else if self.let_go.contains(&key) {
             "let-go"
+        } else if self.failed.contains(&key) {
+            "failed"
         } else if self.built.contains(&key) {
             "marked"
         } else if self.started.get(&key) == Some(&id) {
@@ -772,6 +780,14 @@ impl Ahead {
         self.built.insert(k).then_some(k)
     }
 
+    /// `id`'s build ahead failed with no draw asking.
+    fn build_failed(&mut self, id: u64) {
+        if let Some(k) = self.keys.get(&id) {
+            self.failed.insert(*k);
+        }
+        self.done_with(id);
+    }
+
     /// Parked entries whose present has come go to the back of the line: in front they would keep
     /// new ones from their turn once there are more than a budget's worth of them.
     fn unpark(&mut self, frame: u64) {
@@ -815,6 +831,9 @@ impl Ahead {
             if let Some(e) = &w.first {
                 line += &format!(" (first: {e})");
             }
+        }
+        if self.skipped_failed > 0 {
+            line += &format!("; {} more not built: their key's build failed", self.skipped_failed);
         }
         if self.waiting {
             line += ", waiting for the start read";
@@ -928,7 +947,7 @@ impl crate::VulkanBackend {
     pub(crate) fn ahead_failed(&mut self, id: u64, e: &str, part: crate::PartPipe) {
         self.note("build ahead failed (made again at its first draw)", || format!("{id:#x}: {e}"));
         if let Some(a) = self.ahead.as_mut() {
-            a.done_with(id);
+            a.build_failed(id);
         }
         self.ahead_out(id, part);
     }
@@ -1381,6 +1400,20 @@ mod tests {
         a.book.ask(4, 11);
         finish(&a.book, 4, 11, Ok(pipe(6)));
         assert_eq!(turn(&mut a, 5, &m), Turn::Built);
+        // A failed build is not tried again for another object, and is not called built.
+        a.created(9, [6; 16], info());
+        a.created(10, [6; 16], info());
+        assert_eq!(turn(&mut a, 9, &m), Turn::Build);
+        a.book.start(9, 13);
+        a.sent(9);
+        finish(&a.book, 9, 13, Err("no memory".into()));
+        assert!(a.book.failed_unasked(9, 13));
+        a.build_failed(9);
+        assert_eq!((a.standing(9, [6; 16]), a.standing(10, [6; 16])), ("failed", "waiting"));
+        let built = a.skipped_built;
+        a.todo.retain(|(t, _)| *t != 10);
+        assert_eq!((turn(&mut a, 10, &m), a.skipped_built - built, a.skipped_failed), (Turn::Built, 0, 1));
+        assert!(a.report().contains("; 1 more not built: their key's build failed"), "{}", a.report());
         // But not one whose object went before it was done.
         a.created(7, [9; 16], info());
         a.created(8, [9; 16], info());
@@ -1389,6 +1422,27 @@ mod tests {
         a.sent(7);
         a.gone(7);
         assert_eq!(turn(&mut a, 8, &m), Turn::Build);
+    }
+
+    /// An object made again by the title before the renderer took its older request's result: a request
+    /// already counted as let go or failed is not counted as gone too.
+    #[test]
+    fn a_request_is_counted_once() {
+        for r in [Ok(pipe(5)), Err("no memory".to_string())] {
+            for draw in [false, true] {
+                let b = Book::default();
+                b.start(1, 10);
+                finish(&b, 1, 10, r.clone());
+                if draw {
+                    assert_eq!(b.ask(1, 11), Ask::NotAhead, "a draw's own request for the new object");
+                } else {
+                    b.start(1, 11);
+                }
+                let c = b.counts();
+                assert_eq!((c.gone, c.released + c.failed), (0, 1));
+                assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64);
+            }
+        }
     }
 
     /// The title releases entries before their start: the line still reaches 100 %.
