@@ -350,8 +350,9 @@ mod tests {
                     (copy, bytes, longest, n)
                 });
                 eprintln!("round {round}: longest making alone {alone:?} (of 2000); a copy of {:.1} MB took {copy:?}, the longest of {n} makings beside it {longest:?}", bytes as f64 / 1048576.0);
-                assert!(longest * 2 > copy, "the driver did not keep the pipeline waiting");
+                // First: a copy as short as a making says nothing about the lock.
                 assert!(alone * 4 < copy, "the copy is too short to tell");
+                assert!(longest * 2 > copy, "the driver did not keep the pipeline waiting");
             }
             d.dev.destroy_pipeline_layout(layout, None);
             d.dev.destroy_shader_module(m, None);

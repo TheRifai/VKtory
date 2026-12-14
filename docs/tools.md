@@ -76,7 +76,9 @@ maintainer from reports; the owning or next agent fills in the exact commands.
 - **Is the lock real on this driver:** `cargo test -p vkback --lib --locked -- --ignored --nocapture waitlog` in `greenfield`
   (compiles only, draws nothing; needs a saved cache of 50 MB or more, which it only reads).
 - **Limits:** a pipeline the renderer makes itself (no workers left) is not named; "beside" means at the same time, not
-  yet that one waited for the other. Whether the cache was loaded, empty or off is in `log.txt` (`pipeline cache`).
+  yet that one waited for the other. A frame that was late with under 33.3 ms of waiting for pipelines is not listed, and
+  a save still running at the exit leaves no line. Whether the cache was loaded, empty or off is in `log.txt`
+  (`pipeline cache`).
 
 ### Performance panel in the game (overlay.rs)
 - Press **F8** in the game window to show or hide it, or start with `VKB_OVERLAY=1`. Scripted: `echo F8 >> <run>/keys.txt`.
