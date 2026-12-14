@@ -174,7 +174,14 @@ fn rows_round_trip_and_a_second_write_changes_nothing() {
     assert!(src.container("vertex", "cc").unwrap().is_none());
     assert_eq!(src.containers().unwrap(), [("pixel".to_string(), "cc".to_string(), 3000)]);
     assert_eq!(src.state("dd").unwrap().as_deref(), Some(&b"state"[..]));
-    assert_eq!(src.states().unwrap(), [("dd".to_string(), b"state".to_vec())]);
+    let mut states = vec![];
+    src.each_state(|h, b| {
+        states.push((h.to_owned(), b.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(states, [("dd".to_string(), b"state".to_vec())]);
+    assert_eq!(src.each_state(|_, _| Err("stop".into())).unwrap_err(), "stop");
     assert_eq!(src.pipelines().unwrap(), ["one", "two"], "in the order recorded, each once");
     assert_eq!(src.wanted().unwrap(), [("pixel".to_string(), "cc".to_string())]);
     assert_eq!((src.integrity().unwrap(), tr.integrity().unwrap()), ("ok".to_string(), "ok".to_string()));
@@ -189,6 +196,16 @@ fn a_file_of_another_kind_or_no_database_is_refused() {
     assert!(e.contains("not a Translations shader database"), "{e}");
     std::fs::write(d.join("junk.sqlite"), vec![0x5au8; 9000]).unwrap();
     assert!(Db::open(&d.join("junk.sqlite"), Kind::Translations).is_err());
+    // To read only: never made, never written, the same refusal.
+    assert!(Db::open_to_read(&d.join("none.sqlite"), Kind::Source).is_err() && !d.join("none.sqlite").exists());
+    assert!(Db::open_to_read(&d.join("source.sqlite"), Kind::Translations).err().unwrap().contains("not a Translations"));
+    let ro = Db::open_to_read(&d.join("source.sqlite"), Kind::Source).unwrap();
+    let e = apply(&ro.c, &Write::Wanted { stage: "pixel".into(), hash: "cc".into() }).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly), "{e}");
+    // One moment of the file: a row written meanwhile is not seen.
+    Db::open(&d.join("source.sqlite"), Kind::Source).unwrap().write(&[Write::Wanted { stage: "pixel".into(), hash: "cc".into() }]).unwrap();
+    assert_eq!(ro.count("wanted").unwrap(), 0);
+    assert_eq!(Db::open_to_read(&d.join("source.sqlite"), Kind::Source).unwrap().count("wanted").unwrap(), 1);
     // No mapped file data, WAL, and the WAL synced at checkpoints only (module text).
     let db = Db::open(&d.join("tr.sqlite"), Kind::Translations).unwrap();
     let pragma = |p: &str| db.c.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
