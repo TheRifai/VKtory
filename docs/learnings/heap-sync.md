@@ -30,14 +30,20 @@
 - **Who sends a marked slot again:** the sync's look at its page, under the same lock as the compare
   (`SentSlots::look`). A mark on a page no look comes by waits, and may: nothing was written there since the last
   look, so what the call read and sent are the words that look remembered. (A record the title copies onto itself
-  writes nothing, `VICTORY_SAME_RECORDS`.) First the submitting thread sent all marked slots: at most 4,400 a frame and
-  0.25 ms in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the boat (2026-12-14, ba5b100).
-- **Not covered (issue #123):** a page the title takes away and gives back between two syncs, with nothing else
-  written on it. It holds zeros then, no write marks it, and vkback keeps the views it had.
+  writes nothing, `VICTORY_SAME_RECORDS`.) This leans on every write to a watched heap page marking it, our own calls'
+  included, and on a store cut off by a take marking it again (`watch.rs`). First the submitting thread sent all
+  marked slots: at most 4,400 a frame and 0.25 ms in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the
+  boat (2026-12-14, ba5b100).
+- **Not covered (issue #123):** a page the title takes away and gives back between two syncs, with nothing written
+  on it after it came back. It holds zeros then, no write marks it, and vkback keeps the views it had. That includes
+  a slot a call sent before the page went, if the watch forgets that write with the page (not known); the first
+  version's pass on the submitting thread sent that one again.
+- **Not covered, older than this:** a placed heap that does not start on a record (`ERROR rule32` at creation; none
+  in city, prison, boat on ba5b100). A record over a page end is never looked at, and a mark on it is never taken.
 - **Not covered, older than this (issue #118):** a heap made or released while another thread submits (its slots can go out before
   vkback knows the heap), and a heap made where a released one was: vkback keeps the old heap's entries in
   `slot_cache` and the descriptor buffers.
-- **Not covered, older than this, none seen:** two live shader-visible heaps over the same memory. A call's slot is
+- **Not covered, older than this, not searched for:** two live shader-visible heaps over the same memory. A call's slot is
   sent and marked for the first of them only (`descriptor::mirror`).
 
 ## State of 2026-11-27

@@ -28,7 +28,8 @@
 //!   round for as long as it is not there. Not dropped when the title takes it away for good: given
 //!   back, it holds zeros without a write that would mark it.
 //!
-//! Not covered: a page taken away and given back between two syncs, with nothing else written on it (issue #123).
+//! Not covered: a page taken away and given back between two syncs, with nothing written on it after it came back; a
+//! slot a call sent before the page went too, if the watch forgets that write with the page (not known) (issue #123).
 use super::copied::{Copied, Room, Seen};
 use crate::record::Loose;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
