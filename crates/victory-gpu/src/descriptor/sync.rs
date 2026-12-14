@@ -40,7 +40,7 @@ pub(crate) fn sync_heaps() {
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut job_ns = [0u64; 3];
-    let mut short = 0u64;
+    let mut short = [0u64; 2];
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -131,7 +131,8 @@ pub(crate) fn sync_heaps() {
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
-            short += part.unread.len() as u64 + part.finds.kept;
+            short[0] += part.unread.len() as u64;
+            short[1] += part.finds.kept;
             mirrored += part.finds.found;
             copied.leave_unread(part.unread);
             for (ns, n) in job_ns.iter_mut().zip(part.finds.ns) {
@@ -166,13 +167,15 @@ pub(crate) fn sync_heaps() {
     for (count, n) in SYNC_JOBS_NS.iter().zip(job_ns) {
         count.fetch_add(n, Relaxed);
     }
-    SYNC_SHORT.fetch_add(short, Relaxed);
+    for (all, n) in SYNC_SHORT.iter().zip(short) {
+        all.fetch_add(n, Relaxed);
+    }
 }
 
-/// Pages of which [`sync_heaps`] could not read a part, and slots marked to be
-/// sent again that it could not read, since the last frame line: the next
-/// round looks at them again.
-static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the last frame line: parts of pages [`sync_heaps`] could not read,
+/// and slots marked to be sent again that it could not read. The next round
+/// looks at them again.
+static SYNC_SHORT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// How often [`sync_heaps`] got no answer to what was written.
 pub(super) static NO_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -245,25 +248,27 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
-/// Nothing while no heap page changed.
+/// Nothing while no heap page changed and all could be read.
 pub(crate) fn sync_line(frames: f64) {
     #[cfg(windows)]
     sent::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
-    let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let short = [0, 1].map(|i| SYNC_SHORT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if short != [0, 0] {
+        tracing::info!("the heaps' records that could not be read, looked at again next round: {} parts of pages, {} slots a call sent", short[0], short[1]);
+    }
     if pages == 0 {
         return;
     }
     tracing::info!(
         "the heaps' records' jobs per frame (VICTORY_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
-         {:.2} comparing (in place: reading too), {:.2} sorting out; {} pages read in place not all there",
+         {:.2} comparing (in place: reading too), {:.2} sorting out",
         u8::from(sync_jobs() == SYNC_PAGES_FINE),
         jobs[0],
         jobs[1],
-        jobs[2],
-        short
+        jobs[2]
     );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
