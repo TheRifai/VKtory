@@ -48,12 +48,11 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let says = d.join("translate-dir.says");
     // Two words: victory-shader's fingerprint, translate-dir's own (the host follows in the script).
     std::fs::write(&says, "00aa 11").unwrap();
-    let (a, build) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
+    let (a, _) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
-    assert_eq!(Some(build), tools_fingerprint(&tool, &probe));
     assert_eq!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, a, "one answer, one name");
     std::fs::write(&says, "00ab 11").unwrap();
-    let (b, _) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
+    let (b, build_b) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
     std::fs::write(&says, "00ab 12").unwrap();
     assert_ne!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, b, "another translate-dir source, the same name");
@@ -64,7 +63,7 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     std::fs::copy(&says, d.join("translate-dir-2.says")).unwrap();
     let (c, build_c) = settled(|| cache_folder(&rebuilt, &probe, HOST)).unwrap();
     assert_eq!(c, b, "a rebuild that says the same keeps the name");
-    assert_ne!(Some(build_c), tools_fingerprint(&tool, &probe));
+    assert_ne!(build_c, build_b);
     // The translator is told the device, and writes other shaders for another one.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { lanes: 32, rdna: false, ..HOST })).unwrap().0, b);
     // So is dxil-probe.
@@ -387,6 +386,30 @@ fn another_converter_library_is_another_cache_folder() {
     let why = converter(&probe).unwrap_err();
     assert!(why.contains("the loader does not say where"), "{why}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Each thing the name is made of moves it, and nothing moves from one part into the next.
+#[test]
+fn every_part_of_the_key_moves_the_name() {
+    let (probe, library) = (vec![1, 2], vec![3]);
+    let parts = [probe.clone(), library.clone()];
+    let name = folder_name("1f 2e", "aa", &parts, HOST, None);
+    let config = Some(std::ffi::OsStr::new("x"));
+    let other = [
+        folder_name("1f 2d", "aa", &parts, HOST, None),
+        folder_name("1f 2e", "ab", &parts, HOST, None),
+        folder_name("1f 2ea", "a", &parts, HOST, None),
+        folder_name("1f 2e", "aa", &[probe.clone(), vec![4]], HOST, None),
+        folder_name("1f 2e", "aa", &[probe], HOST, None),
+        folder_name("1f 2e", "aa", &[vec![1], vec![2, 3]], HOST, None),
+        folder_name("1f 2e", "aa", &parts, Host { denorm: [true, false], ..HOST }, None),
+        folder_name("1f 2e", "aa", &parts, HOST, config),
+    ];
+    let mut all: Vec<&String> = other.iter().chain([&name]).collect();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 9, "two of them share a name");
+    assert_eq!(folder_name("1f 2e", "aa", &parts, HOST, None), name);
 }
 
 #[test]

@@ -408,10 +408,13 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
     `#[cfg(test)]` code do not count), its Cargo.toml, every `VICTORY_*` switch's value and the host settings;
   - translate-dir: its `main.rs` in token form, its Cargo.toml and its Cargo.lock (every crate it links, at its version);
   - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one);
-  - the device's facts dxil-probe is told.
+  - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
+  - vkback's own functions that call these tools and add to their answer (`STORES` in `greenfield/vkback/build.rs`,
+    token form). A new helper of theirs that changes what is stored goes into that list.
 - **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
   `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
-  gives every crate (the version line, the features of thiserror, zlib-rs and blake3: none changes what they compute).
+  gives every crate (the version line, the edition, the features of thiserror, zlib-rs and blake3). An edition change
+  is a change of the translator: bump `TRANSLATOR_VERSION` with it.
   `rect-gs` is keyed by its bytes inside each database (`Tools::rect_tool`).
 - **To read what the source's token form leaves out:** `cargo test -p victory-shader what_the_key_leaves_out -- --ignored --nocapture`.
 - A new key is cold: its shaders are translated once more, by the warm step or during play.

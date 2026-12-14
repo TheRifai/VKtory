@@ -7,7 +7,31 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "../../crates/victory-shader/build/srchash.rs"]
+mod srchash;
+
+/// What vkback itself decides about a stored translation: what it tells translate-dir, rect-gs and
+/// dxil-probe, and what it adds to the description. The functions' token form is a word of the
+/// translator key (`shader::cache_folder`), so a change here starts a new database. Until
+/// 2026-12-14 translate-dir's bytes were in the key, which moved at nearly every build and hid it.
+const STORES: [(&str, &[&str]); 3] = [
+    ("src/shader.rs", &["from_probe", "from_meta", "keep_in_meta", "push_base_of", "has_inputs", "args", "probe_args", "interface"]),
+    ("src/shader/tools.rs", &["translate_one", "probe_one", "rect_make"]),
+    ("src/fmt.rs", &["input_signature"]),
+];
+
+fn stores_hash() -> String {
+    let mut h = srchash::Fnv::start();
+    for (file, names) in STORES {
+        println!("cargo:rerun-if-changed={file}");
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        h.part(file, srchash::functions(&text, names).iter().map(String::as_str));
+    }
+    h.hex()
+}
+
 fn main() {
+    println!("cargo:rustc-env=VKBACK_STORES_HASH={}", stores_hash());
     let out = std::env::var("OUT_DIR").unwrap();
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
     println!("cargo:rerun-if-env-changed=GLSLC");

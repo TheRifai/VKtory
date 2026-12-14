@@ -215,7 +215,8 @@ const CONVERTER: &str = "libdxil-spirv";
 /// Which file is loaded depends on the probe's run path and on `LD_LIBRARY_PATH`, so the system's
 /// loader is asked (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does: it lists the libraries and does not
 /// start the program). A probe that does not name the library has it linked in, and its own bytes
-/// say everything. `Err`: a file cannot be read, or the probe names the library and the loader does
+/// say everything (a script that starts another probe would hide that one: `VKB_DXIL_PROBE` is the
+/// program itself). `Err`: a file cannot be read, or the probe names the library and the loader does
 /// not say where it is.
 fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -231,21 +232,39 @@ fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
             parts.push(read(Path::new(at.rsplit_once(" (").map_or(at, |(p, _)| p)))?);
         }
     }
-    if parts.len() == 1 {
-        return Err(format!("{}: needs {CONVERTER}, and the loader does not say where it is", probe.display()));
+    if !o.status.success() || parts.len() == 1 {
+        return Err(format!("{}: needs {CONVERTER}, and the loader does not say where it is ({}) {}", probe.display(), o.status, String::from_utf8_lossy(&o.stderr).trim()));
     }
     Ok(parts)
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries and the dxil-spirv library:
-/// one build of the tools, for the log (`cache_folder`'s second value). `None` if one cannot be read.
-pub fn tools_fingerprint(translate_dir: &Path, probe: &Path) -> Option<String> {
+/// BLAKE3 (16 hex digits) of the translate-dir binary and of `converter`'s parts: one build of the
+/// tools, for the log (`cache_folder`'s second value).
+fn tools_fingerprint(translate_dir: &Path, converter: &[Vec<u8>]) -> Result<String, String> {
     let mut h = blake3::Hasher::new();
-    h.update(&std::fs::read(translate_dir).ok()?);
-    for part in converter(probe).ok()? {
-        h.update(&part);
+    h.update(&std::fs::read(translate_dir).map_err(|e| format!("{}: {e}", translate_dir.display()))?);
+    for part in converter {
+        h.update(part);
     }
-    Some(h.finalize().to_hex()[..16].to_owned())
+    Ok(h.finalize().to_hex()[..16].to_owned())
+}
+
+/// The variable dxil-spirv's library takes settings from that change what it writes.
+const CONVERTER_CONFIG: &str = "DXIL_SPIRV_CONFIG";
+
+/// `cache_folder`'s name: BLAKE3 of translate-dir's two words, vkback's own (`VKBACK_STORES_HASH`,
+/// build.rs: what it asks of the tools and adds to their answer), `converter`'s parts, what
+/// dxil-probe is told of the device, and `CONVERTER_CONFIG`'s value.
+fn folder_name(said: &str, stores: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
+    let mut h = blake3::Hasher::new();
+    // Each part by its own hash: no two lists of parts read as one text.
+    for part in [said.as_bytes(), stores.as_bytes(), host.probe_args()[1].as_bytes(), config.map_or(&b""[..], |c| c.as_encoded_bytes())] {
+        h.update(blake3::hash(part).as_bytes());
+    }
+    for part in converter {
+        h.update(blake3::hash(part).as_bytes());
+    }
+    format!("tr-{}", &h.finalize().to_hex()[..16])
 }
 
 /// Check the probe's resource remapper before opening a cache or making a pipeline.
@@ -272,8 +291,8 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
 /// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment,
-/// of dxil-probe with the dxil-spirv library it loads (`converter`), and of the device's facts
-/// dxil-probe is told. Also: the tools' build (`tools_fingerprint`), for the log. It
+/// of dxil-probe with the dxil-spirv library it loads (`converter`), of the device's facts
+/// dxil-probe is told and of vkback's own part (`folder_name`). Also: the tools' build (`tools_fingerprint`), for the log. It
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
@@ -303,20 +322,14 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(String, String), String> {
     check_probe_bindings(probe)?;
     let converter = converter(probe)?;
-    let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
+    let build = tools_fingerprint(translate_dir, &converter)?;
     let o = Command::new(translate_dir).arg("--fingerprint").args(host.args()).output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     let words: Vec<&str> = said.split(' ').collect();
     if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-14? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
-    let mut h = blake3::Hasher::new();
-    h.update(said.as_bytes());
-    for part in &converter {
-        h.update(blake3::hash(part).as_bytes());
-    }
-    h.update(host.probe_args()[1].as_bytes());
-    Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
+    Ok((folder_name(&said, env!("VKBACK_STORES_HASH"), &converter, host, std::env::var_os(CONVERTER_CONFIG).as_deref()), build))
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the

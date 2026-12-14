@@ -168,8 +168,9 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
 - **A child test process's first line** comes after libtest's `test <name> ... ` on the same line (with
   `--nocapture`): match with `contains`, not at the line's start.
 - **A rebuild alone made a new key** until 2026-12-14: the key held translate-dir's binary bytes, so any rebuild
-  (a comment, a test, a build in another folder) started a new ~1 GB database and a whole re-translation (~254 s of
-  CPU, T10-A). The key now holds the token form of the translator's source and its lock file (`docs/tools.md`, "The
+  (a comment, a test, a build in another folder) started a new database and translated the ~5,000 shaders of the
+  recorded pipelines again (1.4 GB, ~254 s of CPU, T10-A). All 19,166 stored shaders take 3.6 GB and ~700 s of CPU
+  (54 s and 84 s of waiting, 2026-12-14). The key now holds the token form of the translator's source and its lock file (`docs/tools.md`, "The
   translator key"; idea after larp-amd `2e27d2c` / KittyGasm `71eda57`, our own lexer). A path dependency's source
   would not be in it: victory-shader has none, and its test `this_crates_tree_leaves_out_its_test_files` fails when
   one appears. A translator change still runs the whole-store DXIL diff (rule 15) and bumps `TRANSLATOR_VERSION` when its

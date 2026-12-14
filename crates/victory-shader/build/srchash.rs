@@ -4,9 +4,9 @@
 //! after a comment or a test change keeps every cached translation (each key is ~1 GB, and making
 //! it again takes ~4 minutes of CPU). What is left out could hide a change: `left_out` lists it.
 //!
-//! Shared by victory-shader's build.rs (its `src`) and translate-dir's (its own source,
-//! `Cargo.toml` and `Cargo.lock`, which pin every dependency of the translator), through
-//! `#[path]`; victory-shader's tests include it too. Each user takes a part, hence the
+//! Shared by victory-shader's build.rs (its `src`), translate-dir's (its own source,
+//! `Cargo.toml` and `Cargo.lock`, which pin every dependency of the translator) and vkback's (the
+//! functions that decide what a stored translation holds), through `#[path]`; victory-shader's tests include it too. Each user takes a part, hence the
 //! `dead_code` allowance. Idea after larp-amd `2e27d2c` / KittyGasm `71eda57` (they parse with
 //! `syn`); this is our own lexer, so the build scripts need no dependency.
 #![allow(dead_code)]
@@ -328,7 +328,10 @@ pub fn tree(src: &Path, read: impl Fn(&Path) -> String) -> Vec<(String, Vec<Stri
     of_files(src, files, read)
 }
 
-/// `tree` over the files given.
+/// `tree` over the files given. A test-only module's file is left out only if its name says so too
+/// (`*_tests.rs`): `#[cfg(test)] mod x;` alone does not tell which file that is (it may stand in an
+/// inline module, have a `#[path]`, or pair with a `#[cfg(not(test))] mod x;`), and a file too many
+/// in the key costs a cache miss, a file too few hides a change.
 fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String) -> Vec<(String, Vec<String>)> {
     files.sort();
     let mut stripped = vec![];
@@ -336,7 +339,7 @@ fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String)
     for f in &files {
         let (tokens, test_mods) = strip(&read(f));
         let dir = module_dir(f);
-        for m in test_mods {
+        for m in test_mods.iter().filter(|m| m.ends_with("_tests")) {
             excluded.push(dir.join(format!("{m}.rs")));
             excluded.push(dir.join(m));
         }
@@ -347,6 +350,39 @@ fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String)
         .filter(|(f, _)| !excluded.iter().any(|x| f.starts_with(x)))
         .map(|(f, tokens)| (f.strip_prefix(src).unwrap_or(f).to_string_lossy().replace('\\', "/"), tokens))
         .collect()
+}
+
+/// Every `VICTORY_*` switch in `tree`: the string literals (raw ones too) that are such a name.
+pub fn switches(tree: &[(String, Vec<String>)]) -> std::collections::BTreeSet<String> {
+    let name = |t: &str| {
+        let s = t.split_once('"')?.1.trim_end_matches('#').strip_suffix('"')?;
+        let rest = s.strip_prefix("VICTORY_")?;
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')).then(|| s.to_owned())
+    };
+    tree.iter().flat_map(|(_, tokens)| tokens).filter_map(|t| name(t)).collect()
+}
+
+/// The functions `names` of `text` in token form, each from its name to the end of its block. A
+/// name that is not there once (test code aside) stops the build: renamed or moved, it would
+/// leave the key in silence.
+pub fn functions(text: &str, names: &[&str]) -> Vec<String> {
+    let t = strip(text).0;
+    let mut out = vec![];
+    for name in names {
+        let at: Vec<usize> = (1..t.len()).filter(|&i| t[i] == *name && t[i - 1] == "fn").collect();
+        assert_eq!(at.len(), 1, "`fn {name}` is there {} times, not once: it is part of the shader cache's key", at.len());
+        let mut depth = 0usize;
+        for x in &t[at[0]..] {
+            out.push(x.clone());
+            match x.as_str() {
+                "{" => depth += 1,
+                "}" if depth == 1 => break,
+                "}" => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// victory-shader's word of the key: its tree in token form and its manifest (which features are
@@ -474,6 +510,39 @@ mod tests {
         let kept: Vec<String> = of_files(Path::new("/src"), files.to_vec(), text).into_iter().map(|(rel, _)| rel).collect();
         assert_eq!(kept, ["emit/mod.rs", "emit/x_tests_not.rs", "emit/y.rs", "lib.rs"]);
         assert_eq!(module_dir(Path::new("/src/emit/y.rs")), Path::new("/src/emit/y"));
+    }
+
+    #[test]
+    fn a_compiled_file_is_not_left_out_for_a_test_module_of_its_name() {
+        for root in [
+            "mod foo;\nmod inner {\n    #[cfg(test)]\n    mod foo;\n}\n",
+            "#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\n#[path = \"stub.rs\"]\nmod foo;\n",
+            "#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\npub mod foo;\n",
+        ] {
+            let text = |p: &Path| if p.ends_with("lib.rs") { root.to_owned() } else { "fn f() {}".to_owned() };
+            let files = ["/src/lib.rs", "/src/foo.rs", "/src/foo/deep.rs"].map(PathBuf::from);
+            let kept: Vec<String> = of_files(Path::new("/src"), files.to_vec(), text).into_iter().map(|(rel, _)| rel).collect();
+            assert_eq!(kept, ["foo/deep.rs", "foo.rs", "lib.rs"], "{root}");
+        }
+    }
+
+    #[test]
+    fn switches_are_the_literals_that_name_one() {
+        let text = r##"fn f() { g("VICTORY_A"); g(r"VICTORY_B2"); g(r#"VICTORY_C"#); g("VICTORY_"); g("VICTORY_D is on"); g("XVICTORY_E"); } // "VICTORY_F"
+#[cfg(test)]
+mod tests { const T: &str = "VICTORY_G"; }"##;
+        let found = switches(&[("a.rs".to_owned(), strip(text).0)]);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["VICTORY_A", "VICTORY_B2", "VICTORY_C"]);
+    }
+
+    #[test]
+    fn named_functions_are_taken_whole() {
+        let text = "fn a() -> Result<(u32, Vec<u8>), [u8; 2]> { if x { y() } z(1, 2) }\nfn b() { a() }\n#[cfg(test)]\nmod t { fn a() {} }\n";
+        assert_eq!(functions(text, &["a"]).join(" "), "a ( ) -> Result < ( u32 , Vec < u8 > ) , [ u8 ; 2 ] > { if x { y ( ) } z ( 1 , 2 ) }");
+        assert_eq!(functions(text, &["b"]).join(" "), "b ( ) { a ( ) }");
+        assert_ne!(functions(text, &["a"]), functions(&text.replace("z(1, 2)", "z(1, 3)"), &["a"]));
+        assert_eq!(functions(text, &["a"]), functions(&text.replace("b() { a() }", "b() { c() }"), &["a"]));
+        assert!(std::panic::catch_unwind(|| functions("fn a() {}", &["gone"])).is_err());
     }
 
     #[test]
