@@ -309,7 +309,8 @@ mod tests {
     #[ignore = "needs the GPU (umem device)"]
     fn texcheck_in_place_reads_a_gpu_only_view_on_the_gpu() {
         let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
-        let w = umem::reserve(Some(0x2b00_0000_0000), 256 << 20).expect("reserve");
+        // Below 2^45: umem makes no always-bound window at or above it.
+        let w = umem::reserve(Some(0x1b00_0000_0000), 256 << 20).expect("reserve");
         let pool = mem.create_pool(umem::Kind::GttCached, 64 << 20, 4 << 20).unwrap();
         let (cpu, gpu) = (w, w + (128 << 20));
         mem.pool_view(pool, 0, 64 << 10, cpu).unwrap();
