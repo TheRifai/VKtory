@@ -17,6 +17,8 @@
 //! - A call's own sending ([`SentSlots::send`]) is not among the records last seen, so it marks
 //!   its slot, and the next sync sends that slot again whether it looks changed or not. (Storing
 //!   the words instead would not do: what a sync found may go out after a call's newer words.)
+//!   The look at its page does it, on the sync's threads: the call's write marked the page. The
+//!   few whose page is not among the written ones are left to [`SentSlots::send_left`].
 //! - A slot's number is taken with its words read, under its lock: the later read has the higher
 //!   number, whichever way it went.
 //! - One sync of a heap at a time, from asking what was written to handing on what it found
@@ -24,6 +26,8 @@
 //! - A page that cannot be read holds up no other: it alone (4 KiB) is kept, and tried again every
 //!   round for as long as it is not there. Not dropped when the title takes it away for good: given
 //!   back, it holds zeros without a write that would mark it.
+//!
+//! Not covered: a page taken away and given back between two syncs, with nothing else written on it (issue #123).
 use super::copied::{Copied, Room, Seen};
 use crate::record::Loose;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -31,15 +35,17 @@ use std::sync::{Mutex, MutexGuard};
 
 /// Since the last frame line: slots sent holding a view; slots sent once more because the view
 /// they held went (vkback nulls them); slots past the heap's end, not sent; of those sent, the
-/// ones sent by a call of the title's, and the ones sent again by the sync after such a call; the
-/// nanoseconds of that sending again, on the thread that submits.
-static SENT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// ones sent by a call of the title's, and the ones sent again by the sync after such a call; of
+/// those, the ones no look at a page took along, and the nanoseconds of looking for and sending
+/// them, on the thread that submits.
+static SENT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const VIEWS: usize = 0;
 const NULLED: usize = 1;
 const PAST_END: usize = 2;
 const BY_CALL: usize = 3;
 const AGAIN: usize = 4;
-const AGAIN_NS: usize = 5;
+const LEFT: usize = 5;
+const LEFT_NS: usize = 6;
 
 /// Slots per lock stripe: 1,024 slots (16 `u64` words in `sent`, 8 pages of 32-byte views).
 /// Contiguous blocks avoid lockstep collisions across worker chunks and let `sync_heaps`
@@ -51,6 +57,8 @@ const STRIPES: usize = 256;
 const KERNEL_PAGE: usize = 4096;
 /// `u64` words of a bit per slot in a block of slots.
 const BLOCK_WORDS: usize = (1 << STRIPE_SHIFT) / 64;
+/// A bit per slot of one block.
+type Marks = [u64; BLOCK_WORDS];
 
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
@@ -150,13 +158,33 @@ impl SentSlots {
         self.again_in[block as usize / 64].fetch_or(1 << (block % 64), Relaxed);
     }
 
-    /// The slots marked since the last sync: each read, remembered and sent, whether it looks
-    /// changed or not, and a view or not: what a sync found before the call's words may have gone
-    /// out after them. One that cannot be read stays marked (counted). `start`: the heap's.
+    /// The marks of slots `from` to `to`, which lie in one block, taken off. Callers hold its lock.
+    fn take_marks(&self, from: u32, to: u32) -> Marks {
+        let mut marks = [0; BLOCK_WORDS];
+        for word in from / 64..to.div_ceil(64) {
+            let cur = self.again[word as usize].load(Relaxed);
+            if cur == 0 {
+                continue;
+            }
+            // (The range's slots of this word.)
+            let low = u64::MAX << (from.max(word * 64) - word * 64);
+            let high = u64::MAX >> ((word + 1) * 64 - to.min((word + 1) * 64));
+            let taken = cur & low & high;
+            self.again[word as usize].store(cur & !taken, Relaxed);
+            marks[word as usize % BLOCK_WORDS] = taken;
+        }
+        marks
+    }
+
+    /// The marked slots no look at a page took along ([`SentSlots::look`]), after all the looks of a
+    /// round: each read, remembered and sent, whether it looks changed or not, and a view or not.
+    /// Few: a call marks its slot after writing it, so only a sync that took the page's write in
+    /// between leaves one, or a page that could not be read whole. One that cannot be read stays
+    /// marked (counted). `start`: the heap's.
     ///
     /// # Safety
     /// As [`SentSlots::look`], for every slot: no look beside this one.
-    pub(crate) unsafe fn send_again(&self, copied: &Copied, start: u64, step: u64, out: &mut Looked) {
+    pub(crate) unsafe fn send_left(&self, copied: &Copied, start: u64, step: u64, out: &mut Looked) {
         let began = std::time::Instant::now();
         for (n, blocks) in self.again_in.iter().enumerate() {
             if blocks.load(Relaxed) == 0 {
@@ -164,47 +192,46 @@ impl SentSlots {
             }
             let mut blocks = blocks.swap(0, Relaxed);
             while blocks != 0 {
-                let block = n as u32 * 64 + blocks.trailing_zeros();
+                let first = (n as u32 * 64 + blocks.trailing_zeros()) << STRIPE_SHIFT;
                 blocks &= blocks - 1;
-                let _held = self.hold(block << STRIPE_SHIFT);
-                let first = block as usize * BLOCK_WORDS;
-                out.changed.clear();
-                for word in first..(first + BLOCK_WORDS).min(self.again.len()) {
-                    let mut bits = self.again[word].swap(0, Relaxed);
+                let _held = self.hold(first);
+                let mut marks = self.take_marks(first, (first + (1 << STRIPE_SHIFT)).min(self.count));
+                if marks == [0; BLOCK_WORDS] {
+                    continue;
+                }
+                for (word, marks) in marks.iter_mut().enumerate() {
+                    let mut bits = *marks;
                     while bits != 0 {
-                        let index = word as u32 * 64 + bits.trailing_zeros();
+                        let bit = bits.trailing_zeros();
                         bits &= bits - 1;
+                        let index = first + word as u32 * 64 + bit;
                         // (Each by itself: one that cannot be read holds up no other.)
-                        let before = out.changed.len();
                         // SAFETY: the caller's.
-                        let whole = unsafe { copied.read(index, (start + u64::from(index) * step) as usize, 1, &mut out.room, &mut out.changed) };
-                        out.changed.truncate(before);
-                        if whole {
-                            out.changed.push(index);
-                        } else {
+                        if !unsafe { copied.read(index, (start + u64::from(index) * step) as usize, 1, &mut out.room, &mut out.changed) } {
+                            *marks &= !(1 << bit);
                             out.kept += 1;
                             self.mark(index);
                         }
                     }
                 }
-                if out.changed.is_empty() {
-                    continue;
-                }
+                // (Marked, all of them: sent as that.)
+                out.changed.clear();
                 #[cfg(test)]
                 super::sync_tests::pause::here(super::sync_tests::pause::READ_AGAIN);
-                SENT[AGAIN].fetch_add(out.changed.len() as u64, Relaxed);
+                SENT[LEFT].fetch_add(marks.iter().map(|m| u64::from(m.count_ones())).sum(), Relaxed);
                 // SAFETY: the caller's.
-                unsafe { self.emit(copied, start, step, true, out) };
+                unsafe { self.emit(copied, first, start, step, marks, out) };
             }
         }
         out.ns[0] += std::mem::take(&mut out.room.copying);
-        SENT[AGAIN_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        SENT[LEFT_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
 
     /// Reads the records of `count` slots from `first` on, remembers those that changed and puts
-    /// their words, numbered, into `out`: a block of slots at a time, each with its lock held from
-    /// the read to the number. `start`: the heap's. The pages that could not be read go into
-    /// `out.unread`.
+    /// their words, numbered, into `out`, and those of the marked ones, changed or not: a block of
+    /// slots at a time, each with its lock held from the read to the number. `start`: the heap's.
+    /// The pages that could not be read go into `out.unread`; the marks beside one stay
+    /// ([`SentSlots::send_left`]).
     ///
     /// # Safety
     /// No other call beside this one has any of these slots (the holder of `copied` gives them out).
@@ -221,7 +248,8 @@ impl SentSlots {
             let held = self.hold(at);
             let began = std::time::Instant::now();
             // SAFETY: the caller's.
-            if !unsafe { copied.read(at, title, (next - at) as usize, &mut out.room, &mut out.changed) } {
+            let whole = unsafe { copied.read(at, title, (next - at) as usize, &mut out.room, &mut out.changed) };
+            if !whole {
                 // SAFETY: the caller's.
                 unsafe { Self::read_by_page(copied, at, next, start, step, out) };
             }
@@ -229,8 +257,9 @@ impl SentSlots {
             #[cfg(test)]
             super::sync_tests::pause::here(super::sync_tests::pause::COMPARED);
             out.found += out.changed.len() as u64;
+            let marks = if whole { self.take_marks(at, next) } else { [0; BLOCK_WORDS] };
             // SAFETY: the caller's.
-            unsafe { self.emit(copied, start, step, false, out) };
+            unsafe { self.emit(copied, at, start, step, marks, out) };
             drop(held);
             let copying = std::mem::take(&mut out.room.copying);
             out.ns[0] += copying;
@@ -260,21 +289,38 @@ impl SentSlots {
         }
     }
 
-    /// `out.changed`, slots of one block, as last seen: those to be sent (`all`: each of them) go
-    /// into `out.loose`, numbered. Callers hold the block's lock.
+    /// Slots of the block `of` is in, as last seen, numbered into `out.loose`: of `out.changed` those
+    /// to be sent, and all that `marks` names, each once. Callers hold the block's lock.
     ///
     /// # Safety
     /// As [`SentSlots::look`], for these slots.
-    unsafe fn emit(&self, copied: &Copied, start: u64, step: u64, all: bool, out: &mut Looked) {
+    unsafe fn emit(&self, copied: &Copied, of: u32, start: u64, step: u64, mut marks: Marks, out: &mut Looked) {
         let before = out.loose.len();
+        let loose = &mut out.loose;
         let mut nulled = 0;
-        for &index in &out.changed {
+        let mut put = |index: u32, marked: bool| {
             // SAFETY: the caller's slots.
             let words = unsafe { copied.words(index) };
             let view = words[0] == super::VIEW_TAG;
-            if let Some(is_null) = self.note(index, view).or(all.then_some(!view)) {
+            if let Some(is_null) = self.note(index, view).or(marked.then_some(!view)) {
                 nulled += u64::from(is_null);
-                out.loose.push((start + u64::from(index) * step, 0, words));
+                loose.push((start + u64::from(index) * step, 0, words));
+            }
+        };
+        let mut again = 0;
+        for &index in &out.changed {
+            let (marks, bit) = (&mut marks[index as usize / 64 % BLOCK_WORDS], 1 << (index % 64));
+            let marked = *marks & bit != 0;
+            *marks &= !bit;
+            again += u64::from(marked);
+            put(index, marked);
+        }
+        let block = of >> STRIPE_SHIFT << STRIPE_SHIFT;
+        for (word, mut bits) in marks.into_iter().enumerate() {
+            while bits != 0 {
+                put(block + word as u32 * 64 + bits.trailing_zeros(), true);
+                bits &= bits - 1;
+                again += 1;
             }
         }
         let added = (out.loose.len() - before) as u64;
@@ -287,6 +333,9 @@ impl SentSlots {
         }
         SENT[VIEWS].fetch_add(added - nulled, Relaxed);
         SENT[NULLED].fetch_add(nulled, Relaxed);
+        if again != 0 {
+            SENT[AGAIN].fetch_add(again, Relaxed);
+        }
     }
 
     fn note_past_end(index: u32, count: u32, n: u64) {
@@ -329,21 +378,28 @@ pub(crate) struct Looked {
 
 /// With the frame line: what went to vkback per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    let [views, nulled, past, by_call, again, again_ns] = [VIEWS, NULLED, PAST_END, BY_CALL, AGAIN, AGAIN_NS].map(|i| SENT[i].swap(0, Relaxed));
+    let [views, nulled, past, by_call, again, left, left_ns] = [VIEWS, NULLED, PAST_END, BY_CALL, AGAIN, LEFT, LEFT_NS].map(|i| SENT[i].swap(0, Relaxed));
     if views + nulled + past == 0 {
         return;
     }
     tracing::info!(
         "standalone: heap slots sent to vkback per frame: {:.0} holding a view, {:.1} nulled (their view went); {} past a heap's end not sent; \
-         {:.1} of them by a call, {:.1} sent again by the sync after one in {:.3} ms of the submitting thread (1,000 a frame or more: \
-         that belongs on the sync's threads)",
+         {:.1} of them by a call, {:.1} sent again by the sync after one, {:.1} of those not with their page but by the submitting thread, \
+         in {:.3} ms of it",
         views as f64 / frames,
         nulled as f64 / frames,
         past,
         by_call as f64 / frames,
         again as f64 / frames,
-        again_ns as f64 / 1e6 / frames
+        left as f64 / frames,
+        left_ns as f64 / 1e6 / frames
     );
+}
+
+/// The marked slots sent by the submitting thread itself, since the last frame line.
+#[cfg(test)]
+pub(super) fn left() -> u64 {
+    SENT[LEFT].load(Relaxed)
 }
 
 #[cfg(test)]
@@ -419,9 +475,80 @@ mod tests {
         for sent in [vec![3u64, 64, 1099], vec![]] {
             let mut out = Looked::default();
             // SAFETY: the one look there is.
-            unsafe { s.send_again(&s.copied_begin(32).0, start, 32, &mut out) };
+            unsafe { s.send_left(&s.copied_begin(32).0, start, 32, &mut out) };
             assert_eq!(out.loose.iter().map(|l| (l.0 - start) / 32).collect::<Vec<_>>(), sent);
         }
+    }
+
+    /// The slots sent by `what`, with their words.
+    fn sent(start: u64, what: impl FnOnce(&mut Looked)) -> Vec<(u64, [u32; 3])> {
+        let mut out = Looked::default();
+        what(&mut out);
+        assert!(out.loose.is_sorted_by_key(|l| l.1));
+        out.loose.iter().map(|l| ((l.0 - start) / 32, l.2)).collect()
+    }
+
+    /// A slot both marked and on a page looked at goes out with the page, once, whatever it holds; what no look came by is
+    /// left to the submitting thread.
+    #[test]
+    fn a_marked_slot_goes_out_with_its_page() {
+        let _alone = super::super::sync_tests::alone();
+        let tag = crate::descriptor::VIEW_TAG;
+        let mut mem = vec![[tag, 7, 1, 0, 0, 0, 0, 0]; 2048];
+        // Slot 9 holds no view, and none was sent for it.
+        mem[9] = [0; 8];
+        let (s, start) = (SentSlots::new(2048), mem.as_ptr() as u64);
+        // SAFETY: the one look there is.
+        let look = |first: u32, count: u32| sent(start, |out| unsafe { s.look(&s.copied_begin(32).0, first, count, start, 32, out) });
+        // SAFETY: as above.
+        let left = || sent(start, |out| unsafe { s.send_left(&s.copied_begin(32).0, start, 32, out) });
+        assert_eq!(look(0, 2048).len(), 2047);
+        let mark = |slot: u32| {
+            let _held = s.hold(slot);
+            s.mark(slot);
+        };
+        // As they were, one of them empty; both sides of the ends of words, of the range and of a block.
+        [9, 10, 63, 64, 1000, 1023, 1024, 1030, 2047].into_iter().for_each(mark);
+        let (view, none) = ([tag, 7, 1], [0; 3]);
+        assert_eq!(look(10, 1015), [(10, view), (63, view), (64, view), (1000, view), (1023, view), (1024, view)]);
+        assert_eq!(look(10, 1015), []);
+        assert_eq!(look(0, 10), [(9, none)]);
+        assert_eq!(left(), [(1030, view), (2047, view)]);
+        assert_eq!(left(), []);
+        // Changed since: once, with the words it has now. (Its neighbour changed too, and is not marked.)
+        [70, 80].into_iter().for_each(mark);
+        (mem[70], mem[71], mem[80]) = ([tag, 8, 1, 0, 0, 0, 0, 0], [tag, 9, 1, 0, 0, 0, 0, 0], [0; 8]);
+        std::hint::black_box(&mem);
+        assert_eq!(look(0, 1024), [(70, [tag, 8, 1]), (71, [tag, 9, 1]), (80, none)]);
+        assert_eq!(left(), []);
+    }
+
+    /// Beside a page that cannot be read the marks stay, and the submitting thread sends what can be read.
+    #[test]
+    fn marks_beside_a_page_not_there_are_left() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        let _alone = super::super::sync_tests::alone();
+        // SAFETY: a fresh allocation, never freed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut [u32; 8];
+        assert!(!at.is_null());
+        let (s, start, view) = (SentSlots::new(256), at as u64, [crate::descriptor::VIEW_TAG, 7, 1]);
+        for slot in [3u32, 130] {
+            // SAFETY: a slot of the allocation.
+            unsafe { at.add(slot as usize).write_volatile([view[0], 7, 1, 0, 0, 0, 0, 0]) };
+            s.send(slot, start + u64::from(slot) * 32);
+        }
+        let mut old = 0;
+        // SAFETY: the allocation's first page, here and below.
+        assert_ne!(unsafe { VirtualProtect(at.cast(), 4096, PAGE_NOACCESS, &mut old) }, 0);
+        // SAFETY: the one look there is.
+        let look = |unread: usize| sent(start, |out| { unsafe { s.look(&s.copied_begin(32).0, 0, 256, start, 32, out) }; assert_eq!(out.unread.len(), unread) });
+        // SAFETY: as above.
+        let left = |kept: u64| sent(start, |out| { unsafe { s.send_left(&s.copied_begin(32).0, start, 32, out) }; assert_eq!(out.kept, kept) });
+        // Slot 130 is new to the look, and marked still: once more.
+        assert_eq!((look(1), left(1)), (vec![(130, view)], vec![(130, view)]));
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualProtect(at.cast(), 4096, PAGE_READWRITE, &mut old) }, 0);
+        assert_eq!((look(0), left(0)), (vec![(3, view)], vec![]));
     }
 
     /// A marked slot that cannot be read stays marked, and is sent once it can, though it holds no view by then.
@@ -447,7 +574,7 @@ mod tests {
             protect(access);
             let mut out = Looked::default();
             // SAFETY: the one look there is.
-            unsafe { s.send_again(&s.copied_begin(32).0, start, 32, &mut out) };
+            unsafe { s.send_left(&s.copied_begin(32).0, start, 32, &mut out) };
             assert_eq!((out.loose.iter().map(|l| (l.0, l.2)).collect::<Vec<_>>(), out.kept), (sent, kept));
         }
     }
@@ -466,7 +593,7 @@ mod tests {
         join(other);
         let mut out = Looked::default();
         // SAFETY: the one look there is.
-        unsafe { s.send_again(&s.copied_begin(32).0, start, 32, &mut out) };
+        unsafe { s.send_left(&s.copied_begin(32).0, start, 32, &mut out) };
         assert_eq!(out.loose.iter().map(|l| (l.0 - start) / 32).collect::<Vec<_>>(), [3, 4]);
     }
 }

@@ -25,7 +25,7 @@ pub(crate) mod pause {
     pub(crate) const LOOKED: usize = 1;
     /// An Execute took the waiting slots and has not written them yet.
     pub(crate) const TAKEN: usize = 2;
-    /// The marked slots of a block were read again and are not numbered yet.
+    /// The marked slots of a block that no look at a page took along were read again and are not numbered yet.
     pub(crate) const READ_AGAIN: usize = 3;
     /// A call's own sending read a slot's words and has not numbered them yet.
     pub(crate) const CALL_READ: usize = 4;
@@ -247,6 +247,20 @@ fn a_record_put_back_after_a_call_changed_it_is_sent() {
     assert_eq!(t.wrong(), []);
 }
 
+/// A call's write marks the page its slot is on, so the look at that page sends the slot again: nothing is left to the
+/// thread that submits.
+#[test]
+fn a_slot_a_call_wrote_goes_out_with_its_page() {
+    let t = Title::new();
+    let before = super::sent::left();
+    for slot in [5, 6, 2000, COUNT - 1] {
+        copy_simple(std::ptr::null(), 1, t.at(slot), std::ptr::from_ref(&t.views[1]) as u64, 0);
+    }
+    execute(1);
+    assert_eq!(super::sent::left(), before);
+    assert_eq!(t.wrong(), []);
+}
+
 /// The sync remembers V; the title writes N before the record goes out, and V again after.
 #[test]
 fn what_goes_out_is_what_is_remembered() {
@@ -300,7 +314,7 @@ fn the_later_read_wins(step: usize, first: fn(usize, u64), second: fn(usize, u64
     let (v, n, at, heap) = (t.views[0], t.views[1], t.at(5), t.heap as usize);
     put(at, v);
     if step == pause::READ_AGAIN {
-        // The page is no longer marked, the slot is: only the sending again reads it in the round below.
+        // The page is no longer marked written, the slot is marked: only the sending of what is left reads it in the round below.
         execute(1);
         call_sends(heap, 5, at);
     }

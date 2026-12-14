@@ -82,10 +82,6 @@ pub(crate) fn sync_heaps() {
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
-        // What a call sent since the last round, before the pages (a slot may be in both).
-        let mut marked = SyncPart::default();
-        // SAFETY: the pages are looked at after this, and no other sync has `copied`.
-        unsafe { sent.send_again(&copied, start, step, &mut marked.finds) };
         // A changed page's records are read where they are, each once, and compared
         // with the ones last seen as they are read, 32 bytes at a time (records of
         // another size, or without `safecopy`: into a copy first, then compared).
@@ -119,9 +115,13 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
+        // What a call sent since the last round and no look at a page took along.
+        let mut left = SyncPart::default();
+        // SAFETY: the looks are done (`each_view` returns after the last), and no other sync has `copied`.
+        unsafe { sent.send_left(&copied, start, step, &mut left.finds) };
         let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len() + 1);
         let mut unread = Vec::new();
-        for part in std::iter::once(marked).chain(found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))) {
+        for part in found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner())).chain([left]) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
