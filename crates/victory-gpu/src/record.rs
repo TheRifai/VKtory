@@ -329,14 +329,20 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     let mut payload = Vec::with_capacity(64);
     put(&mut payload);
     if entry == Entry::Execute {
-        // The slots made by index since the last submission, right before it (one unit).
+        // The slots made by index since the last submission, right before it (one unit). Taken
+        // and written as one step: of two Executes at once, the one that took a slot's older
+        // words would otherwise be free to write them after the other's newer ones, and a slot
+        // that does not change again would stay so. Let go as soon as the events stand in the
+        // buffer, before they are handed over.
+        static TAKEN: Mutex<()> = Mutex::new(());
+        let mut taken = Some(TAKEN.lock().unwrap_or_else(|e| e.into_inner()));
         let loose = take_loose();
         #[cfg(test)]
         crate::descriptor::sync_tests::pause::here(crate::descriptor::sync_tests::pause::TAKEN);
-        if !loose.is_empty() {
-            write_all(&[(SLOTS, loose.as_slice()), (CALL, &payload)]);
-            return None;
-        }
+        let events = [(SLOTS, loose.as_slice()), (CALL, &payload)];
+        let events = if loose.is_empty() { &events[1..] } else { &events[..] };
+        crate::vklive::write_then(events, &SEQUENCE, Some(&mut |_| drop(taken.take())));
+        return None;
     }
     write(CALL, &payload);
     None

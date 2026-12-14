@@ -610,7 +610,9 @@ pub(crate) extern "system" fn create_heap(
     // sent; the bytes the title copies in (`sync_heaps`) would go unseen.
     #[cfg(windows)]
     if heap.sent.is_some() && placed && heap.written.is_none() {
-        tracing::warn!(start = format_args!("{start:#x}"), size, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
+        static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let hit = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::warn!(start = format_args!("{start:#x}"), size, hit, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
     }
     #[cfg(windows)]
     if visible {

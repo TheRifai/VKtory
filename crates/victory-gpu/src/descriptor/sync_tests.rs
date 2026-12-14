@@ -55,6 +55,10 @@ type Record = [u64; 4];
 /// One test at a time: an Execute syncs every heap there is and takes all waiting slots.
 static ALONE: Mutex<()> = Mutex::new(());
 
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Title {
     _alone: MutexGuard<'static, ()>,
     tap: Tap,
@@ -90,7 +94,7 @@ impl Title {
     fn new() -> Title {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
-        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let alone = alone();
         pause::clear();
         let size = COUNT as usize * SLOT as usize;
         // SAFETY: a fresh allocation. Never freed: the heap in it stays registered.
