@@ -305,7 +305,7 @@ impl VulkanBackend {
                 self.write_structure_view(index, addr, viewdesc::structure(d), d);
                 return Exit::Written;
             }
-            ViewRef::Placed { unordered, address, resource, desc: d, .. } if resource[0] == 1 => {
+            ViewRef::Placed { unordered, address, resource, desc: d, .. } if viewdesc::placed_buffer(resource) => {
                 let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 // Words 0-9 are a plain D3D12 SRV/UAV description (`address` was words 10/11), decoded
                 // through the same layout as a resource's buffer view, FirstElement included: as
