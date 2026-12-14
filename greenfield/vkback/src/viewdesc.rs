@@ -425,7 +425,7 @@ impl crate::VulkanBackend {
 /// What victory-gpu takes out of a placed view's description before it names the view.
 #[cfg(test)]
 #[path = "../../../crates/victory-gpu/src/descriptor/clean.rs"]
-mod clean;
+pub(crate) mod clean;
 
 #[cfg(test)]
 mod tests {
