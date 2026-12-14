@@ -16,7 +16,11 @@
 //!   MESA_SHADER_CACHE_MAX_SIZE says more. One run with a smaller limit is enough: the limit has to be the same in
 //!   every process that uses the folder;
 //! - a folder put back from an older copy together with its name;
-//! - a Mesa whose options are in another place than /usr/share and /etc (it is built in).
+//! - a Mesa whose options are in another place than /usr/share and /etc (it is built in);
+//! - the program's name, and the application and engine names vkback gives the driver: a rule in an options file can be
+//!   for one of them. They are the same in every run of the title; a program renamed, or a name changed in vkback, keeps
+//!   its old marks;
+//! - VK_ENABLE_PIPELINE_CACHE=0: the driver then looks nothing up on the disk, at a build ahead or at a draw.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
