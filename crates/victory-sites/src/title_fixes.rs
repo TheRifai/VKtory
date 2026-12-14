@@ -23,6 +23,18 @@ impl Call {
     }
 }
 
+/// The tint lookup that never stops on a missing key (victory-loader `title_fixes/tint.rs`).
+#[derive(Debug)]
+pub struct TintLookup {
+    /// "Next group, back to the loop's head", and its bytes.
+    pub step: usize,
+    pub step_bytes: [u8; 7],
+    /// The loop's head.
+    pub head: usize,
+    /// The function's way out (the whole of it), and its bytes.
+    pub exit: usize,
+    pub exit_bytes: [u8; 17],
+}
 
 
 

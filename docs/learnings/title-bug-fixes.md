@@ -25,6 +25,19 @@ one that only counts a wait.
   frame leaves through a register instead (the tint stub does). The jump into that stub has no room for that: a
   walk from exactly there misses the callers. It cannot fault, so only a sampler could stop there.
 
+## `VICTORY_TINT_FIX` (0, 1): the lookup that never stops
+
+- **What it is:** the title looks tints up in a table of 16-slot groups with one tag byte a slot (0x80: empty). The
+  lookup at title+0x50eb750 goes from group to group and stops only when it finds its key. The three other functions
+  that walk the same table (+0x56c6340, +0x4f13a50, +0x554f7e0) also stop at a group with an empty slot. This one was
+  left without that test: a missing key spins for ever.
+- **What it looks like:** the picture freezes; one render worker runs at 100 % between +0x50eb80f and +0x50eb9d7.
+- **The fix:** the step to the next group (+0x50eb9d1) goes to a stub that makes the same test as the other lookups
+  (`vpsignb` first, so only 0x80 counts as empty, not a deleted slot). On a miss the function returns: that object
+  goes without its tint for one frame.
+- **Shown on the title's own function:** a made-up table without the key never ends stock, ends with the fix.
+- **Not covered:** a table of size 0 (a crash, not this freeze), and a worker that holds an old table while another
+  thread grows it. Whether our layer ever sees a missing key is not known: the count in the log will tell.
 
 
 

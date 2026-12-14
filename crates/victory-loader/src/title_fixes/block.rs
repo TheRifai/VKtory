@@ -37,6 +37,24 @@ impl Block {
         self.put(&code)
     }
 
+    /// Copies `code` into the block with its unwind information (`UNWIND_INFO`) and tells Windows
+    /// about it, so a stack walk from inside `code` goes on to its callers: where the code is.
+    pub(super) fn put_with_unwind(&mut self, code: &[u8], unwind: &[u8]) -> Option<usize> {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlAddFunctionTable;
+        let at = self.put(code)?;
+        let unwind = self.put(unwind)?;
+        let from_block = |at: usize| ((at - self.at) as u32).to_le_bytes();
+        // RUNTIME_FUNCTION: begin, end, unwind information, each from the block's start.
+        let entry = [from_block(at), from_block(at + code.len()), from_block(unwind)].concat();
+        let table = self.put(&entry)?;
+        // SAFETY: the entry describes the code and data just put there; both stay as long as the
+        // entry is registered (`drop` takes it back first).
+        if !unsafe { RtlAddFunctionTable(table as *const IMAGE_RUNTIME_FUNCTION_ENTRY, 1, self.at as u64) } {
+            return None;
+        }
+        self.tables.push(table);
+        Some(at)
+    }
 
     /// Makes the block read-and-run only and keeps it for good.
     pub(super) fn keep(self) {

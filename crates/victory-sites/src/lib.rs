@@ -11,6 +11,7 @@ mod title_fixes;
 
 pub use title_fixes::Call;
 
+pub use title_fixes::TintLookup;
 
 
 
@@ -27,6 +28,8 @@ pub struct Build {
     /// The range allocator fixes, applied unless `VICTORY_ALLOC_LOCK=0` (victory-loader `hooks.rs`).
     pub range_allocator: Option<RangeAllocator>,
 
+    /// The tint lookup that never stops (`VICTORY_TINT_FIX`, off by default).
+    pub tint_lookup: Option<TintLookup>,
 
 
 
@@ -173,6 +176,17 @@ mod tests {
         }
     }
 
+    /// The step of the tint lookup is `inc eax` and a jump to the loop's head.
+    #[test]
+    fn the_tint_step_goes_back_to_the_head() {
+        for t in BUILDS.iter().filter_map(|b| b.tint_lookup.as_ref()) {
+            let [0xff, 0xc0, jump @ ..] = t.step_bytes else { panic!("no inc eax") };
+            let jump = Call { what: "", rva: t.step + 2, bytes: [0xe8, jump[1], jump[2], jump[3], jump[4]], target: 0 };
+            assert_eq!(t.step_bytes[2], 0xe9);
+            assert_eq!(jump.goes_to(), Some(t.head));
+            assert_eq!(t.exit_bytes.last(), Some(&0xc3));
+        }
+    }
 
     #[test]
     fn site_records_are_complete() {
@@ -197,6 +211,7 @@ mod tests {
                 ranges.push((r.free_test.what, (r.free_test.rva, r.free_test.expect.len())));
                 ranges.push((r.call_what, r.call_range()));
             }
+            ranges.extend(b.tint_lookup.iter().map(|t| ("tint lookup: step", (t.step, t.step_bytes.len()))));
             ranges.extend(fix_calls(b).iter().map(|c| (c.what, (c.rva, c.bytes.len()))));
             ranges.extend(b.sites.iter().map(|s| (s.name, (s.rva, s.displaced))));
             for (i, (name, r)) in ranges.iter().enumerate() {

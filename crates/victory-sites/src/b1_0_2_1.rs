@@ -2,6 +2,7 @@
 
 use crate::{Build, Call, Patch, RangeAllocator, Site};
 
+use crate::TintLookup;
 
 
 
@@ -12,6 +13,7 @@ pub(crate) const BUILD: Build = Build {
     watchdog: WATCHDOG,
     range_allocator: Some(RANGE_ALLOCATOR),
 
+    tint_lookup: Some(TINT_LOOKUP),
 
 
 
@@ -69,6 +71,19 @@ const RANGE_ALLOCATOR: RangeAllocator = RangeAllocator {
     drop: 0x4d9dab0,
 };
 
+/// The tint lookup. Found by SovietBearz0r (ReVIctory `tint_lookup.rs`, 40a51110, after larp #553),
+/// GPL-3.0. Checked in the executable on 2026-12-14 (docs/learnings/title-bug-fixes.md).
+const TINT_LOOKUP: TintLookup = TintLookup {
+    step: 0x50eb9d1,
+    // inc eax; jmp 0x50eb80f
+    step_bytes: [0xff, 0xc0, 0xe9, 0x37, 0xfe, 0xff, 0xff],
+    head: 0x50eb80f,
+    exit: 0x50eb910,
+    // add rsp, 0x28; pop rbx, rbp, rdi, rsi, r12, r13, r14, r15; ret
+    exit_bytes: [
+        0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3,
+    ],
+};
 
 
 

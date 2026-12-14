@@ -48,6 +48,8 @@ fxceless (BC7 rotation in BCPack).
   The BC7 dictionary fix they exposed exists as VIctory-NVIDIA f9de61c5; ours was found with the
   case set.
 
+- Tint lookup that never stops (`VICTORY_TINT_FIX`, `crates/victory-loader/src/title_fixes/tint.rs`): the place and
+  the idea from ReVIctory `tint_lookup.rs` (40a51110, SovietBearz0r), which has it from larp #553, GPL-3.0-or-later.
 
 
 

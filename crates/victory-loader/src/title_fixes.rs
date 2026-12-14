@@ -26,6 +26,7 @@ mod testimage;
 
 // The fixes, one file each.
 
+mod tint;
 
 
 
@@ -42,6 +43,8 @@ pub(crate) unsafe fn start(base: usize, hash: &blake3::Hash) {
     let build = victory_sites::build(&hash.to_hex());
     let mut counts = Vec::new();
 
+    // SAFETY: from this function's contract; the places are this build's.
+    counts.extend(unsafe { tint::start(base, build.and_then(|b| b.tint_lookup.as_ref())) });
 
 
 
