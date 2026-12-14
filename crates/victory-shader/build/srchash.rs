@@ -371,10 +371,14 @@ pub fn functions(text: &str, names: &[&str]) -> Vec<String> {
     for name in names {
         let at: Vec<usize> = (1..t.len()).filter(|&i| t[i] == *name && t[i - 1] == "fn").collect();
         assert_eq!(at.len(), 1, "`fn {name}` is there {} times, not once: it is part of the shader cache's key", at.len());
-        let mut depth = 0usize;
+        // `round`: brackets open before the body, where a block can stand (`[u8; const { 4 }]`).
+        let (mut depth, mut round) = (0usize, 0usize);
         for x in &t[at[0]..] {
             out.push(x.clone());
             match x.as_str() {
+                "(" | "[" if depth == 0 => round += 1,
+                ")" | "]" if depth == 0 => round -= 1,
+                _ if round > 0 => {}
                 "{" => depth += 1,
                 "}" if depth == 1 => break,
                 "}" => depth -= 1,
@@ -544,6 +548,7 @@ mod tests { const T: &str = "V_G"; }"##;
         assert_eq!(functions(text, &["b"]).join(" "), "b ( ) { a ( ) }");
         assert_ne!(functions(text, &["a"]), functions(&text.replace("z(1, 2)", "z(1, 3)"), &["a"]));
         assert_eq!(functions(text, &["a"]), functions(&text.replace("b() { a() }", "b() { c() }"), &["a"]));
+        assert_eq!(functions("fn a(x: [u8; const { 4 }]) { b }", &["a"]).join(" "), "a ( x : [ u8 ; const { 4 } ] ) { b }");
         assert!(std::panic::catch_unwind(|| functions("fn a() {}", &["gone"])).is_err());
     }
 

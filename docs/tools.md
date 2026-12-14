@@ -412,10 +412,11 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
   - the functions of vkback that start these tools for a translation, read and add to their answers and make the row
     (`STORES` in `greenfield/vkback/build/stores.rs`, token form). `src/shader/key_tests.rs` checks the list: a tool
-    started elsewhere, a row made elsewhere, a constant of ours read by a listed function, or its call of one of ours
-    that is neither in the key nor named there with a reason fails the test. What it cannot see: code that changes a
-    finished row in a function named there (`PASS_ON`) or on the row's way (`Tools::prepare`, `Tools::obtain`, the
-    database's writer). Whoever edits those decides.
+    started or its answer read elsewhere, a row made elsewhere, a constant of ours read by a listed function, or one of
+    our functions called or handed on there that is neither in the key nor named in the test with a reason fails it.
+    What it cannot see: code that changes a finished row in a function named there (`PASS_ON`) or on the row's way
+    (`Tools::prepare`, `Tools::obtain`, the database's writer), and what a listed function takes from a macro, a type
+    (an enum's numbers) or another crate. Whoever edits those decides.
 - **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
   `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
   gives every crate (the version line, the edition, the features of thiserror, zlib-rs and blake3). An edition change

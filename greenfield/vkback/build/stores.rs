@@ -10,6 +10,6 @@
 /// transaction takes (`Tools::prepare`, `Tools::obtain`).
 pub const STORES: [(&str, &[&str]); 3] = [
     ("src/shader.rs", &["from_probe", "from_meta", "keep_in_meta", "push_base_of", "has_inputs", "args", "probe_args", "interface"]),
-    ("src/shader/tools.rs", &["run_translate_dir", "translate_one", "entry_from", "probe_one", "into_row", "dxil", "rect_make"]),
+    ("src/shader/tools.rs", &["run_translate_dir", "translate_one", "make_in", "entry_from", "probe_one", "into_row", "dxil", "rect_make"]),
     ("src/fmt.rs", &["input_signature"]),
 ];

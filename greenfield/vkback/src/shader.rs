@@ -229,7 +229,10 @@ fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
     // `<tab>libdxil-spirv-c-shared.so.2 => /path/libdxil-spirv-c-shared.so.2 (0x...)`, or `=> not found`.
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         let Some((name, at)) = line.trim().split_once(" => ") else { continue };
-        if name.starts_with(CONVERTER) && at != "not found" {
+        if name.starts_with(CONVERTER) {
+            if at == "not found" {
+                return Err(format!("{}: the loader does not say where {name} is", probe.display()));
+            }
             parts.push(read(Path::new(at.rsplit_once(" (").map_or(at, |(p, _)| p)))?);
         }
     }
@@ -257,9 +260,11 @@ fn tools_fingerprint(translate_dir: &Path, converter: &[Vec<u8>]) -> Result<Stri
 fn folder_name(said: &str, stores: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
     let mut h = blake3::Hasher::new();
     // Each part by its own hash: no two lists of parts read as one text.
-    for part in [said.as_bytes(), stores.as_bytes(), host.probe_args()[1].as_bytes(), config.map_or(&b""[..], |c| c.as_encoded_bytes())] {
+    for part in [said.as_bytes(), stores.as_bytes(), host.probe_args()[1].as_bytes()] {
         h.update(blake3::hash(part).as_bytes());
     }
+    // Not set and set to nothing are two settings.
+    h.update(blake3::hash(&config.map_or(vec![], |c| [b"=", c.as_encoded_bytes()].concat())).as_bytes());
     for part in converter {
         h.update(blake3::hash(part).as_bytes());
     }

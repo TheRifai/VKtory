@@ -447,8 +447,8 @@ impl Tools {
         }
     }
 
-    /// Translates many shaders at once: translate-dir over a folder (parallel), then dxil-probe in
-    /// threads; written by this process, some shaders a transaction, so another process's writes
+    /// Translates many shaders at once: translate-dir over a folder a stage (parallel; its answers
+    /// do not say which stage was asked for), then dxil-probe in threads; written by this process, some shaders a transaction, so another process's writes
     /// get their turn and a kill loses little. How many were made.
     pub fn prepare(&self, wanted: &[(String, String)]) -> usize {
         // Not there, or there and unusable (made again, counted: `usable`).
@@ -457,23 +457,23 @@ impl Tools {
             return 0;
         }
         let Ok(dir) = self.scratch_new("batch") else { return 0 };
-        let (tin, tout) = (dir.join("in"), dir.join("out"));
-        std::fs::create_dir_all(&tin).unwrap();
-        let mut stage_of: FxMap<&str, &str> = FxMap::default();
-        for (stage, hash) in &todo {
-            if let Ok(c) = self.container(stage, hash)
-                && std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok()
-            {
-                stage_of.insert(hash, stage);
-            }
-        }
-        let _ = self.run_translate_dir(&tin, &tout);
-        // (dir, hash) of every translated shader
+        let stages: std::collections::BTreeSet<&str> = todo.iter().map(|(stage, _)| stage.as_str()).collect();
+        // (stage, folder, hash) of every translated shader
         let mut found = vec![];
-        for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
-            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
-                    found.push((d.path(), h.to_owned()));
+        for stage in stages {
+            let (tin, tout) = (dir.join(stage).join("in"), dir.join(stage).join("out"));
+            std::fs::create_dir_all(&tin).unwrap();
+            for (_, hash) in todo.iter().filter(|(st, _)| st == stage) {
+                if let Ok(c) = self.container(stage, hash) {
+                    let _ = std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c);
+                }
+            }
+            let _ = self.run_translate_dir(&tin, &tout);
+            for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                    if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
+                        found.push((stage, d.path(), h.to_owned()));
+                    }
                 }
             }
         }
@@ -490,10 +490,9 @@ impl Tools {
             for _ in 0..8 {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
-                    let Some((d, hash)) = found.get(i) else { break };
-                    let Some(stage) = stage_of.get(hash.as_str()) else { continue };
-                    let Ok(container) = std::fs::read(tin.join(format!("{stage}-{hash}.bin"))) else { continue };
-                    let spv = dir.join(format!("{hash}.spv"));
+                    let Some((stage, d, hash)) = found.get(i) else { break };
+                    let Ok(container) = std::fs::read(dir.join(stage).join("in").join(format!("{stage}-{hash}.bin"))) else { continue };
+                    let spv = dir.join(stage).join(format!("{hash}.spv"));
                     let made = self.entry_from(stage, hash, d, &container, &spv);
                     let _ = std::fs::remove_file(&spv);
                     let Ok(made) = made else { continue };

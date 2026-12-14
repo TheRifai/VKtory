@@ -122,6 +122,19 @@ fn rows(t: &Tools) -> (u64, u64) {
     (db.count("shaders").unwrap(), db.count("dxil").unwrap())
 }
 
+/// One container under two stages: the batch makes both rows, each with its stage's push base.
+#[test]
+fn the_batch_keeps_two_stages_of_one_hash_apart() {
+    let (d, tools) = offline("stages");
+    std::fs::write(d.join("containers").join(format!("pixel-{HASH}.bin")), b"container").unwrap();
+    let wanted = ["vertex", "pixel"].map(|stage| (stage.to_string(), HASH.to_string()));
+    assert_eq!(settled(|| Ok(tools.prepare(&wanted))).unwrap(), 2);
+    assert!(wanted.iter().all(|(stage, hash)| tools.usable(stage, hash)));
+    assert_eq!(rows(&tools), (2, 1));
+    assert_eq!(files(&tools.scratch), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A translation is one row (and its DXIL's); no file stays, in the scratch folder or elsewhere.
 /// A later run reads the row instead of translating.
 #[test]
@@ -404,11 +417,12 @@ fn every_part_of_the_key_moves_the_name() {
         folder_name("1f 2e", "aa", &[vec![1], vec![2, 3]], HOST, None),
         folder_name("1f 2e", "aa", &parts, Host { denorm: [true, false], ..HOST }, None),
         folder_name("1f 2e", "aa", &parts, HOST, config),
+        folder_name("1f 2e", "aa", &parts, HOST, Some(std::ffi::OsStr::new(""))),
     ];
     let mut all: Vec<&String> = other.iter().chain([&name]).collect();
     all.sort();
     all.dedup();
-    assert_eq!(all.len(), 9, "two of them share a name");
+    assert_eq!(all.len(), 10, "two of them share a name");
     assert_eq!(folder_name("1f 2e", "aa", &parts, HOST, None), name);
 }
 
