@@ -5,13 +5,18 @@
 //!   name, gets a new one, and the marks made for the old one are no longer read,
 //! - the recipe: the code that turns a recorded pipeline into what the driver is given (build/recipe.rs: its source
 //!   without comments and tests),
-//! - the variables that change what is given or what the driver makes of it ([`part_of_the_name`]).
+//! - the variables that change what is given or what the driver makes of it ([`part_of_the_name`]),
+//! - the files Mesa reads the driver's options from ([`option_files`]).
 //!
 //! A run that keeps nothing, or whose pipelines are its own, has no marks: it neither reads nor writes any ([`NONE_WITH`]).
 //!
 //! Marks under a name that is not used any more stay in the translations database until that goes (`vk-store gc`).
-//! Not seen here: a folder that lost some of its entries. Mesa drops the oldest at its size limit, which is 1 GB unless
-//! MESA_SHADER_CACHE_MAX_SIZE says more. Each costs a compile at the first draw.
+//! Not seen here, each costs a compile at the first draw:
+//! - a folder that lost some of its entries. Mesa drops the oldest at its size limit, which is 1 GB unless
+//!   MESA_SHADER_CACHE_MAX_SIZE says more. One run with a smaller limit is enough: the limit has to be the same in
+//!   every process that uses the folder;
+//! - a folder put back from an older copy together with its name;
+//! - a Mesa whose options are in another place than /usr/share and /etc (it is built in).
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -23,16 +28,24 @@ mod recipe;
 #[path = "../../../crates/victory-shader/build/srchash.rs"]
 mod srchash;
 
-/// With one of these set there are no marks. RADV keeps no build under ACO_DEBUG, RADV_DEBUG=nocache or a shader
-/// dump (`radv_device_is_cache_disabled`, `radv_pipeline_skip_shaders_cache`, Mesa 26.3.2), nor Mesa under
-/// MESA_GLSL_DISABLE_IO_OPT; a trace puts shader text into the builds; with the read-only caches a build may be in
-/// one of those only; and our two debug patches write an address of this run into the shader.
-const NONE_WITH: [&str; 7] = ["RADV_DEBUG", "ACO_DEBUG", "MESA_GLSL_DISABLE_IO_OPT", "MESA_VK_TRACE", "MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", "VKB_VALDUMP", "VKB_MSDEBUG"];
+/// With one of these set, to whatever value, there are no marks. RADV keeps no build under ACO_DEBUG, some RADV_DEBUG
+/// words, a shader dump or with a buffer for shader prints (`radv_device_is_cache_disabled`,
+/// `radv_pipeline_skip_shaders_cache`, Mesa 26.3), nor Mesa under MESA_GLSL_DISABLE_IO_OPT; a trace puts shader text
+/// into the builds; and our two debug patches write an address of this run into the shader.
+const NONE_WITH: [&str; 7] = ["RADV_DEBUG", "RADV_PRINTF_BUFFER_SIZE", "ACO_DEBUG", "MESA_GLSL_DISABLE_IO_OPT", "MESA_VK_TRACE", "VKB_VALDUMP", "VKB_MSDEBUG"];
+
+/// Nor with any variable that begins so: they choose another kind of cache, its parts, or read-only caches beside it.
+/// Only Mesa's usual one, a file per entry, is known here.
+const OTHER_CACHES: &str = "MESA_DISK_CACHE_";
 
 /// Whether `name` is in the marks' name with its value: our depth format stand-in, and every other switch of the
 /// driver and its compilers (which of them change a build is the driver's affair; one too many costs a build ahead).
+/// Each of the driver's options is also a variable with the option's own name, `radv_...` or `vk_...` (util/xmlconfig.c
+/// `driParseOptionInfo`, `radv_drirc_gen.py`). Left out are those that only say where the cache is and how big.
 fn part_of_the_name(name: &str) -> bool {
-    name == "VKB_NO_D16S8" || ["RADV_", "ACO_", "NIR_", "AMD_"].iter().any(|p| name.starts_with(p))
+    let prefix = |p: &str| name.get(..p.len()).is_some_and(|n| n.eq_ignore_ascii_case(p));
+    let place = ["MESA_SHADER_CACHE_", "MESA_GLSL_CACHE_"].iter().any(|p| name.starts_with(p));
+    name == "VKB_NO_D16S8" || name.starts_with("vk_") || !place && ["RADV_", "ACO_", "NIR_", "AMD_", "MESA_"].into_iter().any(prefix)
 }
 
 /// The file in Mesa's folder that holds the folder's name.
@@ -50,14 +63,7 @@ fn environment() -> Env {
         ("MESA_GLSL_CACHE_DIR", std::env::var_os("MESA_GLSL_CACHE_DIR")),
         ("XDG_CACHE_HOME", std::env::var_os("XDG_CACHE_HOME")),
         ("HOME", std::env::var_os("HOME")),
-        ("MESA_DISK_CACHE_SINGLE_FILE", std::env::var_os("MESA_DISK_CACHE_SINGLE_FILE")),
-        ("MESA_DISK_CACHE_DATABASE", std::env::var_os("MESA_DISK_CACHE_DATABASE")),
-        ("MESA_DISK_CACHE_MULTI_FILE", std::env::var_os("MESA_DISK_CACHE_MULTI_FILE")),
-        ("RADV_DEBUG", std::env::var_os("RADV_DEBUG")),
-        ("ACO_DEBUG", std::env::var_os("ACO_DEBUG")),
-        ("MESA_GLSL_DISABLE_IO_OPT", std::env::var_os("MESA_GLSL_DISABLE_IO_OPT")),
-        ("MESA_VK_TRACE", std::env::var_os("MESA_VK_TRACE")),
-        ("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", std::env::var_os("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ")),
+        ("DRIRC_CONFIGDIR", std::env::var_os("DRIRC_CONFIGDIR")),
         ("VKB_VALDUMP", std::env::var_os("VKB_VALDUMP")),
         ("VKB_MSDEBUG", std::env::var_os("VKB_MSDEBUG")),
     ] {
@@ -82,6 +88,31 @@ fn yes(env: &Env, name: &str, default: bool) -> bool {
     }
 }
 
+/// `HOME` and what follows it, put together as Mesa does it (an empty HOME is the root).
+fn in_home(home: &OsString, rest: &str) -> OsString {
+    let mut p = home.clone();
+    p.push(rest);
+    p
+}
+
+/// The files the driver's options come from, in the order Mesa reads them (util/xmlconfig.c `driParseConfigFiles`):
+/// the `.conf` files of each folder DRIRC_CONFIGDIR names; without it those of the package and /etc/drirc; then
+/// ~/.drirc. One that is not there changes nothing.
+fn option_files(env: &Env) -> Vec<PathBuf> {
+    let set: Option<Vec<PathBuf>> = env.get("DRIRC_CONFIGDIR").map(|v| std::env::split_paths(v).filter(|d| !d.as_os_str().is_empty()).collect());
+    let mut files = Vec::new();
+    for dir in set.clone().unwrap_or_else(|| vec![PathBuf::from("/usr/share/drirc.d")]) {
+        let mut of_dir: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "conf")).collect();
+        of_dir.sort();
+        files.append(&mut of_dir);
+    }
+    if set.is_none() {
+        files.push("/etc/drirc".into());
+    }
+    files.extend(env.get("HOME").map(|h| in_home(h, "/.drirc").into()));
+    files
+}
+
 /// The folder of Mesa's disk cache, found as Mesa 26.3 finds it (util/disk_cache.c `disk_cache_create`,
 /// util/disk_cache_os.c `disk_cache_generate_cache_dir`), or why this run has none.
 fn mesa_folder(env: &Env) -> Result<PathBuf, String> {
@@ -89,38 +120,29 @@ fn mesa_folder(env: &Env) -> Result<PathBuf, String> {
     if yes(env, off, false) {
         return Err(format!("Mesa's disk cache is off ({off})"));
     }
-    let kind = if yes(env, "MESA_DISK_CACHE_SINGLE_FILE", false) {
-        "mesa_shader_cache_sf"
-    } else if yes(env, "MESA_DISK_CACHE_DATABASE", false) {
-        "mesa_shader_cache_db"
-    } else if yes(env, "MESA_DISK_CACHE_MULTI_FILE", true) {
-        "mesa_shader_cache"
-    } else {
-        return Err("Mesa's disk cache is off (MESA_DISK_CACHE_MULTI_FILE)".into());
-    };
     // The first that is set counts, also an empty one (which then names a folder in /, and Mesa has no cache).
     let mut base = ["MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR", "XDG_CACHE_HOME"].iter().find_map(|n| env.get(*n)).cloned();
     if base.is_none() {
-        base = env.get("HOME").map(|h| Path::new(h).join(".cache").into());
+        base = env.get("HOME").map(|h| in_home(h, "/.cache"));
     }
     let mut folder = base.ok_or("no folder for Mesa's disk cache (HOME is not set)")?;
-    folder.push("/");
-    folder.push(kind);
+    folder.push("/mesa_shader_cache");
     // One name for one folder, however it is written.
     let folder = std::fs::canonicalize(&folder).map_err(|e| format!("Mesa has no cache folder {}: {e}", folder.display()))?;
-    // Mesa has no cache in a folder it cannot write to.
-    let c = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: a C string that lives over the call.
-    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
-        return Err(format!("Mesa's cache folder {}: {}", folder.display(), std::io::Error::last_os_error()));
+    // Mesa has no cache in a folder it cannot write to, or without its index there (which it made by now).
+    for path in [folder.clone(), folder.join("index")] {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: a C string that lives over the call.
+        if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+            return Err(format!("Mesa's cache folder, {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
     }
     Ok(folder)
 }
 
 /// The name of the marks of a run with `recipe` and `env`, or why it has none.
 fn scope(driver: &str, recipe: &str, env: &Env) -> Result<String, String> {
-    let set = |v: &OsString| !v.is_empty() && v != "0";
-    if let Some(n) = NONE_WITH.iter().find(|n| env.get(**n).is_some_and(set)) {
+    if let Some(n) = env.keys().find(|n| NONE_WITH.contains(&n.as_str()) || n.starts_with(OTHER_CACHES)) {
         return Err(format!("{n} is set"));
     }
     let folder = mesa_folder(env)?;
@@ -132,9 +154,14 @@ fn scope(driver: &str, recipe: &str, env: &Env) -> Result<String, String> {
     part(folder.as_os_str().as_encoded_bytes());
     part(token(&folder)?.as_bytes());
     part(recipe.as_bytes());
-    for (name, value) in env.iter().filter(|(n, v)| part_of_the_name(n) && set(v)) {
+    // With any value: an option set to 0 takes back what a file says.
+    for (name, value) in env.iter().filter(|(n, _)| part_of_the_name(n)) {
         part(name.as_bytes());
         part(value.as_encoded_bytes());
+    }
+    // A file that cannot be read counts as not there: the driver does not read it either.
+    for text in option_files(env).iter().filter_map(|f| std::fs::read(f).ok()) {
+        part(&text);
     }
     Ok(format!("{driver}-{}", &h.finalize().to_hex()[..32]))
 }
@@ -171,8 +198,13 @@ mod tests {
     fn scratch(name: &str, kind: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vkback-marks-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join(kind)).unwrap();
+        mesa_makes(&d.join(kind));
         d
+    }
+
+    fn mesa_makes(folder: &Path) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("index"), b"mesa's own").unwrap();
     }
 
     fn env(of: &[(&str, &str)]) -> Env {
@@ -191,7 +223,7 @@ mod tests {
         let d = scratch("same", "mesa_shader_cache");
         let first = at(&d, &[]).unwrap();
         assert!(first.starts_with("1002-7550-aa-"));
-        std::fs::write(d.join("mesa_shader_cache").join("index"), b"mesa's own").unwrap();
+        std::fs::write(d.join("mesa_shader_cache").join("index"), b"mesa's own, changed").unwrap();
         // A copy somebody keeps beside it, and another kind that some other program made.
         for other in ["mesa_shader_cache.bak", "mesa_shader_cache_db"] {
             std::fs::create_dir(d.join(other)).unwrap();
@@ -211,10 +243,10 @@ mod tests {
         let d = scratch("emptied", "mesa_shader_cache");
         let mesa = d.join("mesa_shader_cache");
         let full = at(&d, &[]).unwrap();
-        assert_eq!(std::fs::read_dir(&mesa).unwrap().count(), 1, "nothing but the name is left there");
+        assert_eq!(std::fs::read_dir(&mesa).unwrap().count(), 2, "nothing but the index and the name is left there");
         std::fs::remove_dir_all(&mesa).unwrap();
         assert!(at(&d, &[]).is_err(), "a folder Mesa did not make is not made here");
-        std::fs::create_dir(&mesa).unwrap();
+        mesa_makes(&mesa);
         let emptied = at(&d, &[]).unwrap();
         assert_ne!(emptied, full);
         std::fs::write(mesa.join(TOKEN), b"").unwrap();
@@ -254,15 +286,48 @@ mod tests {
         let d = scratch("variables", "mesa_shader_cache");
         let plain = at(&d, &[]).unwrap();
         let mut seen = vec![plain.clone()];
-        for v in ["VKB_NO_D16S8", "RADV_PERFTEST", "RADV_EXPERIMENTAL", "RADV_FORCE_VRS", "AMD_DEBUG"] {
+        for v in ["VKB_NO_D16S8", "RADV_PERFTEST", "RADV_EXPERIMENTAL", "RADV_FORCE_VRS", "AMD_DEBUG", "radv_split_fma", "vk_lower_terminate_to_discard", "MESA_PROCESS_NAME", "MESA_DRICONF_EXECUTABLE_OVERRIDE", "MESA_SPIRV_READ_PATH"] {
             seen.push(at(&d, &[(v, "1")]).unwrap());
         }
-        seen.push(at(&d, &[("RADV_PERFTEST", "2")]).unwrap());
+        for value in ["2", "0", ""] {
+            seen.push(at(&d, &[("radv_split_fma", value)]).unwrap());
+        }
         let n = seen.len();
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), n, "each variable counts, by its name and its value");
-        assert_eq!(at(&d, &[("RADV_PERFTEST", ""), ("VKB_NO_D16S8", "0"), ("VKB_OTHER", "1")]).unwrap(), plain, "not set, or not one that counts");
+        assert_eq!(at(&d, &[("VKB_OTHER", "1"), ("VK_LAYER_PATH", "/x"), ("MESA_SHADER_CACHE_MAX_SIZE", "16G")]).unwrap(), plain, "not one that counts");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The driver's options can come from files, and then no variable says so.
+    #[test]
+    fn a_file_with_options_changes_the_marks() {
+        let d = scratch("options", "mesa_shader_cache");
+        let (home, a, b) = (d.join("home"), d.join("a"), d.join("b"));
+        for f in [&home, &a, &b] {
+            std::fs::create_dir(f).unwrap();
+        }
+        let dirs = format!("{}::{}", a.display(), b.display());
+        let of = || at(&d, &[("HOME", home.to_str().unwrap()), ("DRIRC_CONFIGDIR", &dirs)]).unwrap();
+        let mut seen = vec![of()];
+        for file in [home.join(".drirc"), a.join("10-x.conf"), b.join("00-y.conf")] {
+            for text in ["<driconf/>", "<driconf></driconf>"] {
+                std::fs::write(&file, text).unwrap();
+                seen.push(of());
+            }
+        }
+        let n = seen.len();
+        assert_eq!(seen.iter().collect::<std::collections::BTreeSet<_>>().len(), n, "each file counts, by what is in it");
+        std::fs::write(a.join("README"), "not read by Mesa").unwrap();
+        assert_eq!(of(), seen[n - 1]);
+        // In Mesa's order, and without DRIRC_CONFIGDIR the places Mesa is built with.
+        let files = option_files(&env(&[("HOME", ""), ("DRIRC_CONFIGDIR", &dirs)]));
+        assert_eq!(files, [a.join("10-x.conf"), b.join("00-y.conf"), "/.drirc".into()]);
+        let files = option_files(&env(&[("HOME", "/h")]));
+        let (package, rest) = files.split_at(files.len() - 2);
+        assert_eq!(rest, [Path::new("/etc/drirc"), Path::new("/h/.drirc")]);
+        assert!(package.iter().all(|f| f.parent() == Some(Path::new("/usr/share/drirc.d"))), "{package:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -270,8 +335,8 @@ mod tests {
     #[test]
     fn the_folder_is_the_one_mesa_uses() {
         let d = scratch("rules", "mesa_shader_cache");
-        for k in ["mesa_shader_cache_db", "mesa_shader_cache_sf", ".cache/mesa_shader_cache", "old/mesa_shader_cache"] {
-            std::fs::create_dir_all(d.join(k)).unwrap();
+        for k in [".cache/mesa_shader_cache", "old/mesa_shader_cache"] {
+            mesa_makes(&d.join(k));
         }
         let root = std::fs::canonicalize(&d).unwrap();
         let (base, old) = (d.to_str().unwrap(), d.join("old").to_str().unwrap().to_owned());
@@ -280,9 +345,6 @@ mod tests {
             (vec![("HOME", base)], ".cache/mesa_shader_cache"),
             (vec![("HOME", base), ("MESA_GLSL_CACHE_DIR", &*old)], "old/mesa_shader_cache"),
             (vec![("MESA_SHADER_CACHE_DIR", base), ("MESA_GLSL_CACHE_DIR", &*old), ("XDG_CACHE_HOME", "/none")], "mesa_shader_cache"),
-            (vec![("XDG_CACHE_HOME", base), ("MESA_DISK_CACHE_DATABASE", "True")], "mesa_shader_cache_db"),
-            (vec![("XDG_CACHE_HOME", base), ("MESA_DISK_CACHE_DATABASE", "1"), ("MESA_DISK_CACHE_SINGLE_FILE", "y")], "mesa_shader_cache_sf"),
-            (vec![("XDG_CACHE_HOME", base), ("MESA_DISK_CACHE_DATABASE", "0"), ("MESA_DISK_CACHE_MULTI_FILE", "what")], "mesa_shader_cache"),
             (vec![("XDG_CACHE_HOME", base), ("MESA_SHADER_CACHE_DISABLE", "0"), ("MESA_GLSL_CACHE_DISABLE", "1")], "mesa_shader_cache"),
         ] {
             assert_eq!(folder(&vars).as_deref(), Ok(want), "{vars:?}");
@@ -292,7 +354,6 @@ mod tests {
             vec![("HOME", base), ("XDG_CACHE_HOME", "")],
             vec![("HOME", base), ("MESA_SHADER_CACHE_DISABLE", "Yes")],
             vec![("HOME", base), ("MESA_GLSL_CACHE_DISABLE", "true")],
-            vec![("HOME", base), ("MESA_DISK_CACHE_MULTI_FILE", "false")],
             vec![("HOME", "/none")],
         ] {
             assert!(folder(&vars).is_err(), "{vars:?}");
@@ -303,20 +364,27 @@ mod tests {
     #[test]
     fn no_marks_where_nothing_keeps_the_builds() {
         let d = scratch("off", "mesa_shader_cache");
-        for n in NONE_WITH {
-            assert!(at(&d, &[(n, "nocache")]).is_err(), "{n}");
-            assert!(at(&d, &[(n, "")]).is_ok() && at(&d, &[(n, "0")]).is_ok(), "{n}");
+        let caches = ["MESA_DISK_CACHE_SINGLE_FILE", "MESA_DISK_CACHE_DATABASE", "MESA_DISK_CACHE_DATABASE_NUM_PARTS", "MESA_DISK_CACHE_READ_ONLY_FOZ_DBS"];
+        for n in NONE_WITH.into_iter().chain(caches) {
+            // "0" is also the beginning of a shader's hash (VKB_VALDUMP, VKB_MSDEBUG).
+            for value in ["nocache", "0", ""] {
+                assert_eq!(at(&d, &[(n, value)]).unwrap_err(), format!("{n} is set"));
+            }
         }
         // A folder that was named once, and cannot be written any more (root can write to all).
         at(&d, &[]).unwrap();
         let mesa = d.join("mesa_shader_cache");
-        let mode = |m| std::fs::set_permissions(&mesa, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
-        mode(0o500);
-        // SAFETY: asks for this process's user only.
-        if unsafe { libc::geteuid() } != 0 {
-            assert!(at(&d, &[]).is_err());
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        for (path, closed, open) in [(mesa.clone(), 0o500, 0o700), (mesa.join("index"), 0o400, 0o600)] {
+            mode(&path, closed);
+            // SAFETY: asks for this process's user only.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(at(&d, &[]).is_err(), "{}", path.display());
+            }
+            mode(&path, open);
         }
-        mode(0o700);
+        std::fs::remove_file(mesa.join("index")).unwrap();
+        assert!(at(&d, &[]).is_err(), "Mesa never opened this folder");
         let _ = std::fs::remove_dir_all(&d);
     }
 

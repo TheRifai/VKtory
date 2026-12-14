@@ -138,17 +138,11 @@ OUT_DIR                          external  cargo: where build.rs puts the compil
 GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
 ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
-MESA_SHADER_CACHE_DIR            external  build-ahead marks are kept per Mesa cache folder (marks.rs)
+DRIRC_CONFIGDIR                  external  folders with Mesa's option files: their text is part of the name of build-ahead marks (marks.rs)
+MESA_SHADER_CACHE_DIR            external  build-ahead marks are kept per Mesa cache folder (marks.rs; every RADV_, ACO_, NIR_, AMD_ and other MESA_ variable is part of the marks' name too, and with RADV_DEBUG, ACO_DEBUG, MESA_DISK_CACHE_... and a few more there are no marks)
 MESA_SHADER_CACHE_DISABLE        external  no build-ahead marks without Mesa's disk cache (marks.rs)
 MESA_GLSL_CACHE_DIR              external  as MESA_SHADER_CACHE_DIR (its old name, which Mesa still reads)
 MESA_GLSL_CACHE_DISABLE          external  as MESA_SHADER_CACHE_DISABLE (its old name)
-RADV_DEBUG                       external  no build-ahead marks with it: RADV keeps no builds under some of its values (marks.rs; every other RADV_, ACO_, NIR_, AMD_ variable is part of the marks' name)
-ACO_DEBUG                        external  as RADV_DEBUG
-MESA_GLSL_DISABLE_IO_OPT         external  as RADV_DEBUG
-MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ  external  as RADV_DEBUG
-MESA_DISK_CACHE_MULTI_FILE       external  which kind of folder Mesa's cache uses: build-ahead marks are kept per kind (marks.rs)
-MESA_DISK_CACHE_DATABASE         external  as MESA_DISK_CACHE_MULTI_FILE
-MESA_DISK_CACHE_SINGLE_FILE      external  as MESA_DISK_CACHE_MULTI_FILE
 MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 
