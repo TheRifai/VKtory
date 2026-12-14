@@ -101,7 +101,8 @@ fn container(db: &Db, stage: &str, hash: &str) -> Result<Vec<u8>, String> {
 /// same states, each under its key. A pipeline whose state row `src` has lost may have its state in the new file,
 /// from another row.
 pub(super) fn check(src: &Db, to: &Path) -> Result<(), String> {
-    let new = Db::open_to_read(to, Kind::Source)?;
+    // Not to read only: such a connection, closed last, leaves the `-wal` and `-shm` there.
+    let new = Db::open(to, Kind::Source)?;
     let same = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("{}: {what} (not used, removed)", to.display())) };
     same(new.integrity()? == "ok", "SQLite's integrity check failed")?;
     let list = src.containers()?;

@@ -231,6 +231,7 @@ fn compact_refuses_unknown_tables_and_a_wrong_new_file() {
     assert!(compact(&source, &new).unwrap_err().contains("is there already"));
     std::fs::remove_file(d.join("new.sqlite-wal")).unwrap();
     compact(&source, &new).unwrap();
+    assert!(!d.join("new.sqlite-wal").exists() && !d.join("new.sqlite-shm").exists(), "the new database is one file");
     let sql = |p: &Path, s: &str| rusqlite::Connection::open(p).unwrap().execute_batch(s).unwrap();
     let checked = || compact::check(&shaderdb::Db::open_to_read(&source, Kind::Source).unwrap(), &new);
     checked().unwrap();
