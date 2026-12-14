@@ -183,3 +183,89 @@ fn compact_refuses_a_container_that_is_not_its_name() {
     assert!(!new.exists() && !d.join("new.sqlite-wal").exists());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn pipe(state: &str) -> Write {
+    let e = Entry { shaders: vec![("vertex".into(), hex(&hash16(b"vs")))], state: Some(state.into()) };
+    Write::Pipeline { key: e.key(), line: e.line() }
+}
+
+/// A pipeline recorded under its state's clean name whose state row was lost, and again by an older build with its
+/// own row of the same state: it has its state. Compacted, the state is there under its clean name.
+#[test]
+fn a_lost_state_is_found_under_another_name() {
+    let d = scratch("found");
+    let source = source_path(&d);
+    let mut db = shaderdb::Db::open(&source, Kind::Source).unwrap();
+    let old = state(2, 5);
+    let (clean, other) = (hex(&clean_state(&old).0), hex(&clean_state(&state(3, 0)).0));
+    db.write(&[
+        Write::Container { stage: "vertex".into(), hash: hex(&hash16(b"vs")), code: std::sync::Arc::new(b"vs".to_vec()) },
+        pipe(&clean),
+        pipe(&hex(&hash16(&old))),
+        Write::State { hash: hex(&hash16(&old)), blob: old.clone() },
+        // Lost too, and its state only in a row no pipeline names; and one that is nowhere.
+        pipe(&other),
+        Write::State { hash: hex(&hash16(&state(3, 8))), blob: state(3, 8) },
+        pipe(&"ab".repeat(16)),
+        Write::Pipeline { key: [9; 16], line: "torn".into() },
+    ])
+    .unwrap();
+    let s = read_start(&tools(&d, &source), Some(&source));
+    assert_eq!((s.recorded, s.again, s.unreadable, s.no_state, s.pipes.len()), (5, 1, 1, 2, 1));
+    assert_eq!(s.pipes[0].graphics.as_ref().unwrap().cull_mode, 2);
+    let c = compact(&source, &d.join("new.sqlite")).unwrap();
+    assert_eq!((c.states, c.pipelines, c.unreadable, c.no_state), (2, 3, 1, 2));
+    let new = d.join("new.sqlite");
+    let s = read_start(&tools(&d, &new), Some(&new));
+    assert_eq!((s.recorded, s.no_state, s.pipes.len()), (3, 1, 2), "the second state is found as well");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What compact does not know it does not drop, and its check sees a wrong file.
+#[test]
+fn compact_refuses_unknown_tables_and_a_wrong_new_file() {
+    let d = scratch("unknown");
+    let source = old_store(&d);
+    let new = d.join("new.sqlite");
+    std::fs::write(d.join("new.sqlite-wal"), b"").unwrap();
+    assert!(compact(&source, &new).unwrap_err().contains("is there already"));
+    std::fs::remove_file(d.join("new.sqlite-wal")).unwrap();
+    compact(&source, &new).unwrap();
+    let sql = |p: &Path, s: &str| rusqlite::Connection::open(p).unwrap().execute_batch(s).unwrap();
+    let checked = || compact::check(&shaderdb::Db::open_to_read(&source, Kind::Source).unwrap(), &new);
+    checked().unwrap();
+    for wrong in [
+        "UPDATE pipelines SET key = x'00' WHERE rowid = 1",
+        "DELETE FROM wanted",
+        "UPDATE container_code SET code = x'01' WHERE stage = 'pixel'",
+        "DELETE FROM states WHERE rowid = 2",
+        "DELETE FROM pipelines WHERE rowid = 3",
+    ] {
+        std::fs::copy(&new, d.join("good")).unwrap();
+        sql(&new, wrong);
+        assert!(checked().is_err(), "{wrong}");
+        std::fs::copy(d.join("good"), &new).unwrap();
+    }
+    checked().unwrap();
+    sql(&source, "CREATE TABLE created (key BLOB)");
+    let e = compact(&source, &d.join("next.sqlite")).unwrap_err();
+    assert!(e.contains("created") && !d.join("next.sqlite").exists(), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two runs that find other leftovers in the padding of the same state: the second adds no row.
+#[test]
+fn a_second_run_adds_no_state() {
+    let d = scratch("runs");
+    let source = source_path(&d);
+    for (run, junk) in [(1u64, 0x11), (2, 0x99)] {
+        let none = d.join("none");
+        let t = Tools::live(Some(source.clone()), d.join("db").join("tr-test.sqlite"), none.clone(), none, crate::shader::Host { lanes: 64, rdna: true, min_lanes: 32, denorm: [true; 2] });
+        for cull in [2, 3] {
+            write_created(&t, true, vec![("vertex".into(), b"vs".to_vec())], Some(clean_state(&state(cull, junk))));
+        }
+        assert!(t.writer.as_ref().unwrap().flush(Duration::from_secs(20)));
+        assert_eq!(shaderdb::Db::open(&source, Kind::Source).unwrap().count("states").unwrap(), 2, "after run {run}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

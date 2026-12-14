@@ -206,7 +206,8 @@ pub struct Records {
 /// of rows no pipeline names.
 pub fn recorded(db: &shaderdb::Db) -> Result<Records, String> {
     let mut r = Records::default();
-    let mut seen = FxSet::default();
+    // Each pipeline's key -> its place in `pipes`.
+    let mut seen: FxMap<[u8; 16], usize> = FxMap::default();
     // Recorded state name -> clean name and blob (`None`: not in the store).
     let mut states: FxMap<String, Option<([u8; 16], Vec<u8>)>> = FxMap::default();
     for line in db.pipelines()? {
@@ -225,10 +226,16 @@ pub fn recorded(db: &shaderdb::Db) -> Result<Records, String> {
             state = states[&name].as_ref();
             entry.state = Some(state.map_or(name, |(h, _)| hex(h)));
         }
-        if seen.insert(entry.key()) {
-            r.pipes.push(Recorded { entry, state: state.map(|(_, b)| b.clone()) });
-        } else {
+        let state = state.map(|(_, b)| b.clone());
+        if let Some(&i) = seen.get(&entry.key()) {
             r.again += 1;
+            // The earlier line's own state row is missing (its write was lost), an older build's row of the same
+            // state is there: the pipeline has its state.
+            let first = &mut r.pipes[i];
+            first.state = first.state.take().or(state);
+        } else {
+            seen.insert(entry.key(), r.pipes.len());
+            r.pipes.push(Recorded { entry, state });
         }
     }
     Ok(r)
@@ -281,9 +288,10 @@ pub struct StartData {
     pub pipes: Vec<StartPipe>,
     /// Keys of the recorded pipelines (`Entry::key`, the state named by its clean blob), each once.
     pub known: Vec<[u8; 16]>,
-    /// Pipeline lines in the store, and those of them that name a pipeline again ([`Records`]).
+    /// Pipeline lines in the store, those of them that name a pipeline again, those that do not parse ([`Records`]).
     pub recorded: usize,
     pub again: usize,
+    pub unreadable: usize,
     /// State rows read: those the recorded pipelines name, not the whole table.
     pub states_read: usize,
     pub no_container: u64,
@@ -305,7 +313,7 @@ pub struct StartData {
 /// every shader as not known yet, which costs a job each and no more.
 pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
     let t0 = Instant::now();
-    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, again: 0, states_read: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
+    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, again: 0, unreadable: 0, states_read: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
     match tools.preload() {
         Ok(n) => s.interfaces = n,
         Err(e) => s.errors.push(e),
@@ -326,7 +334,7 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
     s.containers = containers.len();
     let len_of: FxMap<(&str, &str), u32> = containers.iter().map(|(st, h, n)| ((st.as_str(), h.as_str()), *n)).collect();
     tools.mem.containers_known(containers.iter().map(|(st, h, _)| format!("{st}-{h}")));
-    (s.recorded, s.again, s.states_read) = (records.lines, records.again, records.states_read);
+    (s.recorded, s.again, s.unreadable, s.states_read) = (records.lines, records.again, records.unreadable, records.states_read);
     'entries: for Recorded { entry: e, state } in records.pipes {
         s.known.push(e.key());
         let mut shaders = Vec::with_capacity(e.shaders.len());

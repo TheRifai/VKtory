@@ -324,7 +324,19 @@ impl Db {
 
     /// The recorded pipelines' lines, oldest first.
     pub fn pipelines(&self) -> Result<Vec<String>, String> {
-        let mut st = self.c.prepare("SELECT line FROM pipelines ORDER BY rowid").map_err(self.e())?;
+        Ok(self.pipeline_rows()?.into_iter().map(|(_, line)| line).collect())
+    }
+
+    /// The recorded pipelines' keys and lines, oldest first.
+    pub fn pipeline_rows(&self) -> Result<Vec<(Vec<u8>, String)>, String> {
+        let mut st = self.c.prepare("SELECT key, line FROM pipelines ORDER BY rowid").map_err(self.e())?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(self.e())?;
+        rows.collect::<Result<_, _>>().map_err(self.e())
+    }
+
+    /// The names of the file's tables.
+    pub fn tables(&self) -> Result<Vec<String>, String> {
+        let mut st = self.c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map_err(self.e())?;
         let rows = st.query_map([], |r| r.get(0)).map_err(self.e())?;
         rows.collect::<Result<_, _>>().map_err(self.e())
     }

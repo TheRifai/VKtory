@@ -343,6 +343,7 @@ mod tests {
         assert_eq!(GraphicsState::parse(&clean).as_ref(), Ok(&parsed));
         let mut cleared = vec![];
         for i in 0..base.len() {
+            let mut all = true;
             for bit in [0x01u8, 0x80] {
                 let mut b = base.clone();
                 b[i] ^= bit;
@@ -351,9 +352,10 @@ mod tests {
                 clear_padding(&mut c);
                 assert!(!read || c != clean, "byte {i} is read and was cleared");
                 assert_eq!(GraphicsState::parse(&c), GraphicsState::parse(&b), "byte {i}: clearing changed the state");
-                if c == clean && cleared.last() != Some(&i) {
-                    cleared.push(i);
-                }
+                all &= c == clean;
+            }
+            if all {
+                cleared.push(i);
             }
         }
         // d3d12.h: a 40-byte target with its write mask at 36, after two flags; the depth state at 376, its masks at 16 and 17.

@@ -52,10 +52,11 @@ impl Live {
         self.be.sstore.started(s.known);
         self.be.store_warm_queue(infos);
         (self.log)(&format!(
-            "vkback live: shader store {}: {} pipelines recorded, {n} queued for the warm-up ({} the same pipeline again, {} without a container, {} without a readable state), {} states read, {} containers, {} shaders known; shader db {}: {} translations' interfaces read; {} scratch folders of killed runs removed; read in {:.2} s on a translation thread",
+            "vkback live: shader store {}: {} pipelines recorded, {n} queued for the warm-up ({} the same pipeline again, {} unreadable, {} without a container, {} without a readable state), {} states read, {} containers, {} shaders known; shader db {}: {} translations' interfaces read; {} scratch folders of killed runs removed; read in {:.2} s on a translation thread",
             self.be.sstore.dir().map_or_else(|| "off".into(), |d| d.display().to_string()),
             s.recorded,
             s.again,
+            s.unreadable,
             s.no_container,
             s.no_state,
             s.states_read,

@@ -23,8 +23,10 @@
 //!
 //! `vk-store compact <source.sqlite> <new file>`: the store's source database again as `<new file>`, each state and
 //! each pipeline once (shaderstore/compact.rs: older builds stored one state under many names). The
-//! first file is opened to read only and stays as it is; putting the new one in its place is left to the user, with
-//! no game and no vk-store running.
+//! first file is opened to read only and stays as it is. To use the new one, with no game and no vk-store running from
+//! before `compact` until the end (what they write meanwhile is not in the new file): move the old file away together
+//! with its `-wal` and `-shm` (left beside the new file they would damage it), move the new one into its place, run
+//! `vk-store stat --check`, and keep the old one until a run was good.
 //!
 //! `vk-store stat [--check]`: what the databases hold; with `--check`, SQLite's integrity check.
 //!
@@ -38,6 +40,11 @@ use vkback::shaderstore;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, from, to] = &args[..]
+        && cmd == "compact"
+    {
+        return done(compact(Path::new(from), Path::new(to)));
+    }
     let Some(store) = shaderstore::dir() else {
         eprintln!("vk-store: VKB_SHADER_STORE=0: no store");
         std::process::exit(2);
@@ -46,13 +53,16 @@ fn main() {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
         Some("warm") if args.len() <= 2 => warm(&store),
         Some("import") => import(&store, &args[1..]),
-        Some("compact") if args.len() == 3 => compact(Path::new(&args[1]), Path::new(&args[2])),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         _ => {
             eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store compact <source.sqlite> <new file> | vk-store stat [--check]");
             std::process::exit(2);
         }
     };
+    done(r);
+}
+
+fn done(r: Result<(), String>) {
     if let Err(e) = r {
         eprintln!("vk-store: {e}");
         std::process::exit(1);
@@ -344,6 +354,7 @@ fn compact(from: &Path, to: &Path) -> Result<(), String> {
         c.no_state,
         t0.elapsed().as_secs_f64()
     );
+    println!("vk-store compact: to use it, read \"vk-store compact\" at the top of vk-store.rs first: the old file's -wal and -shm must go with it");
     Ok(())
 }
 

@@ -43,15 +43,15 @@ pub(crate) struct GraphicsState {
 /// The fields' sizes sum to the type's. `D3D12_BLEND_DESC` and `D3D12_DEPTH_STENCIL_DESC` are not such types
 /// (`put_blend`, `put_depth`).
 unsafe trait Packed: Copy {}
-// SAFETY: 32-bit fields only (the input element's name pointer is its first field).
+// SAFETY: no fields.
 unsafe impl Packed for u32 {}
-// SAFETY: as above.
+// SAFETY: 32-bit fields only.
 unsafe impl Packed for D3D12_RASTERIZER_DESC {}
 // SAFETY: as above.
 unsafe impl Packed for D3D12_DEPTH_STENCILOP_DESC {}
-// SAFETY: as above.
+// SAFETY: a pointer, then six 32-bit fields: 32 bytes (asserted below).
 unsafe impl Packed for D3D12_INPUT_ELEMENT_DESC {}
-// SAFETY: as above.
+// SAFETY: 32-bit fields only.
 unsafe impl Packed for D3D12_RT_FORMAT_ARRAY {}
 // SAFETY: as above.
 unsafe impl Packed for DXGI_SAMPLE_DESC {}
@@ -514,23 +514,39 @@ mod tests {
         let _ = offsets(&inputs);
     }
 
-    /// A state's bytes are its fields: what the title's stack left in the structs' padding is not in them.
+    /// A state's bytes are its fields, each where d3d12.h has it, and what the title's stack left in the structs'
+    /// padding is not in them.
     #[test]
-    fn bytes_hold_no_padding() {
-        let with = |junk: u8| {
-            let mut g = GraphicsState::default();
+    fn bytes_are_the_fields_without_the_padding() {
+        // A different value in each field's bytes, as they lie in memory; padding bytes too.
+        fn fill<T: Copy>(v: &mut T, from: usize) -> Vec<u8> {
+            let bytes: Vec<u8> = (0..size_of::<T>()).map(|i| ((from + i) % 251 + 1) as u8).collect();
             // SAFETY: plain C structs of integers: every byte pattern is a value.
-            unsafe {
-                (&raw mut g.blend).cast::<u8>().write_bytes(junk, size_of::<D3D12_BLEND_DESC>());
-                (&raw mut g.depth).cast::<u8>().write_bytes(junk, size_of::<D3D12_DEPTH_STENCIL_DESC>());
-            }
-            g.to_bytes()
-        };
-        let (a, b) = (with(0x11), with(0x22));
-        let same: Vec<usize> = (0..a.len()).filter(|&i| i < 328 || (376..428).contains(&i)).filter(|&i| a[i] == b[i]).collect();
-        let want: Vec<usize> = (0..8).flat_map(|t| 8 + 40 * t + 37..8 + 40 * t + 40).chain(394..396).collect();
-        assert_eq!(same, want, "the same only where nothing is said");
-        assert!(want.iter().all(|&i| a[i] == 0));
-        assert_eq!(a[4], 0x11, "the fields as they are");
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), std::ptr::from_mut(v).cast::<u8>(), bytes.len()) };
+            bytes
+        }
+        let mut g = GraphicsState { inputs: vec![element(DXGI_FORMAT(41), 12)], ..GraphicsState::default() };
+        let mut want = fill(&mut g.blend, 0);
+        want.extend(fill(&mut g.sample_mask, 7));
+        want.extend(fill(&mut g.rasterizer, 50));
+        let depth = want.len();
+        want.extend(fill(&mut g.depth, 100));
+        for pad in (0..8).map(|t| 8 + 40 * t + 37..8 + 40 * t + 40).chain(std::iter::once(depth + 18..depth + 20)) {
+            want[pad].fill(0);
+        }
+        want.extend([1, 0, 0, 0, 8, 0, 0, 0]);
+        want.extend(b"TEXCOORD");
+        want.extend([0; 8]);
+        want.extend([0u32, 41, 0, 12, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        want.extend(fill(&mut g.strip_cut, 11));
+        want.extend(fill(&mut g.topology, 22));
+        want.extend(fill(&mut g.targets, 33));
+        want.extend(fill(&mut g.depth_format, 44));
+        want.extend(fill(&mut g.samples, 55));
+        g.depth_bounds = true;
+        want.extend([1, 0, 0, 0]);
+        want.extend(fill(&mut g.title_targets, 66));
+        want.extend(fill(&mut g.title_depth_format, 77));
+        assert_eq!(g.to_bytes(), want);
     }
 }

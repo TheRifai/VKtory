@@ -6,7 +6,7 @@
 use super::{Entry, Recorded, clean_state, hash16, hex, recorded};
 use crate::fx::FxSet;
 use crate::shaderdb::{Batch, Db, Kind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What [`compact`] read and wrote.
@@ -29,12 +29,16 @@ pub struct Compacted {
 /// state (named by its clean blob) and every different pipeline, in the order recorded. `from` is opened to read only.
 /// The new file is read back and compared before this returns; after an error it is removed.
 pub fn compact(from: &Path, to: &Path) -> Result<Compacted, String> {
-    let beside = |ext: &str| to.with_file_name(format!("{}{ext}", to.file_name().unwrap_or_default().to_string_lossy()));
-    if let Some(f) = [to.to_owned(), beside("-wal"), beside("-shm")].into_iter().find(|f| f.exists()) {
+    let beside = |ext: &str| {
+        let mut f = to.as_os_str().to_owned();
+        f.push(ext);
+        PathBuf::from(f)
+    };
+    if let Some(f) = [to.to_owned(), beside("-wal"), beside("-shm")].into_iter().find(|f| f.symlink_metadata().is_ok()) {
         return Err(format!("{} is there already: compact writes a new file only", f.display()));
     }
     let src = Db::open_to_read(from, Kind::Source)?;
-    let r = write(&src, to).and_then(|(c, states)| check(&src, to, &states).map(|()| c));
+    let r = write(&src, to).and_then(|c| check(&src, to).map(|()| c));
     if r.is_err() {
         for f in [to.to_owned(), beside("-wal"), beside("-shm")] {
             let _ = std::fs::remove_file(f);
@@ -43,8 +47,12 @@ pub fn compact(from: &Path, to: &Path) -> Result<Compacted, String> {
     r
 }
 
-fn write(src: &Db, to: &Path) -> Result<(Compacted, FxSet<[u8; 16]>), String> {
+fn write(src: &Db, to: &Path) -> Result<Compacted, String> {
     let mut out = Batch::new(to, Kind::Source)?;
+    let (old, now) = (src.tables()?, out.db.tables()?);
+    if old != now {
+        return Err(format!("the source has the tables {old:?}, this build knows {now:?}: use the vk-store of the build that wrote it"));
+    }
     let mut c = Compacted::default();
     for (stage, hash, _) in src.containers()? {
         let code = container(src, &stage, &hash)?;
@@ -76,7 +84,7 @@ fn write(src: &Db, to: &Path) -> Result<(Compacted, FxSet<[u8; 16]>), String> {
         out.add(Write::Pipeline { key: entry.key(), line }, n)?;
     }
     out.flush()?;
-    Ok((c, states))
+    Ok(c)
 }
 
 /// The container's bytes, which must be what its name says.
@@ -88,18 +96,25 @@ fn container(db: &Db, stage: &str, hash: &str) -> Result<Vec<u8>, String> {
     Ok(code)
 }
 
-/// The new file holds what a run reads of `src`: the containers (bytes compared), the wanted list, every state of
-/// `states` under its bytes' name, and the same pipelines in the same order with the same states.
-fn check(src: &Db, to: &Path, states: &FxSet<[u8; 16]>) -> Result<(), String> {
+/// The new file holds what a run reads of `src`: the containers (bytes compared), the wanted list, every different
+/// state (read from `src` a second time) under its bytes' name, and the same pipelines in the same order with the
+/// same states, each under its key. A pipeline whose state row `src` has lost may have its state in the new file,
+/// from another row.
+pub(super) fn check(src: &Db, to: &Path) -> Result<(), String> {
     let new = Db::open_to_read(to, Kind::Source)?;
     let same = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("{}: {what} (not used, removed)", to.display())) };
     same(new.integrity()? == "ok", "SQLite's integrity check failed")?;
     let list = src.containers()?;
-    same(new.containers()? == list, "the container list differs")?;
+    same(new.containers()? == list && new.count("container_code")? as usize == list.len(), "the container list differs")?;
     for (stage, hash, _) in &list {
         same(new.container(stage, hash)? == src.container(stage, hash)?, "a container's bytes differ")?;
     }
     same(new.wanted()? == src.wanted()?, "the wanted list differs")?;
+    let mut states = FxSet::default();
+    src.each_state(|_, b| {
+        states.insert(clean_state(b).0);
+        Ok(())
+    })?;
     let mut n = 0;
     new.each_state(|h, b| {
         n += 1;
@@ -109,6 +124,8 @@ fn check(src: &Db, to: &Path, states: &FxSet<[u8; 16]>) -> Result<(), String> {
     same(n == states.len(), "a state is missing")?;
     let (old, now) = (recorded(src)?, recorded(&new)?);
     same(now.unreadable == 0 && now.again == 0, "a pipeline is there twice or unreadable")?;
-    let all = |r: super::Records| r.pipes.into_iter().map(|p| (p.entry, p.state)).collect::<Vec<(Entry, Option<Vec<u8>>)>>();
-    same(all(old) == all(now), "the recorded pipelines differ")
+    let keyed = new.pipeline_rows()?.iter().all(|(key, line)| Entry::parse(line).is_some_and(|e| e.key()[..] == key[..]));
+    same(keyed, "a pipeline is not under its key")?;
+    let alike = |(a, b): (&Recorded, &Recorded)| a.entry == b.entry && (a.state == b.state || a.state.is_none());
+    same(old.pipes.len() == now.pipes.len() && old.pipes.iter().zip(&now.pipes).all(alike), "the recorded pipelines differ")
 }

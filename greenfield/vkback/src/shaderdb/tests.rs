@@ -199,8 +199,9 @@ fn a_file_of_another_kind_or_no_database_is_refused() {
     // To read only: never made, never written, the same refusal.
     assert!(Db::open_to_read(&d.join("none.sqlite"), Kind::Source).is_err() && !d.join("none.sqlite").exists());
     assert!(Db::open_to_read(&d.join("source.sqlite"), Kind::Translations).err().unwrap().contains("not a Translations"));
-    let mut ro = Db::open_to_read(&d.join("source.sqlite"), Kind::Source).unwrap();
-    assert!(ro.write(&[Write::Wanted { stage: "pixel".into(), hash: "cc".into() }]).is_err());
+    let ro = Db::open_to_read(&d.join("source.sqlite"), Kind::Source).unwrap();
+    let e = apply(&ro.c, &Write::Wanted { stage: "pixel".into(), hash: "cc".into() }).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly), "{e}");
     // One moment of the file: a row written meanwhile is not seen.
     Db::open(&d.join("source.sqlite"), Kind::Source).unwrap().write(&[Write::Wanted { stage: "pixel".into(), hash: "cc".into() }]).unwrap();
     assert_eq!(ro.count("wanted").unwrap(), 0);
