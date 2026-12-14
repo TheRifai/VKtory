@@ -28,12 +28,13 @@ pub(crate) struct Room {
     pub(crate) copying: u64,
 }
 
-// SAFETY: the bytes are reached through `changes` alone, whose callers take
-// parts apart from one another; the guard stays with the thread that has it.
+// SAFETY: the bytes are reached through the unsafe methods alone, whose callers take slots apart
+// from one another; the ranges not read yet take `&mut self`; the guard stays with the thread that
+// has it.
 unsafe impl Sync for Copied<'_> {}
 
 impl<'a> Copied<'a> {
-    /// The records last seen of `count` slots of `step` bytes each, kept in `records`
+    /// The records last seen of `count` slots of `step` bytes each, kept in `seen`
     /// (made on first use), held until dropped.
     pub(crate) fn of(seen: &'a Mutex<Seen>, count: u32, step: usize) -> Self {
         let mut held = seen.lock().unwrap_or_else(|e| e.into_inner());

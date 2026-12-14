@@ -1,7 +1,6 @@
 //! Heap sync: the records the title copies into its shader-visible heaps as bytes (no
 //! descriptor method sees those copies), found through the heaps' write watch and sent to the
-//! heap's sink (the host heap on the D3D12 path, `sent::SentSlots` standalone) before a
-//! submission goes to the queue. Split from descriptor.rs; the module is Windows only.
+//! renderer (`sent::SentSlots`) before a submission goes to the queue. Split from descriptor.rs; the module is Windows only.
 
 use super::*;
 
@@ -68,8 +67,7 @@ pub(crate) fn sync_heaps() {
         // what was written got no answer, which is not "nothing".
         if sent.first_look() || taken.is_none() {
             if taken.is_none() {
-                static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = HITS.fetch_add(1, Relaxed) + 1;
+                let n = NO_ANSWER.fetch_add(1, Relaxed) + 1;
                 if n <= 16 || n.is_power_of_two() {
                     tracing::error!(
                         "ERROR rule32 no answer to what the title wrote into its descriptor heap at {start:#x}; all of it is read \
@@ -88,8 +86,9 @@ pub(crate) fn sync_heaps() {
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         // What a call sent since the last round, before the pages (a slot may be in both).
-        let mut first = SyncPart::default();
-        sent.send_again(&copied, start, step, &mut first.looked_at);
+        let mut marked = SyncPart::default();
+        // SAFETY: the pages are looked at after this, and no other sync has `copied`.
+        unsafe { sent.send_again(&copied, start, step, &mut marked.finds) };
         // A changed page's records are read where they are, each once, and compared
         // with the ones last seen as they are read, 32 bytes at a time (records of
         // another size, or without `safecopy`: into a copy first, then compared).
@@ -119,7 +118,7 @@ pub(crate) fn sync_heaps() {
                 out.looked += count;
                 // SAFETY: the parts are ranges of the heap apart from one another, and only
                 // records that lie whole in one are its.
-                if let Some(unread) = unsafe { sent.look(&copied, first as u32, count as u32, start, step, &mut out.looked_at) } {
+                if let Some(unread) = unsafe { sent.look(&copied, first as u32, count as u32, start, step, &mut out.finds) } {
                     out.unread.push((unread, to));
                 }
             }
@@ -127,19 +126,19 @@ pub(crate) fn sync_heaps() {
         });
         phase.end();
         let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len() + 1);
-        for part in std::iter::once(first).chain(found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))) {
+        for part in std::iter::once(marked).chain(found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
-            short += part.unread.len() as u64;
-            mirrored += part.looked_at.found;
+            short += part.unread.len() as u64 + part.finds.kept;
+            mirrored += part.finds.found;
             copied.leave_unread(part.unread);
-            for (ns, n) in job_ns.iter_mut().zip(part.looked_at.ns) {
+            for (ns, n) in job_ns.iter_mut().zip(part.finds.ns) {
                 *ns += n;
             }
-            if !part.looked_at.loose.is_empty() {
-                loose_batches.push(part.looked_at.loose);
+            if !part.finds.loose.is_empty() {
+                loose_batches.push(part.finds.loose);
             }
         }
         spent[1] += since(began);
@@ -170,9 +169,13 @@ pub(crate) fn sync_heaps() {
     SYNC_SHORT.fetch_add(short, Relaxed);
 }
 
-/// Pages of which [`sync_heaps`] could not read a part, since the last frame
-/// line: the next round looks at that part again.
+/// Pages of which [`sync_heaps`] could not read a part, and slots marked to be
+/// sent again that it could not read, since the last frame line: the next
+/// round looks at them again.
 static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often [`sync_heaps`] got no answer to what was written.
+pub(super) static NO_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of [`sync_heaps`]'s page jobs since the last frame line, on all threads:
 /// nanoseconds reading pages, comparing them with what was last seen, and
@@ -201,7 +204,7 @@ struct SyncPart {
     views: u64,
     bytes: u64,
     looked: u64,
-    looked_at: sent::Looked,
+    finds: sent::Looked,
     /// What of the pages could not be read ([`SYNC_SHORT`]).
     unread: Vec<(usize, usize)>,
 }

@@ -427,9 +427,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// A test's: the next [`Tracked::take`] gets no answer.
+/// A test's: the next [`Tracked::take`] of the range that starts here gets no answer.
 #[cfg(test)]
-pub(crate) static FAIL_A_TAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FAIL_A_TAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
@@ -441,7 +441,7 @@ impl Tracked {
             return Some(Vec::new());
         }
         #[cfg(test)]
-        if FAIL_A_TAKE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if FAIL_A_TAKE.compare_exchange(self.start, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
             return None;
         }
         let (_, pages) = writes(from, to, true)?;

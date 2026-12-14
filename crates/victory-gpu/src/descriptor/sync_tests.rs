@@ -2,13 +2,14 @@
 //! own calls and byte copies go in; [`Model`] applies the slot events in order, as vkback does.
 //!
 //! The rule under test: after an Execute, a slot holds the words last remembered for it, or its page is still marked
-//! written, or it is marked to be sent again. So once the title stops writing, one more Execute makes every slot right.
+//! written or kept as not read yet, or it is marked to be sent again. So once the title stops writing, one more Execute makes every slot right.
 
 use super::{Heap, VIEW_TAG, copy_simple, create_heap, create_placed_srv};
 use crate::object::{S_OK, This, guid};
 use crate::record::{CALL, Entry, SLOTS};
 use crate::vklive::tap::Tap;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -222,17 +223,29 @@ fn what_goes_out_is_what_is_remembered() {
 fn a_failed_watch_query_is_not_nothing_written() {
     let t = Title::new();
     put(t.at(5), t.views[0]);
-    crate::watch::FAIL_A_TAKE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = super::sync::NO_ANSWER.load(SeqCst);
+    crate::watch::FAIL_A_TAKE.store(t.start as usize, SeqCst);
     execute(1);
-    assert!(!crate::watch::FAIL_A_TAKE.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(crate::watch::FAIL_A_TAKE.load(SeqCst), 0, "this heap was asked about");
+    assert_eq!(super::sync::NO_ANSWER.load(SeqCst), before + 1);
     assert_eq!(t.wrong(), []);
 }
 
 /// What the sync found lands after a newer write, sent by its call, went out with another Execute. The next one repairs it.
 #[test]
 fn an_older_find_that_lands_last_is_repaired() {
+    an_older_find_lands_last(|views| views[1]);
+}
+
+/// The same where the newer write leaves no view in the slot.
+#[test]
+fn an_older_find_that_lands_last_in_an_emptied_slot_is_repaired() {
+    an_older_find_lands_last(|_| [0; 4]);
+}
+
+fn an_older_find_lands_last(newer: fn(&[Record]) -> Record) {
     let t = Title::new();
-    let (v, n, at, heap) = (t.views[0], t.views[1], t.at(5), std::ptr::from_ref(t.heap) as usize);
+    let (v, n, at, heap) = (t.views[0], newer(&t.views), t.at(5), std::ptr::from_ref(t.heap) as usize);
     put(at, v);
     pause::set(pause::LOOKED, move || {
         // As a call does it (`record`), without the list of heaps, which this thread holds.
@@ -324,7 +337,7 @@ fn a_second_execute_waits_for_what_the_first_found() {
 /// is right.
 #[test]
 fn when_the_title_stops_one_more_execute_makes_every_slot_right() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::AtomicBool;
     let t = Title::new();
     // Few slots and few views, so that a slot often gets back what it held.
     let slots: Vec<u64> = (0..48).map(|i| t.at(i * 61)).collect();
@@ -341,10 +354,11 @@ fn when_the_title_stops_one_more_execute_makes_every_slot_right() {
                     };
                     while !stop.load(SeqCst) {
                         let (at, view) = (slots[random(slots.len())], random(4));
+                        let record = if view == 3 { [0; 4] } else { views[view] };
                         if thread == 2 {
-                            copy_simple(std::ptr::null(), 1, at, std::ptr::from_ref(&views[view]) as u64, 0);
+                            copy_simple(std::ptr::null(), 1, at, std::ptr::from_ref(&record) as u64, 0);
                         } else {
-                            put(at, if view == 3 { [0; 4] } else { views[view] });
+                            put(at, record);
                         }
                         (0..random(200)).for_each(|_| std::hint::spin_loop());
                     }

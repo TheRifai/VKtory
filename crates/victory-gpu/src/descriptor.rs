@@ -612,7 +612,9 @@ pub(crate) extern "system" fn create_heap(
     if heap.sent.is_some() && placed && heap.written.is_none() {
         static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let hit = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        tracing::warn!(start = format_args!("{start:#x}"), size, hit, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
+        if hit <= 16 || hit.is_power_of_two() {
+            tracing::warn!(start = format_args!("{start:#x}"), size, hit, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
+        }
     }
     #[cfg(windows)]
     if visible {

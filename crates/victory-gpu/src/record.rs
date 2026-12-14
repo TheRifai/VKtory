@@ -104,12 +104,7 @@ fn list_event(out: &mut Vec<u8>, kind: u8, payload: impl FnOnce(&mut Vec<u8>)) {
 }
 
 fn write(kind: u8, payload: &[u8]) {
-    write_all(&[(kind, payload)]);
-}
-
-/// Events written together: no other thread's event comes between them.
-fn write_all(events: &[(u8, &[u8])]) {
-    crate::vklive::write(events, &SEQUENCE);
+    crate::vklive::write(&[(kind, payload)], &SEQUENCE);
 }
 
 /// A queue call (not a list's) recorded; `then` gets its sequence number under the event buffer's
