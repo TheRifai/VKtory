@@ -46,19 +46,30 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let tool = script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\n[ \"$2\" = --host ] || exit 2\ncat \"$0.says\"\necho \"$3\" | tr -d ,");
     let probe = script(&d, "dxil-probe", PROBE_BINDINGS);
     let says = d.join("translate-dir.says");
-    std::fs::write(&says, "00aa").unwrap();
+    // Two words: victory-shader's fingerprint, translate-dir's own (the host follows in the script).
+    std::fs::write(&says, "00aa 11").unwrap();
     let (a, build) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
     assert_eq!(Some(build), tools_fingerprint(&tool, &probe));
     assert_eq!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, a, "one answer, one name");
-    std::fs::write(&says, "00ab").unwrap();
+    std::fs::write(&says, "00ab 11").unwrap();
     let (b, _) = settled(|| cache_folder(&tool, &probe, HOST)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
+    std::fs::write(&says, "00ab 12").unwrap();
+    assert_ne!(settled(|| cache_folder(&tool, &probe, HOST)).unwrap().0, b, "another translate-dir source, the same name");
+    std::fs::write(&says, "00ab 11").unwrap();
+    // translate-dir rebuilt with nothing changed in what it says (its source, lock file and
+    // switches): the same name, so the cache is kept; its build for the log differs.
+    let rebuilt = script(&d, "translate-dir-2", "[ \"$1\" = --fingerprint ] || exit 2\n[ \"$2\" = --host ] || exit 2\ncat \"$0.says\"\necho \"$3\" | tr -d , # rebuilt");
+    std::fs::copy(&says, d.join("translate-dir-2.says")).unwrap();
+    let (c, build_c) = settled(|| cache_folder(&rebuilt, &probe, HOST)).unwrap();
+    assert_eq!(c, b, "a rebuild that says the same keeps the name");
+    assert_ne!(Some(build_c), tools_fingerprint(&tool, &probe));
     // The translator is told the device, and writes other shaders for another one.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { lanes: 32, rdna: false, ..HOST })).unwrap().0, b);
     // So is dxil-probe.
     assert_ne!(settled(|| cache_folder(&tool, &probe, Host { denorm: [true, false], ..HOST })).unwrap().0, b);
-    // Another build of a tool with the same answer: another name too.
+    // Another build of dxil-probe, still keyed by its bytes: another name.
     let probe2 = script(&d, "dxil-probe-2", &format!("{PROBE_BINDINGS}\n# rebuilt"));
     assert_ne!(settled(|| cache_folder(&tool, &probe2, HOST)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
@@ -322,8 +333,59 @@ fn no_fingerprint_no_cache_folder() {
     let words = script(&d, "words", "echo translated 0, failed 0");
     assert!(settled(|| cache_folder(&words, &probe, HOST)).is_err());
     assert!(cache_folder(&d.join("missing"), &probe, HOST).is_err());
-    let ok = script(&d, "ok", "echo 1f");
+    // One word: a translate-dir from before its own source joined the key.
+    let one = script(&d, "one", "echo 1f");
+    assert!(settled(|| cache_folder(&one, &probe, HOST)).unwrap_err().contains("two hex words"));
+    let three = script(&d, "three", "echo 1f 2e 3d");
+    assert!(settled(|| cache_folder(&three, &probe, HOST)).is_err());
+    let ok = script(&d, "ok", "echo 1f 2e");
+    assert!(settled(|| cache_folder(&ok, &probe, HOST)).is_ok());
     assert!(cache_folder(&ok, &d.join("missing"), HOST).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// dxil-probe is a small wrapper around dxil-spirv's library, which is built apart from it: the same probe with
+/// another library writes other SPIR-V, so it has another name. Real programs, since the system's loader says
+/// which library is loaded.
+#[test]
+fn another_converter_library_is_another_cache_folder() {
+    let d = scratch("converter");
+    let cc = |args: &[&str]| {
+        let o = Command::new("cc").current_dir(&d).args(args).output().unwrap();
+        assert!(o.status.success(), "cc {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let library = |folder: &str, answer: u32| {
+        std::fs::create_dir_all(d.join(folder)).unwrap();
+        std::fs::write(d.join("lib.c"), format!("int convert(void) {{ return {answer}; }}\n")).unwrap();
+        let out = format!("{folder}/libdxil-spirv-c-shared.so.2");
+        cc(&["-shared", "-fPIC", "-Wl,-soname,libdxil-spirv-c-shared.so.2", "lib.c", "-o", &out]);
+        out
+    };
+    let tool = script(&d, "translate-dir", "echo 1f 2e");
+    let first = library("a", 1);
+    std::fs::write(d.join("probe.c"), "#include <stdio.h>\nint convert(void);\nint main(int n, char **a) { (void)a; puts(\"0 0 0 1 1 1 1 1\"); return n < 2 ? convert() : 0; }\n").unwrap();
+    let run_path = format!("-Wl,-rpath,{}", d.join("a").display());
+    cc(&["probe.c", &first, &run_path, "-o", "dxil-probe"]);
+    let probe = d.join("dxil-probe");
+    let bytes = std::fs::read(&probe).unwrap();
+    let name = || settled(|| cache_folder(&tool, &probe, HOST));
+    let (a, build_a) = name().unwrap();
+    assert_eq!(name().unwrap().0, a, "one library, one name");
+
+    // Beside the probe, as a library built again at another commit: the probe's bytes stay.
+    library("a", 2);
+    let (b, build_b) = name().unwrap();
+    assert_eq!(std::fs::read(&probe).unwrap(), bytes);
+    assert_ne!(b, a, "another library, the same name: its old translations would be used");
+    assert_ne!(build_b, build_a);
+    library("a", 1);
+    assert_eq!(name().unwrap().0, a, "the first library again, its name again");
+
+    // No library, no name: nothing says what would convert.
+    std::fs::remove_file(d.join(&first)).unwrap();
+    assert!(name().is_err());
+    let why = converter(&probe).unwrap_err();
+    assert!(why.contains("the loader does not say where"), "{why}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -205,15 +205,45 @@ impl Host {
     }
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries: one translator build.
-/// Part of the shader cache's key (`cache_folder`) and the key of the warm-up list
-/// (`warm::Warm::open`), so translations made by another build are not reused (they were, keyed
-/// by the loop limit alone: the "stale translator trap" in docs/learnings/live-bridge.md). `None`
-/// if either cannot be read.
-pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Option<String> {
+/// The converter's name, as dxil-probe's list of needed libraries and the loader's answer have it.
+const CONVERTER: &str = "libdxil-spirv";
+
+/// The bytes that turn DXIL into SPIR-V: dxil-probe itself, then the dxil-spirv library it loads.
+/// dxil-probe is a small wrapper, and the library beside it can be built again without a change in
+/// the wrapper, so both are in the cache's key.
+///
+/// Which file is loaded depends on the probe's run path and on `LD_LIBRARY_PATH`, so the system's
+/// loader is asked (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does: it lists the libraries and does not
+/// start the program). A probe that does not name the library has it linked in, and its own bytes
+/// say everything. `Err`: a file cannot be read, or the probe names the library and the loader does
+/// not say where it is.
+fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut parts = vec![read(probe)?];
+    if !parts[0].windows(CONVERTER.len()).any(|w| w == CONVERTER.as_bytes()) {
+        return Ok(parts);
+    }
+    let o = Command::new(probe).env("LD_TRACE_LOADED_OBJECTS", "1").output().map_err(|e| format!("{}: {e}", probe.display()))?;
+    // `<tab>libdxil-spirv-c-shared.so.2 => /path/libdxil-spirv-c-shared.so.2 (0x...)`, or `=> not found`.
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let Some((name, at)) = line.trim().split_once(" => ") else { continue };
+        if name.starts_with(CONVERTER) && at != "not found" {
+            parts.push(read(Path::new(at.rsplit_once(" (").map_or(at, |(p, _)| p)))?);
+        }
+    }
+    if parts.len() == 1 {
+        return Err(format!("{}: needs {CONVERTER}, and the loader does not say where it is", probe.display()));
+    }
+    Ok(parts)
+}
+
+/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries and the dxil-spirv library:
+/// one build of the tools, for the log (`cache_folder`'s second value). `None` if one cannot be read.
+pub fn tools_fingerprint(translate_dir: &Path, probe: &Path) -> Option<String> {
     let mut h = blake3::Hasher::new();
-    for p in [translate_dir, probe] {
-        h.update(&std::fs::read(p).ok()?);
+    h.update(&std::fs::read(translate_dir).ok()?);
+    for part in converter(probe).ok()? {
+        h.update(&part);
     }
     Some(h.finalize().to_hex()[..16].to_owned())
 }
@@ -241,8 +271,9 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 }
 
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
-/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
+/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment,
+/// of dxil-probe with the dxil-spirv library it loads (`converter`), and of the device's facts
+/// dxil-probe is told. Also: the tools' build (`tools_fingerprint`), for the log. It
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
@@ -258,19 +289,32 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 /// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
 /// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
 ///
-/// `Err`: the probe's resource bindings are incompatible, a tool cannot be read or translate-dir
-/// does not answer `--fingerprint`. The callers refuse to start without a valid cache key.
+/// translate-dir's answer is two hex words: victory-shader's fingerprint (its source in token
+/// form, so comments and tests do not count, and the switches) and translate-dir's own (its
+/// source in token form, Cargo.toml and Cargo.lock: every crate it links, at its locked version).
+/// Together they say everything its translations depend on, so its binary's bytes are not in the
+/// key and a rebuild that changes no code keeps the cache. dxil-probe and its library (C++ builds,
+/// made rarely) are keyed by their bytes; until 2026-12-14 the library was not in the key at all.
+///
+/// `Err`: the probe's resource bindings are incompatible (`check_probe_bindings`), a tool cannot be
+/// read, or translate-dir does not answer `--fingerprint` with two words (a build from before
+/// 2026-12-14). There is no key to fall back on that would not share a database between
+/// translators, so the callers refuse to start.
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(String, String), String> {
     check_probe_bindings(probe)?;
+    let converter = converter(probe)?;
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
     let o = Command::new(translate_dir).arg("--fingerprint").args(host.args()).output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
+    let words: Vec<&str> = said.split(' ').collect();
+    if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-14? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
-    h.update(build.as_bytes());
+    for part in &converter {
+        h.update(blake3::hash(part).as_bytes());
+    }
     h.update(host.probe_args()[1].as_bytes());
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
 }

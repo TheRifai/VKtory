@@ -167,6 +167,17 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   renderer thread existed. The rerun (d4) passed.
 - **A child test process's first line** comes after libtest's `test <name> ... ` on the same line (with
   `--nocapture`): match with `contains`, not at the line's start.
+- **A rebuild alone made a new key** until 2026-12-14: the key held translate-dir's binary bytes, so any rebuild
+  (a comment, a test, a build in another folder) started a new ~1 GB database and a whole re-translation (~254 s of
+  CPU, T10-A). The key now holds the token form of the translator's source and its lock file (`docs/tools.md`, "The
+  translator key"; idea after larp-amd `2e27d2c` / KittyGasm `71eda57`, our own lexer). A path dependency's source
+  would not be in it: victory-shader has none, and its test `this_crates_tree_leaves_out_its_test_files` fails when
+  one appears. A translator change still runs the whole-store DXIL diff (rule 15) and bumps `TRANSLATOR_VERSION` when its
+  output changes.
+- **The key did not see dxil-spirv's library** until 2026-12-14: dxil-probe is a 53 KB wrapper, and the converting is done by
+  `libdxil-spirv-c-shared.so.2`, which the probe loads from its build folder. Building the library again at another
+  commit left the probe's bytes, the key and every stored SPIR-V as they were. How to spot such a gap: run `ldd` on each tool
+  whose bytes stand for "what it does".
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 

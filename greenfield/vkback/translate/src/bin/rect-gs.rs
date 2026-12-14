@@ -1,8 +1,8 @@
 //! rect-gs VS.dxil PS.dxil|- OUT.dxil: the geometry stage victory-gpu gives a pipeline made for
 //! rectangle lists (topology 17): victory-shader's `rect_list_gs` over the translated vertex shader
 //! and, if the pipeline has one, the translated pixel shader (victory-gpu pipeline/host.rs, where it
-//! makes `rect_gs`). A separate binary so translate-dir's bytes, and with them the shader cache's
-//! key (vkback `tools_fingerprint`), stay as they are.
+//! makes `rect_gs`). A separate binary with a key of its own: vkback keys the stages it makes by this
+//! binary's bytes, inside each translations database (`Tools::rect_tool`).
 use std::fs;
 
 fn main() {

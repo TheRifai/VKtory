@@ -618,7 +618,7 @@ impl Tools {
         Ok(dxil)
     }
 
-    /// The build of the `rect-gs` tool (BLAKE3 of the binary, as `tools_fingerprint` keys the
+    /// The build of the `rect-gs` tool (BLAKE3 of the binary, as `cache_folder` keys dxil-probe in the
     /// shader cache): part of a rectangle geometry stage's key, so a changed `rect_list_gs` is not
     /// hidden by stages an older tool made.
     pub(super) fn rect_tool(&self) -> &'static str {

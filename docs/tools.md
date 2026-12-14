@@ -300,7 +300,7 @@ bindings. `shader::check_probe_bindings` derives the expected line from the rend
 constants. With the current layout, the probe prints `0 0 0 1 1 1 1 1`. The check also applies
 to `vk-xlcost`.
 
-The probe binary's hash selects a new translation database after rebuilding. Old databases can
+The bytes of the probe and of the dxil-spirv library it loads select a new translation database after rebuilding. Old databases can
 stay on disk. The check covers the probe's resource binding map. See the [run setup learning](learnings/running-the-game.md).
 
 ### Whole-store DXIL diff between two translator builds (uprev/xl/ab.sh) — standard pre-run check for translator changes
@@ -400,6 +400,21 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
 - `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` (warm, seed, import, compact, stat): the
   shader store's tool; commands and what they cost: `docs/learnings/shader-db.md`, "Tools", and the top of
   `greenfield/vkback/src/bin/vk-store.rs`.
+
+### The translator key (`tr-<key>`, `shader::cache_folder`)
+- **Answers:** which translations a run may reuse. Each key has its own database (`<store>/db/tr-<key>.sqlite`).
+- **In the key:**
+  - victory-shader: its `src` in token form (`crates/victory-shader/build/srchash.rs`: comments, doc comments and
+    `#[cfg(test)]` code do not count), its Cargo.toml, every `VICTORY_*` switch's value and the host settings;
+  - translate-dir: its `main.rs` in token form, its Cargo.toml and its Cargo.lock (every crate it links, at its version);
+  - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one);
+  - the device's facts dxil-probe is told.
+- **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
+  `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
+  gives every crate (the version line, the features of thiserror, zlib-rs and blake3: none changes what they compute).
+  `rect-gs` is keyed by its bytes inside each database (`Tools::rect_tool`).
+- **To read what the source's token form leaves out:** `cargo test -p victory-shader what_the_key_leaves_out -- --ignored --nocapture`.
+- A new key is cold: its shaders are translated once more, by the warm step or during play.
 
 ### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
 - **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding
