@@ -495,6 +495,45 @@ mod tests {
         assert_eq!(look(0), []);
     }
 
+    /// The same with records of 16 bytes (a heap of samplers), 256 on a page: the heap starts 40 slots into one, so the second
+    /// page has slots 216 to 471.
+    #[test]
+    fn marks_of_16_byte_records_go_out_with_their_page() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        let _alone = super::super::sync_tests::alone();
+        // SAFETY: a fresh allocation, never freed.
+        let pages = unsafe { VirtualAlloc(std::ptr::null(), 12288, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut [u32; 4];
+        assert!(!pages.is_null());
+        // SAFETY: the allocation's 41st record.
+        let at = unsafe { pages.add(40) };
+        let (s, start, view) = (SentSlots::new(728), at as u64, [crate::descriptor::VIEW_TAG, 7, 1]);
+        let look = |unread: usize| {
+            let mut out = Looked::default();
+            // SAFETY: the one look there is.
+            unsafe { s.look(&s.copied_begin(16).0, 0, 728, start, 16, &mut out) };
+            assert_eq!(out.unread.len(), unread);
+            assert!(out.loose.is_sorted_by_key(|l| l.1));
+            out.loose.iter().map(|l| ((l.0 - start) / 16, l.2)).collect::<Vec<_>>()
+        };
+        let marked = [3u32, 215, 216, 300, 471, 472, 727];
+        for slot in marked {
+            // SAFETY: a slot of the allocation.
+            unsafe { at.add(slot as usize).write_volatile([view[0], 7, 1, 0]) };
+        }
+        assert_eq!(look(0).len(), 7);
+        marked.into_iter().for_each(|slot| s.send(slot, start + u64::from(slot) * 16));
+        let protect = |to: u32| {
+            let mut old = 0;
+            // SAFETY: the allocation's second page.
+            assert_ne!(unsafe { VirtualProtect(pages.cast::<u8>().add(4096).cast(), 4096, to, &mut old) }, 0);
+        };
+        protect(PAGE_NOACCESS);
+        assert_eq!(look(1), [3, 215, 472, 727].map(|slot| (slot, view)));
+        protect(PAGE_READWRITE);
+        assert_eq!(look(0), [216, 300, 471].map(|slot| (slot, view)));
+        assert_eq!(look(0), []);
+    }
+
     /// A marked slot that cannot be read stays marked, and is sent once it can, though it holds no view by then.
     #[test]
     fn a_marked_slot_not_there_for_one_round_is_sent_later() {

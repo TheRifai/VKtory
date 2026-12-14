@@ -34,6 +34,9 @@
   included, and on a store cut off by a take marking it again (`watch.rs`). First the submitting thread sent all
   marked slots: at most 4,400 a frame and 0.25 ms in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the
   boat (2026-12-14, ba5b100).
+  Checked by a model outside the repository: one slot and its page, the title writing bytes and taking the page away
+  and back with what it held, a thread with up to two calls, two Executes, in every order (4.2 million states over 300
+  plays): no wrong end; with no marks 1,650. It cannot show a page given back empty.
 - **Not covered (issue #123):** a page the title takes away and gives back between two syncs, with nothing written
   on it after it came back. It holds zeros then, no write marks it, and vkback keeps the views it had. That includes
   a slot a call sent before the page went, if the watch forgets that write with the page (not known); the first
