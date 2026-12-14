@@ -53,6 +53,19 @@ fxceless (BC7 rotation in BCPack).
   and mavis140's `without_filler`, which measured the same growth first; both GPL-3.0. The used-word
   table was checked against larp's `normalize_placed_desc` (gamingwithhomie/larp, GPL-3.0-or-later).
 
+- Tint lookup that never stops (`VICTORY_TINT_FIX`, `crates/victory-loader/src/title_fixes/tint.rs`): the place and
+  the idea from ReVIctory `tint_lookup.rs` (40a51110, SovietBearz0r), which has it from larp #553, GPL-3.0-or-later.
+
+- Weather schedule (`VICTORY_WEATHER_FIX`, `title_fixes/weather.rs`): adapted from VIctory-xmem `weather.rs`
+  (def1129, Tim-van-Oudheusden), which follows PengVIn #1209 (5f1a28797f); first leads from sov87/larp-weather-fix
+  (4a675df), GPL-3.0-or-later.
+
+- Rain height range (`VICTORY_RAIN_RANGE`, `title_fixes/rain.rs`): adapted from larp `rainrange.rs` (gamingwithhomie)
+  and Mandy `title_fixes.rs` (e620718e4), GPL-3.0.
+
+- Frame blocks (`VICTORY_FRAME_BLOCKS`, `title_fixes/frame_blocks.rs`): the place from VIctory-xmem-bazzite (f70e028,
+  HioShan), GPL-3.0; the count is ours.
+
 - Timed pad lines in the keys file (`crates/victory-hle/src/modules/gameinput/script.rs`,
   `gameinput/mod.rs`): own implementation, no code copied. Studied: ReVIctory's step runner pad
   (`crates/victory-hle/src/bench.rs` `BenchPad`/`pad_state()`, 688d587, by zeex64) and larp's input

@@ -38,6 +38,8 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
+mod title_fixes;
+#[cfg(windows)]
 mod tls;
 #[cfg(windows)]
 mod windows;

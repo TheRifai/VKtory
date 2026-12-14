@@ -85,7 +85,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
     // The title's GPU watchdog is always disarmed: `VICTORY_NO_WATCHDOG=1` was set by every run
-    // (one working setting, rule 2; removed 2026-11-29). Both hooks patch the title's executable
+    // (one working setting, rule 2; removed 2026-11-29). All of this patches the title's executable
     // only: a DLL never has its hash, and one the title loads later would be mapped while title
     // threads run.
     if !loaded.info.is_dll() {
@@ -95,6 +95,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: as above, and this is the executable.
         let applied = unsafe { crate::hooks::alloc_lock(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "range allocator fixes (VICTORY_ALLOC_LOCK, default on)");
+        // SAFETY: as above, and this is the executable.
+        unsafe { crate::title_fixes::start(loaded.base(), &prepared.original_hash) };
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),

@@ -73,7 +73,7 @@ fn alloc_stub(base: usize, f: &RangeAllocator) -> Vec<u8> {
 }
 
 /// `call rel32` at `at` to `to`, if it reaches.
-fn call_rel(at: usize, to: usize) -> Option<[u8; 5]> {
+pub(crate) fn call_rel(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
     Some([0xe8, a, b, c, d])
@@ -249,6 +249,25 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize 
         .count()
 }
 
+/// Writes `new` over the title's code at `at`: whether it did.
+///
+/// # Safety
+/// The bytes there are mapped code of the title, and none of it is running.
+pub(crate) unsafe fn write_code(at: usize, new: &[u8]) -> bool {
+    let mut old = 0;
+    // SAFETY: changing the protection of those bytes only, restored below.
+    if unsafe { VirtualProtect(at as _, new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        return false;
+    }
+    // SAFETY: writable now.
+    unsafe {
+        std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+        VirtualProtect(at as _, new.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as _, new.len());
+    }
+    true
+}
+
 /// # Safety
 /// See `disarm_watchdog`.
 unsafe fn apply(base: usize, p: &Patch) -> bool {
@@ -259,16 +278,9 @@ unsafe fn apply(base: usize, p: &Patch) -> bool {
         tracing::warn!(what = p.what, "hook skipped: the bytes are not the expected ones");
         return false;
     }
-    let mut old = 0;
-    // SAFETY: changing the protection of those bytes only, restored below.
-    if unsafe { VirtualProtect(at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    // SAFETY: from the contract; the bytes are the ones checked above.
+    if !unsafe { write_code(at as usize, p.new) } {
         return false;
-    }
-    // SAFETY: writable now; the bytes are the ones checked above.
-    unsafe {
-        std::ptr::copy_nonoverlapping(p.new.as_ptr(), at, p.new.len());
-        VirtualProtect(at as _, p.new.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as _, p.new.len());
     }
     tracing::info!(what = p.what, "hook applied");
     true

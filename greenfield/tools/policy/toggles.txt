@@ -42,6 +42,7 @@ VICTORY_DUMP_MATCH test
 VICTORY_DXIL test
 VICTORY_EMIT_DUMP test
 VICTORY_FAIL_DUMP test
+VICTORY_FRAME_BLOCKS debug
 VICTORY_GAME_DIR path
 VICTORY_GROUP_SYNC debug
 VICTORY_HOST_MAX_WAVE test
@@ -51,6 +52,7 @@ VICTORY_PAIRS test
 VICTORY_PATCH_CLZERO debug
 VICTORY_PATCH_WAITS debug
 VICTORY_PROFILE debug
+VICTORY_RAIN_RANGE ab
 VICTORY_RDNA_FLOAT debug
 VICTORY_SHADER_CENSUS debug
 VICTORY_SHADER_LOOP_LIMIT tune
@@ -60,13 +62,16 @@ VICTORY_SHADER_SWITCHES debug
 VICTORY_SKIP_CPU_CHECK debug
 VICTORY_STACKS debug
 VICTORY_STACKS_REGS tune
+VICTORY_TEST_TITLE_EXE test
 VICTORY_TEST_TITLES test
+VICTORY_TINT_FIX ab
 VICTORY_TRANSLATE_ONLY test
 VICTORY_VIEW_PAST_COUNT ab 1 = translated compute programs count view indices past the heap (victory-shader shader.rs view_past_count_on; vkback pastcount.rs reports them); off by default, issue 17
 VICTORY_WARM_SECONDS test
 VICTORY_WARP test
 VICTORY_WATCH test
 VICTORY_WAVE_WHY debug
+VICTORY_WEATHER_FIX ab
 
 # --- greenfield: vkback, vkback-unix, umem
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
