@@ -115,7 +115,7 @@ fn history(clean: bool, flags: u32, again: Again) -> [Shown; 3] {
             t.execute(&[], &[r])
         }
     };
-    std::mem::forget(t);
+    drop(t);
     assert_eq!(before, [Some(OLD), Some(OLD), None], "clean {clean} flags {flags}: both views show the old texture");
     [before, superseded, last]
 }
@@ -129,8 +129,9 @@ fn arms(again: Again, flags: u32) -> [[Shown; 3]; 2] {
 
 /// For a texture filled from title memory and one the GPU writes. Both are run before either is judged.
 fn both_kinds(again: Again) -> [(u32, [[Shown; 3]; 2]); 2] {
-    // Keeps the title window, so that no arm has it.
-    std::mem::forget(twinslots::setup());
+    // Keeps the title window, so that no arm has it. One for all tests of the process: the arms free their backends.
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| std::mem::forget(twinslots::setup()));
     [0, 4].map(|flags| (flags, arms(again, flags)))
 }
 
