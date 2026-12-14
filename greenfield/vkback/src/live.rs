@@ -31,6 +31,8 @@ mod liststage;
 mod slots;
 mod stalewords;
 #[cfg(test)]
+mod slotwords;
+#[cfg(test)]
 pub(crate) mod twinslots;
 mod storestart;
 mod present;

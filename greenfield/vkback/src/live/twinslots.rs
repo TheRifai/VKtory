@@ -235,6 +235,29 @@ fn twin_slot_first_read_by_a_list() {
     std::mem::forget(b);
 }
 
+/// The Execute brought the twin's slot; the op's record of it is older (what was in the slot before). The op writes the
+/// twin all the same: its read counts as one with the slot's words does.
+#[test]
+#[ignore = "needs the GPU"]
+fn twin_slot_read_with_an_older_record_counts_as_read() {
+    let state = |record: fn(&Bench) -> [u32; 3]| {
+        let mut b = Bench::new();
+        let (slot, old) = (read(6, b.unordered), read(6, record(&b)));
+        b.execute(&[slot], |b| {
+            b.drawn(0.25);
+            b.op(&[old], Some(0.5));
+        });
+        assert_eq!(b.depth_now(), 0.5, "the shader's write");
+        let t = &b.live.be.twins[&(b.depth, PLANE_DEPTH)];
+        let state = (t.used, t.depth_newer, t.ever, t.twin_newer, t.newer_before);
+        std::mem::forget(b);
+        state
+    };
+    let same = state(|b| b.unordered);
+    assert_eq!(state(|_| EMPTY), same);
+    assert_eq!(state(|b| b.shader), same);
+}
+
 /// A list writes the depth texture in a shader and reads it in a later op.
 #[test]
 #[ignore = "needs the GPU"]
