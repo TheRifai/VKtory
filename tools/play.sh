@@ -370,6 +370,13 @@ run_limit() {
     done
 }
 
+# Ends run()'s run_limit (its limit_pid), if it has one.
+end_limit() {
+    [ -n "$limit_pid" ] || return 0
+    kill "$limit_pid" 2>/dev/null || true
+    wait "$limit_pid" 2>/dev/null || true
+}
+
 run() {
     local autopress_pid= catch_pid= sched_pid= limit_pid= rc=0 gp got p i
     # Append mode: gamescope children that outlive the title share log.txt's descriptor; with a plain '>' their last
@@ -413,13 +420,13 @@ run() {
     done
     got=$sig                            # how the run ended: a signal after this point changes nothing
     if [ -n "$got" ]; then
+        end_limit                       # the signal ends this run: its limit must not cut end_title short
         end_output "$got"
         end_title "$gp"
     fi
     wait "$gp"; rc=$?
-    if [ -n "$limit_pid" ]; then            # stopped here: the title's PID is free from now on
-        kill "$limit_pid" 2>/dev/null || true
-        wait "$limit_pid" 2>/dev/null || true
+    if [ -n "$limit_pid" ]; then
+        end_limit                       # the title's PID is free from now on
         grep -q '^ended:' "$D/run-secs.txt" && rc=124      # as `timeout` says it
     fi
     [ -n "$got" ] && rc=$((128 + $(kill -l "$got")))
@@ -461,7 +468,7 @@ run_with_save() {
 echo "run folder $D (build $(cat "$B/commit.txt" 2>/dev/null || echo '?'))"
 rc=0
 export -f run autopress world_at sleep_world_at stop_world_at_timer
-export -f in_world run_limit
+export -f in_world run_limit end_limit
 export -f run_with_save
 export -f running end_output end_title
 # The run goes in a fresh shell (under the lock or not). Keep the resolved

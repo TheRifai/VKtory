@@ -11,7 +11,7 @@
 #                  switches, wchan; taken 2 s apart (CPU time that moved = spinning, none = sleeping)
 #   lat-tail.txt   the last 200 lines of VKB_LAT's file;  vk-tail.txt  the last 100 lines of vk.log
 #   winedbg-procs.txt, winedbg-bt.txt  winedbg's process list, then attach, info thread, bt all, detach
-# Then it ends the run (wineserver -k), so a hung load does not use the rest of RUN_SECS.
+# Then it ends the run (wineserver -k), so a hung load does not use the rest of RUN_WAIT_SECS.
 # HANG_CATCH_TEST=N: fire at world + N s on a healthy run (tests the dump; the run is NOT ended, so the test also
 # shows whether the title goes on after winedbg detaches). HANG_CATCH_WINEDBG=0: skip the winedbg step.
 # A texcheck event (WORLD_AT "texcheck") stalls the renderer for a minute or more by design, so the catcher disarms

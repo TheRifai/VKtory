@@ -1805,6 +1805,7 @@ impl VulkanBackend {
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
+        premake::device_lost();
         // An open clamp prologue is in `ended` already.
         self.clamp_pro = None;
         let (dev, pool) = (&self.d.dev, self.d.pool);

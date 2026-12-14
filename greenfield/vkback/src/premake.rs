@@ -298,6 +298,12 @@ pub fn holding_input() -> bool {
     HOLDING.load(Relaxed)
 }
 
+/// The device is lost: no present steps the hold any more, so the title gets its input back for good.
+pub fn device_lost() {
+    HOLDING.store(false, Relaxed);
+    HOLD_OVER.store(true, Relaxed);
+}
+
 /// For the PE side's input poll (`OP_LIVE_HOLD`): 1 held, 0 not now, 2 never again in this run.
 pub fn hold_state() -> u8 {
     if HOLDING.load(Relaxed) {

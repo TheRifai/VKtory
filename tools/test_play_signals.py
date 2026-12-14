@@ -279,6 +279,7 @@ class Signals(unittest.TestCase):
     def reap(self, p):
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL)
+        self.session_left(p, wait=0)
         try:
             p.communicate(timeout=5)
         except (ValueError, subprocess.TimeoutExpired):
@@ -313,6 +314,31 @@ class Signals(unittest.TestCase):
                 except OSError:
                     pass
         return left
+
+    def session_left(self, p, wait=3):
+        """Processes of play.sh's session still there after `wait` s (killed, and returned): its run_limit and
+        autopress shells write to files, so nothing else notices one that outlives the run."""
+        end = time.monotonic() + wait
+        while True:
+            left = {}
+            for proc in pathlib.Path("/proc").iterdir():
+                if not proc.name.isdigit():
+                    continue
+                try:
+                    state, _, _, session = (proc / "stat").read_text().rpartition(")")[2].split()[:4]
+                    if int(session) == p.pid and state != "Z" and int(proc.name) != p.pid:
+                        left[int(proc.name)] = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+                except (OSError, ValueError):
+                    continue
+            if not left or time.monotonic() >= end:
+                break
+            time.sleep(0.1)
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return list(left.values())
 
     def wait_up(self, p, stub, flag="game.pid"):
         for _ in range(300):
@@ -362,6 +388,7 @@ class Signals(unittest.TestCase):
         self.assertTrue((stub / "loud.ran").exists(), "loud-summary did not run")
         self.assertEqual(self.leftovers(stub), [], "a stub title process outlived play.sh")
         self.assertEqual(self.helpers_left(root), [], "a helper (hangcatch.sh, schedsamp.py) outlived play.sh")
+        self.assertEqual(self.session_left(p), [], "a process of the run outlived play.sh")
         if not helpers:
             for f in ("hangcatch.txt", "schedsamp.txt"):
                 self.assertFalse((run / f).exists(), f"{f} exists with HANG_CATCH and HANG_SCHED off")
@@ -462,6 +489,13 @@ class Signals(unittest.TestCase):
                 run, = (data / "runs").iterdir()
                 self.assertTrue((run / "warm-key.txt").read_text().startswith(says), (run / "warm-key.txt").read_text())
                 self.assertRegex((run / "log.txt").read_text(), rf"(?m)^EXIT {title}$")     # EXIT is the title's own
+        # a timed run that ran its time, cold: 3, not 124
+        root, data, _, _, env = self.setup_tree(False, STUB_WARM_KEY=a, STUB_RUN_KEY=b, RUN_SECS="1", STUB_WORLD="1")
+        p = self.start(root, env)
+        out = self.finish(p, root=root)
+        self.assertEqual(p.returncode, 3, out)
+        run, = (data / "runs").iterdir()
+        self.assertRegex((run / "log.txt").read_text(), r"(?m)^EXIT 124$")
         # a signal: its 128+N stays, and the check's line goes to play-end.txt
         root, data, saves, stub, env = self.setup_tree(False, STUB_WARM_KEY=a, STUB_RUN_KEY=b)
         p = self.start(root, env)
@@ -500,14 +534,18 @@ class Signals(unittest.TestCase):
 
     def test_stubborn_title(self):
         # a title that ignores TERM under a wineserver that ends nothing: the 5 s, 20 s and 25 s steps end it
-        root, data, saves, stub, env = self.setup_tree(False, STUB_STUBBORN="1", STUB_WS_NOKILL="1")
-        p = self.start(root, env)
-        self.wait_up(p, stub)
-        self.send(p, signal.SIGTERM, False)
-        _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, False, timeout=45)
-        for step in ("still running at 5 s", "still running at 20 s", "still running at 25 s"):
-            self.assertIn(step, end)
-        self.assertGreaterEqual((stub / "wineserver.log").read_text().count("k held="), 3)
+        for limits in ({}, {"RUN_SECS": "600", "RUN_WAIT_SECS": "5"}):
+            with self.subTest(limits=limits):
+                root, data, saves, stub, env = self.setup_tree(False, STUB_STUBBORN="1", STUB_WS_NOKILL="1", **limits)
+                p = self.start(root, env)
+                self.wait_up(p, stub)
+                self.send(p, signal.SIGTERM, False)
+                _, end, run = self.check_end(p, root, data, saves, stub, 143, True, False, timeout=45)
+                for step in ("still running at 5 s", "still running at 20 s", "still running at 25 s"):
+                    self.assertIn(step, end)
+                self.assertGreaterEqual((stub / "wineserver.log").read_text().count("k held="), 3)
+                if limits:          # the limit runs out meanwhile: the signal ends this run, not its limit
+                    self.assertNotIn("ended:", (run / "run-secs.txt").read_text())
 
     def test_stdin_kept(self):
         for lock in (False, True):

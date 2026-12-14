@@ -55,13 +55,22 @@ cmd = "xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real
 [x11.floor]
 "vkback src/lib.rs" = 1
 
-# vkback's GPU tests (ignored without the card): every ignored lib test but the X11 one (x11 suite) and valdump's
-# (it reads a module named by VALDUMP_SPV and returns without one).
+# vkback's GPU tests (ignored without the card): every ignored lib test but the X11 one (x11 suite), valdump's
+# (it reads a module named by VALDUMP_SPV and returns without one) and the depth bias one (vkback-bias suite).
 [vkback-gpu]
 dir = "greenfield"
-cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump"
+cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump --skip radv_does_not_hash_depth_bias"
 [vkback-gpu.floor]
 "vkback src/lib.rs" = 11
+
+# The fact premake::mark_key rests on, with Mesa's disk cache off: again after every Mesa update.
+[vkback-bias]
+dir = "greenfield"
+cmd = "cargo test -p vkback --lib --locked radv_does_not_hash_depth_bias -- --ignored"
+[vkback-bias.env]
+MESA_SHADER_CACHE_DISABLE = "true"
+[vkback-bias.floor]
+"vkback src/lib.rs" = 1
 
 # The depth-twin GPU tests alone (gates for twin changes).
 [vkback-twinslots]

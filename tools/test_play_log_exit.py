@@ -24,8 +24,8 @@ LATE_OUT = "Parent of gamescopereaper was killed\n"
 LATE_ERR = "Primary child shut down!\n"
 TRUNCATE = '    : > "$D/log.txt"\n'
 APPEND = '--console "$VKTORY_CONSOLE" >> "$D/log.txt" 2>&1'
-# (RUN_SECS, seconds the launcher stays in the foreground, the rc play.sh must write in EXIT)
-CASES = ((None, None, 0), ("10", None, 0), ("1", "10", 124))
+# (RUN_SECS, RUN_WAIT_SECS, seconds the launcher stays in the foreground, the rc play.sh must write in EXIT)
+CASES = ((None, None, None, 0), ("10", "30", None, 0), ("1", "1", "10", 124))
 
 # The launcher writes a few lines (the last one cut, with no newline, as a killed run leaves it), leaves a writer
 # that shares its stdout and stderr, and exits 0 or is killed by timeout. The writer ignores TERM (timeout signals
@@ -53,7 +53,7 @@ def old_form(text):
 
 
 class LogExit(unittest.TestCase):
-    def run_play(self, play_text, run_secs, hold):
+    def run_play(self, play_text, run_secs, wait_secs, hold):
         temp = tempfile.mkdtemp(prefix="play-log-exit-")
         self.addCleanup(shutil.rmtree, temp, True)
         root = pathlib.Path(temp)
@@ -91,14 +91,16 @@ class LogExit(unittest.TestCase):
             f"VKTORY_BIN={bin_dir}\nVKTORY_JOBS=1\nVKTORY_LOCK=0\n"
         )
         env = os.environ.copy()
-        for k in ("RUN_SECS", "WORLD_AT", "VKB_DXIL_PROBE", "VKTORY_SAVE", "HANG_CATCH", "HANG_SCHED", "D",
+        for k in ("RUN_SECS", "RUN_WAIT_SECS", "WORLD_AT", "VKB_DXIL_PROBE", "VKTORY_SAVE", "HANG_CATCH", "HANG_SCHED", "D",
                   "EXTRA_ENV", "VKTORY_CONSOLE", "LOUD_ISSUES", "STUB_HOLD", "STORE_WARM", "MESA_SHADER_CACHE_MAX_SIZE"):
             env.pop(k, None)
         # an empty Mesa cache folder: play.sh measures its size at start
-        env.update(VKTORY_CONFIG=str(config), AUTOPRESS="0", VKTORY_LOCK="0", RUN_WAIT_SECS="1",
+        env.update(VKTORY_CONFIG=str(config), AUTOPRESS="0", VKTORY_LOCK="0",
                    MESA_SHADER_CACHE_DIR=str(root / "mesa"))
         if run_secs is not None:
             env["RUN_SECS"] = run_secs
+        if wait_secs is not None:
+            env["RUN_WAIT_SECS"] = wait_secs
         if hold is not None:
             env["STUB_HOLD"] = hold
         result = subprocess.run(["bash", str(tools / "play.sh")], cwd=root, env=env, text=True,
@@ -116,9 +118,9 @@ class LogExit(unittest.TestCase):
         return result, (run_dir / "log.txt").read_text(errors="replace")
 
     def test_exit_line_survives_late_writes(self):
-        for run_secs, hold, rc in CASES:
+        for run_secs, wait_secs, hold, rc in CASES:
             with self.subTest(run_secs=run_secs, hold=hold):
-                result, log = self.run_play(PLAY.read_text(), run_secs, hold)
+                result, log = self.run_play(PLAY.read_text(), run_secs, wait_secs, hold)
                 self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
                 self.assertEqual(re.findall(r"^EXIT [0-9]+$", log, re.M), [f"EXIT {rc}"], log)
                 # the cut last line keeps its text and EXIT still starts a line of its own
@@ -131,9 +133,9 @@ class LogExit(unittest.TestCase):
 
     def test_old_form_loses_exit(self):
         old = old_form(PLAY.read_text())
-        for run_secs, hold, _ in CASES:
+        for run_secs, wait_secs, hold, _ in CASES:
             with self.subTest(run_secs=run_secs, hold=hold):
-                _, log = self.run_play(old, run_secs, hold)
+                _, log = self.run_play(old, run_secs, wait_secs, hold)
                 self.assertEqual(re.findall(r"^EXIT [0-9]+$", log, re.M), [], log)
 
 
