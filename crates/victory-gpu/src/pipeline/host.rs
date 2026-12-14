@@ -63,7 +63,7 @@ fn put_pod<T: Packed>(out: &mut Vec<u8>, value: &T) {
 }
 
 /// `D3D12_BLEND_DESC`'s bytes, its padding as zeros (3 bytes after each target's write mask). The title fills it on its
-/// stack: copied whole, the padding would carry whatever was there, and each run would name the same state anew in the
+/// stack: copied whole, the padding would carry whatever was there, and one state would have many names in the
 /// shader store (`frame::gfx::clear_padding` does the same for recordings and older builds).
 fn put_blend(out: &mut Vec<u8>, b: &D3D12_BLEND_DESC) {
     put_pod(out, &(b.AlphaToCoverageEnable.0 as u32));

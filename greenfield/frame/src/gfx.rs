@@ -184,7 +184,7 @@ fn padding() -> impl Iterator<Item = std::ops::Range<usize>> {
 }
 
 /// Clears the padding in a state blob. The title fills its descriptions on its stack, so a recording holds whatever was
-/// there, and a blob named by its bytes gets a new name at each run. [`GraphicsState::parse`] reads none of these bytes
+/// there, and one state named by its bytes has many names. [`GraphicsState::parse`] reads none of these bytes
 /// (tested byte by byte below). A blob too short to parse stays as it is. Other bytes `parse` skips are left alone, they
 /// are the same in every run: an input element's name pointer (sent as null) and the host formats of a blob that has
 /// the title's.

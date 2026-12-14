@@ -17,9 +17,10 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
     `pipelines` (was `pipelines.jsonl`), `wanted` (was `shaders.txt`). Independent of any translator. 221 MB.
   - **A state's name** is the hash of its blob with the padding cleared (`shaderstore::clean_state`,
     `frame::gfx::clear_padding`): 3 bytes after each target's write mask and 2 after the stencil masks, which the title
-    leaves as its stack had them. Builds from before 2026-12-14 hashed the blob as it came, so each run stored the same
-    states again: 5,369,267 rows (2.9 GB) for 1,580 states, 9,909 pipeline lines for 5,354 pipelines. Such rows stay
-    readable: the start read looks up only the states the pipeline lines name and takes each pipeline once
+    leaves as its stack had them. Builds from before 2026-12-14 hashed the blob as it came, so one state got a
+    row for each padding it came with: 5,369,267 rows (2.9 GB) for 1,580 states, 9,909 pipeline lines for 5,354
+    pipelines (22,290 rows on 2026-11-28). How much a run adds varies: a 30-minute city run on 2026-12-14 added 145.
+    Such rows stay readable: the start read looks up only the states the pipeline lines name and takes each pipeline once
     (`shaderstore::recorded`). An old build on the same store goes on adding its names; nothing is lost either way.
   - `db/tr-<key>.sqlite`: one per translator key (`shader::cache_folder`, unchanged, audit A24): `shaders` (the
     interface: meta and SPIR-V length, by hash and push base), `spirv` (the code), `dxil`, `rectgs`. 932 MB for
@@ -138,7 +139,7 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
 - **A struct copied whole carries its padding.** victory-gpu wrote `D3D12_BLEND_DESC` and `D3D12_DEPTH_STENCIL_DESC`
   as raw bytes, stack leftovers in the padding included (reading them is undefined behaviour in Rust as well), and
   the store named states by those bytes. The run logs showed the start read growing from 0.23 s (2026-12-02) to
-  3.3 s (2026-12-14) and nobody looked: a count that should settle (here `states`) and grows with every run is a
+  3.3 s (2026-12-14) and nobody looked: a count that should settle (here `states`) and keeps growing is a
   bug. What is hashed or compared as bytes is written field by field (`host.rs` `put_blend`, `put_depth`; `Packed`
   marks the types that may be copied whole).
 - **A finite read loop can finish before any writer commits.** On WSL2, the concurrent-writer test

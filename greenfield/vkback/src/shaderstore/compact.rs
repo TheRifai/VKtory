@@ -1,7 +1,7 @@
 //! `vk-store compact`: the source database without the rows that say the same thing again.
 //!
 //! Older builds name a state by its blob as it comes, with what the title's stack left in the structs' padding
-//! (`frame::gfx::clear_padding`): the same state gets a new row at each run, and a drawn pipeline a new line for each
+//! (`frame::gfx::clear_padding`): the same state gets a row for each padding it came with, and a drawn pipeline a new line for each
 //! name its state had when it was recorded. Measured: docs/learnings/shader-db.md.
 use super::{Entry, Recorded, clean_state, hash16, hex, recorded};
 use crate::fx::FxSet;
