@@ -51,7 +51,9 @@ pub enum Kind {
     /// A command signature: stride, argument types, root signature object.
     Signature { stride: u32, args: Vec<u32>, root: u64 },
     Root { nodes: u32, blob_len: usize },
-    DescriptorHeap { kind: u32, count: u32, flags: u32, start: Option<u64> },
+    /// `synced`: victory-gpu finds every write of the title's to this heap and sends the slot with the next Execute
+    /// (its heap sync: a shader-visible heap placed in title memory, with a write watch).
+    DescriptorHeap { kind: u32, count: u32, flags: u32, start: Option<u64>, synced: bool },
     Heap { size: u64 },
     Resource(ResourceInfo),
     PagePool { address: u64, pages: u32 },
@@ -87,7 +89,8 @@ pub struct Object {
     pub gone: Option<u64>,
     /// Created after the window's START event.
     pub in_window: bool,
-    /// Addresses the creation handed out (title allocator / arena).
+    /// Addresses the creation handed out (title allocator / arena). Of a descriptor heap placed in title memory: its
+    /// start, if the heap sync covers it ([`Kind::DescriptorHeap`]).
     pub addresses: Vec<u64>,
 }
 
@@ -213,7 +216,8 @@ impl ObjectTable {
             Create::DescriptorHeap { desc } => {
                 let d = desc.unwrap_or(&[]);
                 let (kind, count) = (crate::rd::u32_at(d, 0), crate::rd::u32_at(d, 4));
-                Kind::DescriptorHeap { kind, count, flags: crate::rd::u32_at(d, 8), start: placed_heap_start(d) }
+                let start = placed_heap_start(d);
+                Kind::DescriptorHeap { kind, count, flags: crate::rd::u32_at(d, 8), start, synced: start.is_some() && addr0 == start }
             }
             Create::Heap { desc } => Kind::Heap { size: crate::rd::u64_at(desc.unwrap_or(&[]), 0) },
             Create::Committed { desc, .. } | Create::Committed3 { desc, .. } => resource(c.entry, *desc, addr0, None),
@@ -303,7 +307,7 @@ pub fn placed_heap_start(d: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod heap_tests {
-    use super::placed_heap_start;
+    use super::*;
 
     fn desc(kind: u32, count: u32, address: u64, size: u64) -> Vec<u8> {
         let mut d = Vec::new();
@@ -324,5 +328,21 @@ mod heap_tests {
         assert_eq!(placed_heap_start(&desc(0, 64, 0, 64 * 32)), None);
         assert_eq!(placed_heap_start(&desc(0, 64, 0x1000, 64 * 32)[..16]), None);
         assert_eq!(placed_heap_start(&desc(9, 64, 0x1000, 64 * 32)), None);
+    }
+
+    /// victory-gpu notes a placed heap's address only where its sync covers the heap; a heap of victory-gpu's own
+    /// memory always has its address noted.
+    #[test]
+    fn synced_only_when_a_placed_heap_notes_its_address() {
+        let synced = |d: &[u8], addresses: Vec<u64>| {
+            let mut t = ObjectTable::default();
+            t.create(1, &CreateRec { entry: Entry::CreateDescriptorHeap, this: 1, made: 2, addresses, create: Create::DescriptorHeap { desc: Some(d) }, leftover: 0 });
+            let Some(Kind::DescriptorHeap { synced, .. }) = t.get(2, 1).map(|o| &o.kind) else { panic!("no heap") };
+            *synced
+        };
+        let (placed, own) = (desc(0, 64, 0x1000, 64 * 32), desc(0, 64, 0x1000, 7));
+        assert!(synced(&placed, vec![0x1000]));
+        assert!(!synced(&placed, vec![]));
+        assert!(!synced(&own, vec![0x5000]));
     }
 }

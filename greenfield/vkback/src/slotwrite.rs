@@ -81,28 +81,6 @@ impl Exit {
 }
 
 impl VulkanBackend {
-    pub(crate) fn rebuild_view_heaps(&mut self) {
-        self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
-        self.view_heaps.sort_unstable_by_key(|&(s, e)| std::cmp::Reverse(e - s));
-        self.primary_view_heap = self.view_heaps.first().copied().unwrap_or((0, 0));
-        let (s, e) = self.primary_view_heap;
-        self.view_addr.set_primary(s, e);
-    }
-
-    #[inline]
-    pub(crate) fn primary_view_heap(&self) -> (u64, u64) {
-        self.primary_view_heap
-    }
-
-    #[inline]
-    pub(crate) fn slot_index(&self, addr: u64) -> Option<u32> {
-        let (s, e) = self.primary_view_heap;
-        if addr >= s && addr < e {
-            return Some(((addr - s) >> 5) as u32);
-        }
-        self.view_heaps.get(1..)?.iter().find(|&&(s, e)| addr >= s && addr < e).map(|&(s, _)| ((addr - s) >> 5) as u32)
-    }
-
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
     #[inline]
     pub fn slot_read_at(&mut self, addr: u64) {

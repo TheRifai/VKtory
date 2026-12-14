@@ -616,6 +616,12 @@ pub(crate) extern "system" fn create_heap(
             tracing::warn!(start = format_args!("{start:#x}"), size, hit, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
         }
     }
+    // A placed heap's address is noted only where the sync finds every write of the title's: vkback then takes the words
+    // an Execute brings for a slot as title memory at that Execute (frame `Kind::DescriptorHeap::synced`).
+    #[cfg(windows)]
+    if heap.sent.is_some() && heap.written.is_some() && sync::sync_on() {
+        crate::record::noted(start);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

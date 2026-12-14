@@ -59,6 +59,7 @@ mod rtsize;
 mod bufview;
 mod descjob;
 mod slotwrite;
+mod viewheaps;
 mod skiplist;
 mod pixprobe;
 mod imgview;
@@ -101,6 +102,7 @@ use frame::d3d::{ResourceDesc, TexLoc};
 use frame::hostbin::{self, HostIndex};
 use frame::indirect::IndirectKind;
 use frame::objects::{Kind, Object, PipelineInfo};
+use viewheaps::Heap;
 use frame::views::{ResolvedRef, ViewRef};
 use shader::{Tools, Translated};
 use fx::{FxNew, HashMap, HashSet};
@@ -236,12 +238,6 @@ struct PendingWrite {
     len: u8,
 }
 
-struct Heap {
-    kind: u32,
-    start: u64,
-    count: u32,
-}
-
 #[derive(Debug)] enum DrawCall {
     Draw { vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32 },
     Indexed { index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, start_instance: u32 },
@@ -328,6 +324,8 @@ pub struct VulkanBackend {
     /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
     pub(crate) view_heaps: Vec<(u64, u64)>,
     pub(crate) primary_view_heap: (u64, u64),
+    /// The primary heap's `Heap::made`, if the heap sync covers it (`viewheaps.rs`).
+    pub(crate) primary_synced: Option<u64>,
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
@@ -764,6 +762,7 @@ impl VulkanBackend {
                 heaps: HashMap::new(),
                 view_heaps: Vec::new(),
                 primary_view_heap: (0, 0),
+                primary_synced: None,
                 tm,
                 tex: None,
                 placed_ids: HashMap::new(),
@@ -3155,30 +3154,7 @@ impl Backend for VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let mut body = || {
         match &obj.kind {
-            Kind::DescriptorHeap { kind, count, start, flags } => {
-                // Only shader-visible heaps own slots of the descriptor buffers (all of them share
-                // its index space). A CPU-only heap's slots, written there, landed on the bound
-                // heap's slots of the same index: heapsync/hs3-hs4, once every heap was made at its
-                // creation (dozens of the title's staging heaps), culled the world's near geometry.
-                if flags & 1 == 0 {
-                    return;
-                }
-                // Placed in title memory (`start`, only when victory-gpu's test says so:
-                // `objects::placed_heap_start`), else victory-gpu's own memory, whose address it
-                // notes with the creation.
-                if let Some(s) = start.or(obj.addresses.first().copied()) {
-                    // A live heap whose range the new one overlaps (rule 32: two live heaps never
-                    // share memory; a released one is gone from `heaps`, `destroy_object`).
-                    let bytes = |k: u32, n: u32| u64::from(n) * if k == 0 { 32 } else { 16 };
-                    let end = s + bytes(*kind, *count);
-                    if let Some(o) = self.heaps.values().find(|h| h.start < end && s < h.start + bytes(h.kind, h.count)) {
-                        let ex = format!("new kind {kind} {s:#x}+{:#x}, live kind {} {:#x}+{:#x}", end - s, o.kind, o.start, bytes(o.kind, o.count));
-                        self.note("shader-visible descriptor heap made over a live one", || ex);
-                    }
-                    self.heaps.insert(obj.id, Heap { kind: *kind, start: s, count: *count });
-                    self.rebuild_view_heaps();
-                }
-            }
+            Kind::DescriptorHeap { .. } => self.heap_made(obj),
             Kind::Signature { args, .. } => {
                 if let Some(t) = args.first() {
                     self.signatures.insert(obj.id, IndirectKind::from_type(*t));

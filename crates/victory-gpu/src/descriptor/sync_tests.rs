@@ -6,7 +6,7 @@
 
 use super::{Heap, VIEW_TAG, copy_simple, create_heap, create_placed_srv};
 use crate::object::{S_OK, This, guid};
-use crate::record::{CALL, Entry, SLOTS};
+use crate::record::{CALL, CREATE, Entry, SLOTS};
 use crate::vklive::tap::Tap;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -166,13 +166,14 @@ impl Title {
         let desc = [0, COUNT, 1, 0, start as u32, (start >> 32) as u32, size as u32, 0];
         let iid = guid(0x8efb_471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51]);
         let mut out = std::ptr::null();
+        let tap = Tap::new();
         assert_eq!(create_heap(std::ptr::null(), desc.as_ptr().cast(), &iid, &mut out), S_OK);
         // SAFETY: just made, released when the title ends.
         let made = unsafe { &*out.cast::<Heap>() };
         assert_eq!(made.start, start);
         assert!(made.written.is_some(), "the heap's memory is watched");
         let views = (0..16u64).map(Title::view).collect();
-        let title = Title { _alone: alone, tap: Tap::new(), heap: out.cast(), start, views, held: RefCell::default() };
+        let title = Title { _alone: alone, tap, heap: out.cast(), start, views, held: RefCell::default() };
         execute(1);
         title
     }
@@ -243,6 +244,20 @@ impl Drop for Title {
 
 fn words(r: Record) -> [u32; 3] {
     [r[0] as u32, (r[0] >> 32) as u32, r[1] as u32]
+}
+
+/// The creation of a heap the sync covers names the heap's address: vkback holds an Execute's words for title memory
+/// only then (frame `Kind::DescriptorHeap::synced`).
+#[test]
+fn a_synced_heap_says_so_in_its_creation() {
+    let t = Title::new();
+    let made = (t.heap as u64).to_le_bytes();
+    let events = t.tap.events();
+    // Entry, device, the object made, the number of addresses, the addresses.
+    let of_it: Vec<_> = events.iter().filter(|(kind, _, p)| *kind == CREATE && p[10..18] == made).collect();
+    let [(_, _, p)] = of_it[..] else { panic!("{} creations of the heap", of_it.len()) };
+    assert_eq!(p[18..22], 1u32.to_le_bytes());
+    assert_eq!(p[22..30], t.start.to_le_bytes());
 }
 
 #[test]

@@ -26,7 +26,7 @@ pub(crate) fn setup() -> Live {
     let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
     let be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem))).expect("backend");
     let mut live = Live::new(be, Box::new(|_| {}));
-    live.be.heaps.insert(1, crate::Heap { kind: 0, start: HEAP, count: 1024 });
+    live.be.heaps.insert(1, crate::Heap { kind: 0, start: HEAP, count: 1024, made: 0, synced: true });
     live.be.rebuild_view_heaps();
     live
 }

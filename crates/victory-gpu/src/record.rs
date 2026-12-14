@@ -504,7 +504,8 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
-/// Recording: notes an address handed out for the current creation.
+/// Recording: notes an address for the current creation: one handed out, or the start of a descriptor heap placed in
+/// title memory that the heap sync covers (`descriptor::create_heap`).
 pub(crate) fn noted(at: u64) {
     ADDRESSES.with(|a| a.borrow_mut().push_back(at));
 }
