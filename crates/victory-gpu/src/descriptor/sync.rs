@@ -1,7 +1,6 @@
 //! Heap sync: the records the title copies into its shader-visible heaps as bytes (no
 //! descriptor method sees those copies), found through the heaps' write watch and sent to the
-//! heap's sink (the host heap on the D3D12 path, `sent::SentSlots` standalone) before a
-//! submission goes to the queue. Split from descriptor.rs; the module is Windows only.
+//! renderer (`sent::SentSlots`) before a submission goes to the queue. Split from descriptor.rs; the module is Windows only.
 
 use super::*;
 
@@ -11,38 +10,10 @@ fn sync_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
 }
 
-/// Where [`sync_heaps`] sends what it finds of a heap: vkback, through the heap's
-/// [`sent::SentSlots`].
-#[derive(Clone, Copy)]
-struct Sink<'a>(&'a sent::SentSlots);
-
-impl<'a> Sink<'a> {
-    fn of(heap: &'a Heap) -> Option<Self> {
-        heap.sent.as_ref().map(Sink)
-    }
-
-    fn count(self) -> u32 {
-        self.0.count()
-    }
-
-    fn copied_begin(self, step: usize) -> super::copied::Copied<'a> {
-        self.0.copied_begin(step)
-    }
-
-    fn first_look(self) -> bool {
-        self.0.first_look()
-    }
-
-    /// Batch-sends changed slots at `indices` (`start + index * step`) to vkback.
-    fn send_batch(self, indices: &[u32], start: u64, step: u64, out: &mut Vec<crate::record::Loose>) {
-        self.0.send_batch(indices, start, step, out);
-    }
-}
-
-// A record that straddles the ends of a range of pages read is left to the range that holds its
-// first byte (`sync_heaps`), so one across a watch page end would be missed when only its second
-// page was written. A page holds whole view and sampler records (our own constants, checked
-// here); the heap's start on a record is the title's data (checked in `create_heap`).
+// Only records that lie whole in a range of pages are looked at (`sync_heaps`), so one across the
+// end of a range would be missed. None is: a page holds whole view and sampler records (our own
+// constants, checked here), and the heap's start on a record is the title's data (checked in
+// `create_heap`).
 const _: () = {
     let page = crate::watch::PAGE as u64;
     let (views, samplers) = (INCREMENTS[VIEWS_KIND as usize] as u64, INCREMENTS[SAMPLERS as usize] as u64);
@@ -69,53 +40,55 @@ pub(crate) fn sync_heaps() {
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut job_ns = [0u64; 3];
-    let mut short = 0u64;
+    let mut short = [0u64; 2];
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(sink), Some(written), Some(step)) = (Sink::of(heap), &heap.written, increment(heap.desc.kind)) else {
+        let (Some(sent), Some(written), Some(step)) = (&heap.sent, &heap.written, increment(heap.desc.kind)) else {
             continue;
         };
         let step = u64::from(step);
-        // Capped host heaps have no counterparts for the title slots reserved
-        // for per-draw tables; raw writes there must not be mirrored.
-        let mirrored_count = heap.desc.count.min(sink.count());
+        let mirrored_count = heap.desc.count.min(sent.count());
         let pages_a_job = sync_jobs();
+        // Held from here until what was found is with the waiting slots: another submission that
+        // finds these writes taken waits here, and does not go out without them.
+        let (copied, mut ranges) = sent.copied_begin(step as usize);
         // Ranges of the heap to look at.
-        let mut parts: Vec<(usize, usize)> = Vec::new();
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: asking");
         let taken = written.take(start as usize, end as usize);
         phase.end();
         spent[0] += since(began);
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+        // All of the heap: in its first round (`SentSlots::first_look`), and when the question
+        // what was written got no answer, which is not "nothing".
+        if sent.first_look() || taken.is_none() {
+            if taken.is_none() {
+                let n = NO_ANSWER.fetch_add(1, Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::error!(
+                        "ERROR rule32 no answer to what the title wrote into its descriptor heap at {start:#x}; all of it is read \
+                         [at {}:{}, hit {n}]",
+                        file!(), line!()
+                    );
+                }
             }
+            ranges = vec![(start as usize, end as usize)];
+        } else {
+            ranges.extend(taken.unwrap_or_default());
         }
-        // Standalone, a heap's first round: all of it (`SentSlots::first_look`), in place of what
-        // was taken above (the parts must not overlap).
-        if sink.first_look() {
-            parts.clear();
-            let mut page = start as usize;
-            while page < end as usize {
-                let next = (page & !(crate::watch::PAGE - 1)) + crate::watch::PAGE;
-                parts.push((page, next.min(end as usize)));
-                page = next;
-            }
-        }
+        let parts = page_parts(ranges);
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
-        let copied = sink.copied_begin(step as usize);
+        // What a call sent since the last round, before the pages (a slot may be in both).
+        let mut marked = SyncPart::default();
+        // SAFETY: the pages are looked at after this, and no other sync has `copied`.
+        unsafe { sent.send_again(&copied, start, step, &mut marked.finds) };
         // A changed page's records are read where they are, each once, and compared
         // with the ones last seen as they are read, 32 bytes at a time (records of
-        // another size, or without `safecopy`: into a copy of the page first, then
-        // compared).
+        // another size, or without `safecopy`: into a copy first, then compared).
         //
         // The copy and the compare were each a pass over all of the page: 7.4 and
         // 5.3 ms a frame of the six threads for 35 MB (run heapsync-ab1, in the
@@ -125,98 +98,54 @@ pub(crate) fn sync_heaps() {
         // (8822ed4f): the pass 12.7 ms a frame against 15.7-16.2, the copy and
         // compare 7.4 ms of its threads against 13.3, the submitting thread's wait
         // for it 2.0 ms against 2.2-2.6; the picture the same.
-        let in_place = step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
         crate::spread::each_view(found.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
+                // The records that lie whole in the range: all of them (see the check above).
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
-                if in_place {
-                    // Read where they are, each record once, and compared
-                    // as it is read (`host::Copied::changes_in_place`).
-                    let at = std::time::Instant::now();
-                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                    changed.clear();
-                    // SAFETY: as below; title memory is read by a copy that
-                    // fails where a page is not there.
-                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.ns[1] += since(at);
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    out.looked += count;
-                    out.short += u64::from(!whole);
-                    // What was read of the changed records is in the records
-                    // last seen now.
-                    // SAFETY: this part's records alone, which nothing else
-                    // writes meanwhile.
-                    unsafe { copied.seen(first as u32, count as usize) };
-                } else {
-                    // The page's records are read through the kernel, into a
-                    // copy: a page the title unmaps meanwhile fails the read
-                    // where 2,048 reads in place would fault.
-                    let at = std::time::Instant::now();
-                    page_bytes.resize(to - from, 0);
-                    if !crate::safecopy::read_into(from as *const u8, &mut page_bytes) {
-                        continue;
-                    }
-                    out.ns[0] += since(at);
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                        continue;
-                    };
-                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                    out.looked += count;
-                    // Only the records that are not the ones last seen
-                    // there (`host::Copied::changes`).
-                    changed.clear();
-                    let at = std::time::Instant::now();
-                    // SAFETY: the parts are ranges of the heap apart from one
-                    // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    out.ns[1] += since(at);
-                }
-                let at = std::time::Instant::now();
-                if !changed.is_empty() {
-                    out.mirrored += changed.len() as u64;
-                    sink.send_batch(&changed, start, step, &mut out.loose);
-                }
-                out.ns[2] += since(at);
+                let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                out.pages += 1;
+                out.views += u64::from(crate::watch::guarded(from, to));
+                out.bytes += (to - from) as u64;
+                out.looked += count;
+                // SAFETY: the parts are ranges of the heap apart from one another, and only
+                // records that lie whole in one are its.
+                unsafe { sent.look(&copied, first as u32, count as u32, start, step, &mut out.finds) };
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
-        drop(copied);
-        let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len());
-        for part in found {
-            let part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len() + 1);
+        let mut unread = Vec::new();
+        for part in std::iter::once(marked).chain(found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner()))) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
-            short += part.short;
-            mirrored += part.mirrored;
-            if !part.loose.is_empty() {
-                loose_batches.push(part.loose);
-            }
-            for (ns, n) in job_ns.iter_mut().zip(part.ns) {
+            short[0] += part.finds.unread.len() as u64;
+            short[1] += part.finds.kept;
+            mirrored += part.finds.found;
+            unread.extend(part.finds.unread);
+            for (ns, n) in job_ns.iter_mut().zip(part.finds.ns) {
                 *ns += n;
+            }
+            if !part.finds.loose.is_empty() {
+                loose_batches.push(part.finds.loose);
             }
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
+        #[cfg(test)]
+        if !loose_batches.is_empty() {
+            super::sync_tests::pause::here(super::sync_tests::pause::LOOKED);
+        }
         crate::record::extend_loose(&loose_batches);
+        copied.leave_unread(unread);
         phase.end();
         spent[2] += since(began);
     }
@@ -233,12 +162,18 @@ pub(crate) fn sync_heaps() {
     for (count, n) in SYNC_JOBS_NS.iter().zip(job_ns) {
         count.fetch_add(n, Relaxed);
     }
-    SYNC_SHORT.fetch_add(short, Relaxed);
+    for (all, n) in SYNC_SHORT.iter().zip(short) {
+        all.fetch_add(n, Relaxed);
+    }
 }
 
-/// Pages [`sync_heaps`] read in place of which a part could not be read,
-/// since the last frame line.
-static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the last frame line, over all rounds: pages (4 KiB) [`sync_heaps`]
+/// could not read, and slots marked to be sent again that it could not read.
+/// The next round looks at them again, at the cost of a fault each.
+static SYNC_SHORT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How often [`sync_heaps`] got no answer to what was written.
+pub(super) static NO_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of [`sync_heaps`]'s page jobs since the last frame line, on all threads:
 /// nanoseconds reading pages, comparing them with what was last seen, and
@@ -267,12 +202,29 @@ struct SyncPart {
     views: u64,
     bytes: u64,
     looked: u64,
-    mirrored: u64,
-    loose: Vec<crate::record::Loose>,
-    /// Nanoseconds reading, comparing, batch-sending ([`SYNC_JOBS_NS`]).
-    ns: [u64; 3],
-    /// Pages read in place not all there ([`SYNC_SHORT`]).
-    short: u64,
+    finds: sent::Looked,
+}
+
+/// `ranges` cut at the watch pages' ends, in order, none of it twice: what two threads are given
+/// is apart.
+fn page_parts(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for (from, end) in ranges {
+        let mut page = from & !(crate::watch::PAGE - 1);
+        while page < end {
+            parts.push((page.max(from), (page + crate::watch::PAGE).min(end)));
+            page += crate::watch::PAGE;
+        }
+    }
+    parts.sort_unstable();
+    let mut apart: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match apart.last_mut() {
+            Some(last) if part.0 < last.1 => last.1 = last.1.max(part.1),
+            _ => apart.push(part),
+        }
+    }
+    apart
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -289,25 +241,27 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
-/// Nothing while no heap page changed.
+/// Nothing while no heap page changed and all could be read.
 pub(crate) fn sync_line(frames: f64) {
     #[cfg(windows)]
     sent::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
-    let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let short = [0, 1].map(|i| SYNC_SHORT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if short != [0, 0] {
+        tracing::info!("the heaps' records that could not be read, looked at again next round, a fault each (per frame): {:.1} pages of 4 KiB, {:.1} slots a call sent", short[0] as f64 / frames, short[1] as f64 / frames);
+    }
     if pages == 0 {
         return;
     }
     tracing::info!(
         "the heaps' records' jobs per frame (VICTORY_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
-         {:.2} comparing (in place: reading too), {:.2} sorting out; {} pages read in place not all there",
+         {:.2} comparing (in place: reading too), {:.2} sorting out",
         u8::from(sync_jobs() == SYNC_PAGES_FINE),
         jobs[0],
         jobs[1],
-        jobs[2],
-        short
+        jobs[2]
     );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
@@ -325,7 +279,7 @@ pub(crate) fn sync_line(frames: f64) {
     );
 }
 
-/// Title descriptor slots in a changed byte range that have host counterparts.
+/// Title descriptor slots in a changed byte range, of those that are sent.
 /// `range_end` is exclusive.
 pub(super) fn changed_slots(
     range_from: usize,

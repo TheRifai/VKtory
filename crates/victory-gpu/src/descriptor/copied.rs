@@ -3,41 +3,105 @@
 
 use std::sync::Mutex;
 
+/// The records of a heap as they were last seen, and what of it is still to be looked at.
+#[derive(Default)]
+pub(crate) struct Seen {
+    records: Vec<u8>,
+    /// Ranges of title memory whose writes were taken but which could not be read then.
+    unread: Vec<(usize, usize)>,
+}
+
 /// The records last seen of a heap, held ([`super::sent::SentSlots::copied_begin`]).
 pub(crate) struct Copied<'a> {
     at: *mut u8,
     len: usize,
     step: usize,
-    _held: std::sync::MutexGuard<'a, Vec<u8>>,
+    held: std::sync::MutexGuard<'a, Seen>,
 }
 
-// SAFETY: the bytes are reached through `changes` alone, whose callers take
-// parts apart from one another; the guard stays with the thread that has it.
+/// Room for [`Copied::read`], one for each thread that reads.
+#[derive(Default)]
+pub(crate) struct Room {
+    bytes: Vec<u8>,
+    bits: Vec<u64>,
+    /// Nanoseconds spent copying records out before they were compared, since it was last asked.
+    pub(crate) copying: u64,
+}
+
+// SAFETY: the bytes are reached through the unsafe methods alone, whose callers take slots apart
+// from one another; the guard is touched only by `leave_unread`, which takes the whole of this and
+// so stays with the thread that has it.
 unsafe impl Sync for Copied<'_> {}
 
 impl<'a> Copied<'a> {
-    /// The records last seen of `count` slots of `step` bytes each, kept in `records`
-    /// (made on first use), held until dropped.
-    pub(crate) fn of(records: &'a Mutex<Vec<u8>>, count: u32, step: usize) -> Self {
-        let mut copied = records.lock().unwrap_or_else(|e| e.into_inner());
-        if copied.is_empty() {
+    /// The records last seen of `count` slots of `step` bytes each, kept in `seen`
+    /// (made on first use), held until dropped; and the ranges the rounds before left over
+    /// ([`Copied::leave_unread`]), for this one to look at.
+    pub(crate) fn of(seen: &'a Mutex<Seen>, count: u32, step: usize) -> (Self, Vec<(usize, usize)>) {
+        let mut held = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if held.records.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
-            copied.resize(count as usize * step, 0);
+            held.records.resize(count as usize * step, 0);
         }
-        let (at, len) = (copied.as_mut_ptr(), copied.len());
-        Copied { at, len, step, _held: copied }
+        let unread = std::mem::take(&mut held.unread);
+        // Last: while `at` is in use nothing may borrow what the guard holds.
+        let (at, len) = (held.records.as_mut_ptr(), held.records.len());
+        (Copied { at, len, step, held }, unread)
+    }
+
+    /// Done with the records. Ranges whose writes were taken and which could not be read: the next
+    /// round looks at them.
+    pub(crate) fn leave_unread(mut self, ranges: Vec<(usize, usize)>) {
+        self.held.unread = ranges;
+    }
+
+    /// Reads the `count` records of title memory at `title` (slot `first` on), each once. Those
+    /// that are not the ones last seen go into `changed`, and what was read of them is what was
+    /// last seen from here on. False when a page of them could not be read: then those before it
+    /// may be done, the others stay as last seen.
+    ///
+    /// # Safety
+    /// No other call beside this one has any of these slots. `title` is title memory (read by a
+    /// copy that fails where a page is not there).
+    pub(crate) unsafe fn read(&self, first: u32, title: usize, count: usize, room: &mut Room, changed: &mut Vec<u32>) -> bool {
+        if self.step == 32 && crate::safecopy::on() {
+            // Where they are, compared as they are read.
+            // SAFETY: the caller's.
+            return unsafe { self.changes_in_place(first, title as *const u8, count, &mut room.bits, changed) };
+        }
+        // Into a copy first (`safecopy`'s, or the kernel's with `VICTORY_SAFE_COPY=0`): it fails as a
+        // whole where a page is not there.
+        let began = std::time::Instant::now();
+        room.bytes.resize(count * self.step, 0);
+        let whole = crate::safecopy::read_into(title as *const u8, &mut room.bytes);
+        room.copying += began.elapsed().as_nanos() as u64;
+        if !whole {
+            return false;
+        }
+        // SAFETY: the caller's.
+        unsafe { self.changes(first, &room.bytes, changed) };
+        true
+    }
+
+    /// The first three words of slot `index`'s record as last seen: what vkback is told of it.
+    ///
+    /// # Safety
+    /// As [`Copied::read`].
+    pub(crate) unsafe fn words(&self, index: u32) -> [u32; 3] {
+        // SAFETY: the caller's.
+        let record = unsafe { self.seen(index, 1) };
+        std::array::from_fn(|i| record.get(4 * i..4 * i + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap())))
     }
 
     /// The slots of `records` (as the title has them now, from slot `first`
     /// on) that are not the ones last seen, which they are from here on.
-    /// (`records`: as the caller read them, through the kernel, which fails on
-    /// a page the title unmapped meanwhile where a read in place would fault:
-    /// the title unmaps heap pages too.)
+    /// (`records`: as the caller copied them out, by a copy that fails where a
+    /// page is not there: the title unmaps heap pages too.)
     ///
     /// # Safety
     /// No other call beside this one has any of these slots.
-    pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
+    unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
         let at = first as usize * self.step;
         let end = (at + records.len()).min(self.len);
         if at >= end {
@@ -57,7 +121,7 @@ impl<'a> Copied<'a> {
     /// # Safety
     /// As [`Copied::changes`]; `title` is title memory (read by a copy that
     /// fails where a page is not there).
-    pub(crate) unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+    unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
         let at = first as usize * self.step;
         let count = count.min(self.len.saturating_sub(at) / 32);
         if self.step != 32 || count == 0 {
@@ -83,7 +147,7 @@ impl<'a> Copied<'a> {
     /// # Safety
     /// As [`Copied::changes`]: no other call beside this one has any of
     /// these slots.
-    pub(crate) unsafe fn seen(&self, first: u32, count: usize) -> &[u8] {
+    unsafe fn seen(&self, first: u32, count: usize) -> &[u8] {
         let at = (first as usize * self.step).min(self.len);
         let len = (count * self.step).min(self.len - at);
         // SAFETY: within the records held; the caller's slots alone.
