@@ -39,6 +39,26 @@ one that only counts a wait.
 - **Not covered:** a table of size 0 (a crash, not this freeze), and a worker that holds an old table while another
   thread grows it. Whether our layer ever sees a missing key is not known: the count in the log will tell.
 
+## `VICTORY_WEATHER_FIX` (0, 1): the weather schedule that gets stuck
+
+The title looks its weather up in a calendar, at the world clock plus a day offset plus a time offset ("the calendar's
+now"). After a forced weather the calendar takes over again. Four mistakes are in the way, each shown on the title's
+own functions with a calendar of ours:
+
+1. The release (+0x2371b40) puts the end of the last hold on the plain clock's day; the check (+0x23710a0) uses the
+   calendar's now. Day offset above 0: over at once. Below 0: it lasts for days.
+2. The release's two looks and the look "in h hours" (+0x2370e40) leave the time offset out; the normal update
+   (+0x2370f50) puts it in.
+3. The day before day 0 (+0x2370f00) is worked out without a sign: some other day.
+4. "Clear the lasting weather" (+0x3eb8510) returns early when none is forced and leaves the lasting flag
+   (+0xab461c5) of a running change set.
+
+- **Saves:** the fix writes no offset, date or save format. But the title saves the weather and both offsets it has
+  (+0x2880cb0, +0x2880d50), and with the fix these can be others than without. **Back the saves up before the first
+  run with it.**
+- **Two fixes exist for the hold, and they must never be put together.** This one moves the hold's end to the
+  calendar's now; ReVIctory's `weather_fix.rs` takes the offsets out of the check instead.
+- **Not covered** (ReVIctory's is): a script that sets a weather as not lasting, and a weather the calendar lacks.
 
 
 

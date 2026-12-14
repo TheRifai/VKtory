@@ -69,6 +69,7 @@ VICTORY_WARM_SECONDS test
 VICTORY_WARP test
 VICTORY_WATCH test
 VICTORY_WAVE_WHY debug
+VICTORY_WEATHER_FIX ab
 
 # --- greenfield: vkback, vkback-unix, umem
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, victory-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)

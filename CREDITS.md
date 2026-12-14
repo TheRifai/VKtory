@@ -51,6 +51,9 @@ fxceless (BC7 rotation in BCPack).
 - Tint lookup that never stops (`VICTORY_TINT_FIX`, `crates/victory-loader/src/title_fixes/tint.rs`): the place and
   the idea from ReVIctory `tint_lookup.rs` (40a51110, SovietBearz0r), which has it from larp #553, GPL-3.0-or-later.
 
+- Weather schedule (`VICTORY_WEATHER_FIX`, `title_fixes/weather.rs`): adapted from VIctory-xmem `weather.rs`
+  (def1129, Tim-van-Oudheusden), which follows PengVIn #1209 (5f1a28797f); first leads from sov87/larp-weather-fix
+  (4a675df), GPL-3.0-or-later.
 
 
 

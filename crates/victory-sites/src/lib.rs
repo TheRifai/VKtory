@@ -13,6 +13,7 @@ pub use title_fixes::Call;
 
 pub use title_fixes::TintLookup;
 
+pub use title_fixes::WeatherFix;
 
 
 
@@ -31,6 +32,8 @@ pub struct Build {
     /// The tint lookup that never stops (`VICTORY_TINT_FIX`, off by default).
     pub tint_lookup: Option<TintLookup>,
 
+    /// The weather schedule that gets stuck (`VICTORY_WEATHER_FIX`, off by default).
+    pub weather: Option<WeatherFix>,
 
 
 
@@ -161,6 +164,7 @@ mod tests {
     /// Every call the title fixes redirect.
     fn fix_calls(b: &Build) -> Vec<&Call> {
         let mut calls = Vec::new();
+        calls.extend(b.weather.iter().flat_map(|w| w.calls()));
 
 
 

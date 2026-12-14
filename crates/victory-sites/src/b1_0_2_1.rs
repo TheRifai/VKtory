@@ -4,6 +4,7 @@ use crate::{Build, Call, Patch, RangeAllocator, Site};
 
 use crate::TintLookup;
 
+use crate::WeatherFix;
 
 
 
@@ -15,6 +16,7 @@ pub(crate) const BUILD: Build = Build {
 
     tint_lookup: Some(TINT_LOOKUP),
 
+    weather: Some(WEATHER),
 
 
 
@@ -85,6 +87,26 @@ const TINT_LOOKUP: TintLookup = TintLookup {
     ],
 };
 
+/// The weather schedule. Found by Tim-van-Oudheusden (VIctory-xmem `weather.rs`, def1129, after PengVIn
+/// #1209; first leads sov87/larp-weather-fix 4a675df), GPL-3.0. Every call, its arguments and the
+/// variables checked in the executable on 2026-12-14 (docs/learnings/title-bug-fixes.md).
+const WEATHER: WeatherFix = WeatherFix {
+    release_look: Call { what: "weather: the release adds the time offset to its look", rva: 0x2371c86, bytes: [0xe8, 0x25, 0xb3, 0xe3, 0x02], target: 0x51acfb0 },
+    release_second_look: Call { what: "weather: the same for its second look", rva: 0x2371ceb, bytes: [0xe8, 0xc0, 0xb2, 0xe3, 0x02], target: 0x51acfb0 },
+    look_ahead: Call { what: "weather: a look ahead adds the time offset", rva: 0x2370e5a, bytes: [0xe8, 0x21, 0x04, 0x21, 0xff], target: 0x1581280 },
+    hold_date: Call { what: "weather: the hold's end is on the calendar's day", rva: 0x2371df3, bytes: [0xe8, 0xa8, 0x18, 0xca, 0x00], target: 0x30136a0 },
+    hold_compare: Call { what: "weather: the hold's end is measured from the calendar's clock", rva: 0x2371e02, bytes: [0xe8, 0x49, 0xb1, 0xe3, 0x02], target: 0x51acf50 },
+    day_before: Call { what: "weather: the day before day 0 is the last one", rva: 0x15813ee, bytes: [0xe8, 0x0d, 0xfb, 0xde, 0x00], target: 0x2370f00 },
+    clear_lasting: Call { what: "weather: clearing also clears the lasting flag", rva: 0x3e8348a, bytes: [0xe8, 0x81, 0x50, 0x03, 0x00], target: 0x3eb8510 },
+    add_days: 0x51ad0a0,
+    set_date: 0x51acd40,
+    clock: 0xab5cdc0,
+    day_offset: 0xab46140,
+    time_offset: 0xab46144,
+    forced: 0xab461cc,
+    lasting: 0xab461c5,
+    calendar_rules: 0xab46538,
+};
 
 
 

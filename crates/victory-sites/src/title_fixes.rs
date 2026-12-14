@@ -36,5 +36,48 @@ pub struct TintLookup {
     pub exit_bytes: [u8; 17],
 }
 
+/// The weather schedule (victory-loader `title_fixes/weather.rs`).
+#[derive(Debug)]
+pub struct WeatherFix {
+    /// The release of a forced weather: "add seconds" before its first and its second look.
+    pub release_look: Call,
+    pub release_second_look: Call,
+    /// The look "in h hours".
+    pub look_ahead: Call,
+    /// The end of the last hold: "today at", then "how far is that from the clock".
+    pub hold_date: Call,
+    pub hold_compare: Call,
+    /// "The day before" in a look.
+    pub day_before: Call,
+    /// "Clear the lasting weather" in the script command.
+    pub clear_lasting: Call,
+    /// Adds days (edx) to a date (rcx).
+    pub add_days: usize,
+    /// Sets a date (rcx) to a day, month and year (edx, r8d, r9d).
+    pub set_date: usize,
+    /// The world clock (32 bytes), the calendar's offsets (days, `i32`; part of a day, `f32`).
+    pub clock: usize,
+    pub day_offset: usize,
+    pub time_offset: usize,
+    /// The forced weather (`i32`, below 0 for none) and the flag of one that lasts.
+    pub forced: usize,
+    pub lasting: usize,
+    /// Pointer to the calendar's rules.
+    pub calendar_rules: usize,
+}
+
+impl WeatherFix {
+    pub fn calls(&self) -> [&Call; 7] {
+        [
+            &self.release_look,
+            &self.release_second_look,
+            &self.look_ahead,
+            &self.hold_date,
+            &self.hold_compare,
+            &self.day_before,
+            &self.clear_lasting,
+        ]
+    }
+}
 
 

@@ -28,6 +28,7 @@ mod testimage;
 
 mod tint;
 
+mod weather;
 
 
 
@@ -46,6 +47,8 @@ pub(crate) unsafe fn start(base: usize, hash: &blake3::Hash) {
     // SAFETY: from this function's contract; the places are this build's.
     counts.extend(unsafe { tint::start(base, build.and_then(|b| b.tint_lookup.as_ref())) });
 
+    // SAFETY: from this function's contract; the places are this build's.
+    counts.extend(unsafe { weather::start(base, build.and_then(|b| b.weather.as_ref())) });
 
 
 
