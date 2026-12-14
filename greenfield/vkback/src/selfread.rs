@@ -150,7 +150,8 @@ mod tests {
     #[ignore = "needs the GPU (umem device)"]
     fn gpu_only_wait_value_is_read_through_umem() {
         let cfg = umem::Config { chunk_size: 16 << 20, ..Default::default() };
-        let mem = std::sync::Arc::new(umem::Memory::new(cfg).expect("umem"));
+        // The reader asks the process's one umem: use it, whoever made it.
+        let mem = super::UMEM.get_or_init(|| std::sync::Arc::new(umem::Memory::new(cfg).expect("umem"))).clone();
         let w = umem::reserve(Some(0x1a00_0000_0000), 256 << 20).expect("reserve");
         let pool = mem.create_pool(umem::Kind::GttCached, 64 << 20, 4 << 20).unwrap();
         let (cpu, gpu) = (w, w + (128 << 20));
@@ -158,7 +159,6 @@ mod tests {
         mem.pool_view_gpu_only(pool, 0, 64 << 10, gpu, None).unwrap();
         // The value as the GPU (or another view) left it in the page.
         unsafe { ((cpu + 256) as *mut u64).write_volatile(0x0123_4567_89ab_cdef) };
-        let _ = super::UMEM.set(mem.clone());
         let mut raw = [0u8; 8];
         assert!(peek_small((gpu + 256) as u64, &mut raw), "a GPU-only wait value must be readable");
         assert_eq!(u64::from_le_bytes(raw), 0x0123_4567_89ab_cdef);
