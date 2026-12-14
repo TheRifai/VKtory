@@ -597,16 +597,14 @@ fn a_superseded_slot_the_title_emptied_stays_empty() {
     assert_eq!((t.image(5), t.image(6)), (0, shown));
 }
 
-/// The title emptied A's slot and put A back: null until a list uses it, made at that use.
+/// The title emptied A's slot and put A back: a new write, made with the Execute that brings it (issue #128).
 #[test]
 #[ignore = "needs the GPU"]
-fn a_superseded_slot_emptied_and_filled_again_is_made_at_its_first_use() {
+fn a_superseded_slot_emptied_and_filled_again_is_a_new_write() {
     let (mut t, a, _) = superseded();
     t.execute(&[(5, EMPTY)], &[]);
-    t.execute(&[(5, a)], &[]);
     assert_eq!(t.image(5), 0);
-    let list = t.list(&[(5, a)]);
-    t.execute(&[], &[&list]);
+    t.execute(&[(5, a)], &[]);
     t.execute(&[], &[]);
     assert_ne!(t.image(5), 0);
 }

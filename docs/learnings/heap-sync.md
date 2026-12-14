@@ -64,6 +64,8 @@
 - **Not an Execute's words**, so a list's record is written over them: what `retry_slot_reads` reads (title memory at the
   replay), words a list brought, a slot the backend took out of the cache, and words that resolve to nothing because
   of the view table (a stale generation, past the table, a bad shape).
+- **Such words make the slot null** (2026-12-14). Past the table and a bad shape used to leave the old view on, with no
+  words in live's cache, which reads as "null already": the title's next zeros were a hit and the old view stayed.
 - **Two view heaps, one released again:** the marks go (the heap the rule holds for is another), the words stay in the
   cache. A slot the other heap wrote meanwhile shows that write until the title writes the slot with other words. So it
   was before the rule too.

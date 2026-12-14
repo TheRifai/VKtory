@@ -160,10 +160,10 @@ impl VulkanBackend {
         let ResolvedRef::View(view) = resolved else {
             self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
-            // held before.
-            if matches!(resolved, ResolvedRef::NotAView(_) | ResolvedRef::Stale)
-                && let Some(index) = known_index.or_else(|| self.slot_index(addr))
-            {
+            // held before. Words the view table does not have are no view either: an entry's event
+            // comes before any use of its words. And live's cache has no words for them, which says
+            // that the slot is null: shown on, the old view stayed when the title emptied the slot.
+            if let Some(index) = known_index.or_else(|| self.slot_index(addr)) {
                 // What a view write resets first (below), so the slot is null in every part:
                 // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
                 // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
