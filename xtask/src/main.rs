@@ -1,5 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+#[cfg(test)]
+mod lints;
 mod policy;
 
 use std::path::{Path, PathBuf};

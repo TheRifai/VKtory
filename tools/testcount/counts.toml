@@ -14,7 +14,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p victor
 "victory_formats src/lib.rs" = 49
 "victory_shader src/lib.rs" = 242
 "victory_sites src/lib.rs" = 6
-"xtask src/main.rs" = 6
+"xtask src/main.rs" = 8
 
 # victory-gpu's native lib tests: a cfg(windows) item left on shared code broke their build unseen (c3fe670).
 [gpu-lib]
@@ -38,9 +38,9 @@ CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER = "{root}/tools/proton-run.sh"
 dir = "greenfield"
 cmd = "cargo test -p umem -p frame -p vkback --lib --locked"
 [greenfield.floor]
-"frame src/lib.rs" = 18
+"frame src/lib.rs" = 20
 "umem src/lib.rs" = 22
-"vkback src/lib.rs" = 184
+"vkback src/lib.rs" = 248
 
 [policy]
 dir = "greenfield"
