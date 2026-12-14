@@ -61,12 +61,21 @@ type Record = [u64; 4];
 /// One test at a time: an Execute syncs every heap there is and takes all waiting slots.
 static ALONE: Mutex<()> = Mutex::new(());
 
-pub(crate) fn alone() -> MutexGuard<'static, ()> {
-    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) struct Alone(#[expect(dead_code, reason = "held")] MutexGuard<'static, ()>);
+
+pub(crate) fn alone() -> Alone {
+    Alone(ALONE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Drop for Alone {
+    /// A step that was set and never came by (a test that failed) is not the next test's.
+    fn drop(&mut self) {
+        pause::clear();
+    }
 }
 
 struct Title {
-    _alone: MutexGuard<'static, ()>,
+    _alone: Alone,
     tap: Tap,
     /// Released when this ends.
     heap: *const Heap,
@@ -125,15 +134,33 @@ pub(crate) fn join(other: mpsc::Receiver<std::thread::JoinHandle<()>>) {
 }
 
 impl Title {
-    /// A placed, shader-visible heap of [`COUNT`] views in write-watched memory, synced once.
+    /// A heap in write-watched memory.
     fn new() -> Title {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
-        let alone = alone();
-        pause::clear();
-        let size = COUNT as usize * SLOT as usize;
         // SAFETY: a fresh allocation. Never freed (the heap in it is released: `drop`).
-        let start = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
+        Title::placed(|size| unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64)
+    }
+
+    /// A heap in a view of a section, where a write is known by its fault on a page made read-only (`watch::guard`).
+    fn in_a_view() -> Title {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+        // SAFETY: a fresh section, mapped whole. Never unmapped.
+        Title::placed(|size| unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value as u64;
+            CloseHandle(section);
+            view
+        })
+    }
+
+    /// A placed, shader-visible heap of [`COUNT`] views in the memory `of` so many bytes, synced once.
+    fn placed(of: impl FnOnce(usize) -> u64) -> Title {
+        let alone = alone();
+        let size = COUNT as usize * SLOT as usize;
+        let start = of(size);
         assert_ne!(start, 0);
         // The description, then where the title wants it.
         let desc = [0, COUNT, 1, 0, start as u32, (start >> 32) as u32, size as u32, 0];
@@ -209,7 +236,6 @@ impl Title {
 
 impl Drop for Title {
     fn drop(&mut self) {
-        pause::clear();
         // So that the next test's Executes do not sync this one's heap too. (The threads are joined.)
         crate::object::release_boxed::<Heap>(self.heap.cast());
     }
@@ -248,22 +274,72 @@ fn a_record_put_back_after_a_call_changed_it_is_sent() {
 /// The title copies a record onto itself: nothing is written (`VICTORY_SAME_RECORDS`), so no look comes by the slot, and what
 /// went out is what was remembered. Where the same record got there as bytes the sync has not seen, the call sends words
 /// the sync does not know, and the record put back afterwards must go out all the same.
-#[test]
-fn a_record_copied_onto_itself_leaves_every_slot_right() {
-    let t = Title::new();
+fn copied_onto_itself(t: &Title) {
     let (v, n) = (t.views[0], t.views[1]);
+    // The second on another watch page: the first one's is not written again.
+    let (still, other) = (5, 5 + PAGE as u32 / SLOT as u32);
     let onto_itself = |slot: u32| copy_simple(std::ptr::null(), 1, t.at(slot), std::ptr::from_ref(&get(t.at(slot))) as u64, 0);
-    for slot in [5, 6] {
+    for slot in [still, other] {
         put(t.at(slot), v);
     }
     execute(1);
-    onto_itself(5);
-    put(t.at(6), n);
-    onto_itself(6);
-    assert_eq!(t.held(6), Some(words(v)), "not sent before an Execute");
+    onto_itself(still);
+    put(t.at(other), n);
+    onto_itself(other);
+    assert_eq!(t.held(other), Some(words(v)), "not sent before an Execute");
     execute_without_sync(1);
-    assert_eq!((t.held(5), t.held(6)), (Some(words(v)), Some(words(n))), "the calls' own sending");
-    put(t.at(6), v);
+    assert_eq!((t.held(still), t.held(other)), (Some(words(v)), Some(words(n))), "the calls' own sending");
+    put(t.at(other), v);
+    let before = t.held.take();
+    execute(1);
+    t.look(None);
+    assert_eq!(t.held.borrow().keys().copied().collect::<Vec<_>>(), [other], "a look came by the other only");
+    let since = t.held.replace(before);
+    t.held.borrow_mut().extend(since);
+    assert_eq!(t.wrong(), []);
+}
+
+#[test]
+fn a_record_copied_onto_itself_leaves_every_slot_right() {
+    copied_onto_itself(&Title::new());
+}
+
+/// The same in view memory, and the record a call changes and the title puts back.
+#[test]
+fn in_a_view_every_slot_is_right_after_a_call_too() {
+    let t = Title::in_a_view();
+    execute(1);
+    assert!((0..3).all(|page| crate::watch::guarded(t.start as usize + page * PAGE, t.start as usize + (page + 1) * PAGE)), "told by their faults");
+    copied_onto_itself(&t);
+    let (v, n) = (t.views[2], t.views[3]);
+    let slot = COUNT - 1;
+    put(t.at(slot), v);
+    execute(1);
+    copy_simple(std::ptr::null(), 1, t.at(slot), std::ptr::from_ref(&n) as u64, 0);
+    put(t.at(slot), v);
+    execute(1);
+    assert_eq!(t.wrong(), []);
+}
+
+/// The same where the page cannot be read in the round after the call: its mark is kept with it.
+#[test]
+fn a_record_put_back_on_a_page_not_there_is_sent_later() {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+    let t = Title::new();
+    let (v, n) = (t.views[0], t.views[1]);
+    let protect = |to: u32| {
+        let mut old = 0;
+        // SAFETY: the first page of the test's heap.
+        assert_ne!(unsafe { VirtualProtect(t.start as *const _, 4096, to, &mut old) }, 0);
+    };
+    put(t.at(5), v);
+    execute(1);
+    copy_simple(std::ptr::null(), 1, t.at(5), std::ptr::from_ref(&n) as u64, 0);
+    put(t.at(5), v);
+    protect(PAGE_NOACCESS);
+    execute(1);
+    assert_eq!(t.held(5), Some(words(n)), "the call's own sending");
+    protect(PAGE_READWRITE);
     execute(1);
     assert_eq!(t.wrong(), []);
 }

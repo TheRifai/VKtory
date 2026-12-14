@@ -15,9 +15,9 @@
 //! - The sync sends the bytes it remembers, read once ([`SentSlots::look`]). Read again for the
 //!   sending, they could be others than the ones remembered, and never be corrected.
 //! - A call's own sending ([`SentSlots::send`]) is not among the records last seen, so it marks
-//!   its slot, and the next sync sends that slot again whether it looks changed or not. (Storing
-//!   the words instead would not do: what a sync found may go out after a call's newer words.)
-//!   The look at its page does it, on the sync's threads. A mark on a page no look comes by can
+//!   its slot, and the next look at its page, on the sync's threads, sends that slot again whether
+//!   it looks changed or not. (Storing the words instead would not do: what a sync found may go out
+//!   after a call's newer words.) A mark on a page no look comes by can
 //!   wait: nothing was written there since the last look, so what the call read and sent are the
 //!   words that look saw (a record copied onto itself, which writes nothing, is the usual case).
 //! - A slot's number is taken with its words read, under its lock: the later read has the higher
@@ -256,21 +256,21 @@ impl SentSlots {
         if marks == [0; BLOCK_WORDS] {
             // (Nearly always.)
             out.changed.iter().for_each(|&index| put(index, false));
-            out.changed.clear();
-        }
-        for &index in &out.changed {
-            let (marks, bit) = (&mut marks[index as usize / 64 % BLOCK_WORDS], 1 << (index % 64));
-            let marked = *marks & bit != 0;
-            *marks &= !bit;
-            again += u64::from(marked);
-            put(index, marked);
-        }
-        let block = of >> STRIPE_SHIFT << STRIPE_SHIFT;
-        for (word, mut bits) in marks.into_iter().enumerate() {
-            while bits != 0 {
-                put(block + word as u32 * 64 + bits.trailing_zeros(), true);
-                bits &= bits - 1;
-                again += 1;
+        } else {
+            for &index in &out.changed {
+                let (marks, bit) = (&mut marks[index as usize / 64 % BLOCK_WORDS], 1 << (index % 64));
+                let marked = *marks & bit != 0;
+                *marks &= !bit;
+                again += u64::from(marked);
+                put(index, marked);
+            }
+            let block = of >> STRIPE_SHIFT << STRIPE_SHIFT;
+            for (word, mut bits) in marks.into_iter().enumerate() {
+                while bits != 0 {
+                    put(block + word as u32 * 64 + bits.trailing_zeros(), true);
+                    bits &= bits - 1;
+                    again += 1;
+                }
             }
         }
         let added = (out.loose.len() - before) as u64;
@@ -460,7 +460,7 @@ mod tests {
     }
 
     /// Of a block with a page that cannot be read, the marks on that page stay and the others go out with theirs.
-    /// (The heap starts 20 slots into a page: pages 2 and 3 share a word of marks.)
+    /// (The heap starts 20 slots into a page: each two neighbouring pages share a word of marks, parted at slots 108, 236 and 364.)
     #[test]
     fn marks_on_a_page_not_there_stay_and_no_others() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
@@ -473,13 +473,13 @@ mod tests {
         let (s, start, view) = (SentSlots::new(492), at as u64, [crate::descriptor::VIEW_TAG, 7, 1]);
         // SAFETY: the one look there is.
         let look = |unread: usize| sent(start, |out| { unsafe { s.look(&s.copied_begin(32).0, 0, 492, start, 32, out) }; assert_eq!(out.unread.len(), unread) });
-        // On each of the four pages one the look knows, and on the first and the last one it does not.
+        // On each of the four pages some the look knows, at both sides of the page's ends, and on the first and the last one it does not.
         // SAFETY: slots of the allocation.
         let write = |slot: u32| unsafe { at.add(slot as usize).write_volatile([view[0], 7, 1, 0, 0, 0, 0, 0]) };
-        [3, 130, 350, 370].into_iter().for_each(write);
-        assert_eq!(look(0).len(), 4);
+        [3, 100, 110, 130, 230, 240, 350, 370].into_iter().for_each(write);
+        assert_eq!(look(0).len(), 8);
         [5, 371].into_iter().for_each(write);
-        [3u32, 5, 130, 350, 370, 371].into_iter().for_each(|slot| s.send(slot, start + u64::from(slot) * 32));
+        [3u32, 5, 100, 110, 130, 230, 240, 350, 370, 371].into_iter().for_each(|slot| s.send(slot, start + u64::from(slot) * 32));
         let protect = |to: u32| {
             let mut old = 0;
             // SAFETY: the allocation's second page.
@@ -487,10 +487,10 @@ mod tests {
         };
         protect(PAGE_NOACCESS);
         // (Those new to the look come first.)
-        assert_eq!(look(1), [(5, view), (371, view), (3, view), (350, view), (370, view)]);
+        assert_eq!(look(1), [5, 371, 3, 100, 240, 350, 370].map(|slot| (slot, view)));
         assert_eq!(look(1), []);
         protect(PAGE_READWRITE);
-        assert_eq!(look(0), [(130, view)]);
+        assert_eq!(look(0), [110, 130, 230].map(|slot| (slot, view)));
         assert_eq!(look(0), []);
     }
 
