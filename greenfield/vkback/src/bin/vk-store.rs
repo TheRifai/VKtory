@@ -10,6 +10,10 @@
 //! (shaderstore.rs says why). A run folder given after `warm` is ignored (scripts from before
 //! 2026-11-28 pass one).
 //!
+//! `vk-store warm --all`: every container the store has (vk-store/all.rs), so that pipelines built ahead of their first
+//! draw (premake.rs) find their shaders translated. Minutes of all cores and ~3.6 GB for a new translator key; for the
+//! key that needs it, after a build, never beside a timed run. Refused under 20 GB of free disk.
+//!
 //! `vk-store seed <dir>...`: adds every console shader container found under each `<dir>` (any
 //! `containers/` folder below it: old run folders' `vk/containers/`) to the store, and names the
 //! shaders those runs translated (`*.meta.json` in any `shader-cache/<folder>/` beside them) in
@@ -51,6 +55,9 @@ use vkback::shaderstore;
 /// `vk-store gc` (vk-store/gc.rs).
 #[path = "vk-store/gc.rs"]
 mod gc;
+/// `vk-store warm --all` (vk-store/all.rs).
+#[path = "vk-store/all.rs"]
+mod all;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,12 +72,13 @@ fn main() {
     };
     let r = match args.first().map(String::as_str) {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
-        Some("warm") if args.len() <= 2 => warm(&store),
+        Some("warm") if args.get(1).is_some_and(|a| a == "--all") && args.len() == 2 => warm(&store, true),
+        Some("warm") if args.len() <= 2 && !args.get(1).is_some_and(|a| a.starts_with("--")) => warm(&store, false),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         Some("gc") => gc::args(&args[1..]).and_then(|o| gc::run(&store, &o)),
         _ => {
-            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store compact <source.sqlite> <new file> | vk-store stat [--check] | vk-store gc [--days N] [--keep tr-<key>]... [--delete]");
+            eprintln!("usage: vk-store warm [--all] | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store compact <source.sqlite> <new file> | vk-store stat [--check] | vk-store gc [--days N] [--keep tr-<key>]... [--delete]");
             std::process::exit(2);
         }
     };
@@ -184,40 +192,52 @@ fn run_key() -> Result<RunKey, String> {
     Ok(RunKey { folder, translate_dir, probe, host })
 }
 
-fn warm(store: &Path) -> Result<(), String> {
+fn warm(store: &Path, every: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
+    let base = db_base(store);
+    if every {
+        all::start(&base).map_err(|e| format!("warm {e}"))?;
+    }
     let RunKey { folder, translate_dir, probe, host } = run_key().map_err(|e| format!("warm: {e}"))?;
     let source = shaderstore::source_path(store);
-    let db = shaderdb::tr_path(&db_base(store), &folder);
+    let db = shaderdb::tr_path(&base, &folder);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe, host);
     let missing = tools.missing();
     if !missing.is_empty() {
         return Err(format!("warm: {}", missing.join("; ")));
     }
     let swept = tools.sweep_scratch();
-    let wanted = shaderstore::wanted_shaders(&source)?;
+    let mut wanted = shaderstore::wanted_shaders(&source)?;
     let recorded = shaderstore::entries(&source)?.len();
     let containers = shaderdb::with(&source, Kind::Source, |d| d.containers())?;
     tools.mem.containers_known(containers.iter().map(|(st, h, _)| format!("{st}-{h}")));
+    if every {
+        let named: HashSet<(String, String)> = wanted.iter().cloned().collect();
+        wanted.extend(containers.into_iter().map(|(st, h, _)| (st, h)).filter(|s| !named.contains(s)));
+    }
     let have: Vec<(String, String)> = wanted.iter().filter(|(st, h)| tools.container_written(st, h)).cloned().collect();
     let no_container = wanted.len() - have.len();
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
-    let ok = tools.prepare(&have);
+    let ok = if every { all::prepare(&tools, &have, &base)? } else { tools.prepare(&have) };
     let t_translate = t0.elapsed();
     // The key's "last used" for `gc`: a run that only reads a full database may write nothing to it.
     if let Err(e) = std::fs::File::options().write(true).open(&db).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
         eprintln!("vk-store warm: {} not marked as used (gc may count it idle): {e}", db.display());
     }
-    let failed = have.iter().filter(|(st, h)| !tools.usable(st, h)).count();
+    let failed: Vec<&(String, String)> = have.iter().filter(|(st, h)| !tools.usable(st, h)).collect();
     println!(
-        "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {failed} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
+        "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
         wanted.len(),
         db.display(),
         t_translate.as_secs_f64(),
+        failed.len(),
         vkback::shader::cache_remade_report(),
         vkback::shader::DB_ERRORS.load(std::sync::atomic::Ordering::Relaxed),
         t0.elapsed().as_secs_f64()
     );
+    if every {
+        all::name(&tools, &failed);
+    }
     Ok(())
 }
 

@@ -420,6 +420,8 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
 - **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
   step runs without Vulkan layers (`VK_INSTANCE_LAYERS` unset); layers are not part of the key.
+- **Everything ahead (`vk-store warm --all`, same environment):** every container the store has, ~3.6 GB and minutes of
+  all cores for a new key. For runs that build pipelines ahead of their draws (`VKB_BUILD_AHEAD=1`); needs 20 GB free.
 - **Disk (`vk-store gc`):** each translator key has its own database (`db/tr-<key>.sqlite`, ~1 GB with the drawn
   shaders), and a new key comes with every translator change: `vk-store gc [--days N] [--keep tr-<key>]...`
   lists the keys not used for N days (default 14) and not kept (the current key of the environment, as `warm`
