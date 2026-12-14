@@ -89,6 +89,7 @@ running-the-game.md (how to run), then your topic.
 | File | Topic |
 | --- | --- |
 | [live-bridge.md](live-bridge.md) | Dated log of the live bridge bring-up: recorder hooks, umem pool, standalone mode, first picture, the black world (SRV union one word early) |
+| [view-table.md](view-table.md) | What makes the placed-view table grow: junk words (fixed) and buffer sizes (open) |
 | [replay-and-capture.md](replay-and-capture.md) | What the offline VICREC02 replay can and cannot tell you |
 | [d3d12-path-costs.md](d3d12-path-costs.md) | Where frame time goes in the old D3D12 path: the 62-68 ms baseline |
 | [vkd3d-fork.md](vkd3d-fork.md) | Sharing GPU memory between umem and winevulkan/vkd3d (export, KMT import); the fork spike (closed) |

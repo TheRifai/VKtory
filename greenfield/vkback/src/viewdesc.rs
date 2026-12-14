@@ -416,9 +416,62 @@ impl crate::VulkanBackend {
     }
 }
 
+/// What victory-gpu takes out of a placed view's description before it names the view.
+#[cfg(test)]
+#[path = "../../../crates/victory-gpu/src/descriptor/clean.rs"]
+mod clean;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // victory-gpu tells placed views apart without the words its `clean::view_words` zeroes, and one
+    // record then stands for all of them: no reader here may see a difference.
+    #[test]
+    fn a_cleaned_description_decodes_as_the_titles() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        let mut changed = 0;
+        for srv in [true, false] {
+            // Every dimension, and values that are none.
+            for dimension in (0..=12).chain([0x40, u32::MAX]) {
+                for n in 0..4_000u32 {
+                    let mut raw: [u32; 16] = std::array::from_fn(|_| next());
+                    // Small values too: mips, slices and planes that exist, flags and formats that count.
+                    if n % 2 == 0 {
+                        raw = raw.map(|w| if w & 1 == 0 { w >> 8 & 15 } else { w });
+                    }
+                    raw[0] = if n % 3 == 0 { [22, 47, 120, 88, 93, 39, 0][n as usize / 3 % 7] } else { raw[0] % 133 };
+                    raw[1] = dimension;
+                    let cleaned = clean::view_words(!srv, &raw);
+                    changed += u32::from(cleaned != raw);
+                    let (a, b): (&[u32; 10], &[u32; 10]) = (raw.first_chunk().unwrap(), cleaned.first_chunk().unwrap());
+                    let read = |d: &[u32; 10]| {
+                        (
+                            (d[0], d[1]),
+                            // The readers of one kind of view are asked for that kind, as `write_slot` does.
+                            (dimension == 1).then(|| buffer(srv, d)),
+                            (srv && dimension == SRV_STRUCTURE).then(|| structure(d)),
+                            [(1, 1), (9, 6), (15, 4096)].map(|(mips, layers)| range(srv, d, mips, layers)),
+                            srv.then(|| srv_min_lod(d).to_bits()),
+                            (!srv).then(|| uav_stencil(d)),
+                            [false, true].map(|depth| components(srv, d, depth)),
+                            // The first level of a 2D view (slotwrite.rs, `hold_lower`).
+                            (srv && dimension == 4).then(|| d[SRV_UNION]),
+                        )
+                    };
+                    assert_eq!(read(a), read(b), "srv {srv}: {raw:x?}");
+                    assert_eq!(raw[10..12], cleaned[10..12], "the address");
+                }
+            }
+        }
+        assert!(changed > 100_000, "the descriptions had junk to take out: {changed}");
+    }
 
     #[test]
     fn unions_sit_where_the_windows_abi_puts_them() {

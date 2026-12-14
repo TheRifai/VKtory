@@ -20,6 +20,9 @@ mod repeats;
 pub(crate) use repeats::slot_dedupable;
 #[cfg(windows)]
 pub(crate) mod sent;
+mod clean;
+#[cfg(test)]
+mod clean_tests;
 mod views;
 pub(crate) use views::*;
 #[cfg(windows)]
@@ -414,6 +417,17 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// The view of memory the title placed itself that `resource` and `desc` describe; with `clean`,
+/// without the words that describe nothing ([`clean`], `crate::resource::without_filler`). Every
+/// such view is made here, so the table, its records and vkback all see the one view.
+fn placed_view(unordered: bool, resource: [u32; 14], desc: [u32; 16], clean: bool) -> View {
+    if clean {
+        View::Placed(unordered, crate::resource::without_filler(&resource), clean::view_words(unordered, &desc))
+    } else {
+        View::Placed(unordered, resource, desc)
+    }
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -424,7 +438,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record(handle, placed_view(false, resource, desc, *crate::switch::VIEW_CLEAN.get()));
     }
 }
 
@@ -435,7 +449,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record(handle, placed_view(true, resource, desc, *crate::switch::VIEW_CLEAN.get()));
     }
 }
 
@@ -837,9 +851,10 @@ mod tests {
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        // What a view read back from its record has: no filler words.
+        // What a view read back from its record has: no filler words, no junk.
         let bare = crate::resource::without_filler(&resource);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        let cleaned = |unordered: bool, desc: &[u32; 16]| Some(View::Placed(unordered, bare, clean::view_words(unordered, desc)));
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource || *r == bare,
@@ -857,18 +872,18 @@ mod tests {
             let mut garbage = resource;
             (garbage[1], garbage[13]) = (n as u32, !(n as u32));
             create_placed_srv(null, &garbage, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, bare, desc)));
+            assert_eq!(view(at), cleaned(false, &desc));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views, whatever their filler");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, bare, desc)));
+        assert_eq!(view(at), cleaned(true, &desc));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), cleaned(false, &desc));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.

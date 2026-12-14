@@ -176,6 +176,7 @@ VICTORY_TIMELINE_FRAMES                  gpu
 VICTORY_TRANSLATOR                       gpu
 VICTORY_UMEM_SO                          path   unix library .so path (vklive.rs, umem.rs)
 VICTORY_UPLOAD_LOW                       gpu
+VICTORY_VIEW_CLEAN                       ab     0 = placed views keep the words no field covers (switch.rs)
 VICTORY_VIEW_GUARD                       gpu
 VICTORY_VIEW_INLINE                      gpu
 VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; switch.rs)
