@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use vicrec::event::{Entry, Event, Parsed};
 mod liststage;
 mod slots;
+mod stalewords;
 #[cfg(test)]
 pub(crate) mod twinslots;
 mod storestart;
@@ -187,8 +188,8 @@ pub struct Live {
     decoder: Option<Decoder>,
     slot_cache: crate::slotcache::SlotCache,
     /// Slots nulled by a supersede, with the words they held then (`forget_slots`,
-    /// `VulkanBackend::supersede_placed`): at most one entry per slot.
-    stale_words: HashMap<u64, [u32; 3]>,
+    /// `VulkanBackend::supersede_placed`).
+    stale_words: stalewords::StaleWords,
     /// View-table events: (applied, did not parse).
     table_events: [u64; 2],
     created: crate::fx::FxSet<(u64, u64)>,

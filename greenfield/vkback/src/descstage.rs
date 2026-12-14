@@ -469,6 +469,11 @@ impl VulkanBackend {
         self.aside.borrow_mut().stage.retry_pass = on;
     }
 
+    /// Whether the retry pass is under way (`retry_pass`).
+    pub fn in_retry_pass(&self) -> bool {
+        self.aside.borrow().stage.retry_pass
+    }
+
     /// `slot_reset` let go of what `index` showed, tagged `serial + 1`.
     #[inline]
     pub(crate) fn stage_reset(&mut self, index: u32) {

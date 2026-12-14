@@ -95,6 +95,10 @@ logs: <scratch>/vkback-fix-1/ (HANDOFF.md there). The audit: <scratch>/audit/vkb
   texture's first use (`waiting_texture`, 3196-3204). b3: 3,840 index-slot reads of superseded words left null (the
   stale entries of a slot ring; made eagerly, each would have superseded the texture that replaced it), supersedes
   92,175 against 88,249-96,948 without the change: no ping-pong.
+  - *2026-12-14 (issue #128, read in the code, seen in no run):* the zeros of a slot the title empties are a hit in
+    live's cache, so the old words stayed remembered, and the same texture written there again was left null until a
+    list read it. Now an Execute's zeros end the memory (`live/stalewords.rs`). Not a list's: its record is older
+    than its Execute. Not the retry pass's: it reads title memory ahead of the Executes still to come.
 - **Draws do read superseded slots with their old words:** 4,045-4,221 such list reads in a boat run (m2, b4) and
   3,315 in a prison run (p2), each written again now. Before the fix each of them was a cache hit on a null slot: a draw
   sampling nothing. Whether that was visible (and where) is not shown.

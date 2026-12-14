@@ -2,6 +2,7 @@
 //! `write_view`. Moved out of live.rs (AGENTS.md
 //! rule 4).
 
+use super::stalewords::{Bringer, Read};
 use super::*;
 
 impl Live {
@@ -13,11 +14,7 @@ impl Live {
         }
         // (Those first: their words are read from the cache.)
         for a in self.be.superseded.drain(..) {
-            let words = self.slot_cache.get(a);
-            if words != [0; 3] {
-                self.stale_words.insert(a, words);
-                self.slot_cache.remove(a);
-            }
+            self.stale_words.nulled(&mut self.slot_cache, a);
         }
         for a in self.be.uncache.drain(..) {
             self.slot_cache.remove(a);
@@ -74,6 +71,11 @@ impl Live {
         self.slot_cache.set_primary(ps, pe);
         let tracing = self.trace.is_some();
         let index_slots = self.be.index_slots;
+        let bringer = match index_slots {
+            true if self.be.in_retry_pass() => Bringer::Retry,
+            true => Bringer::Execute,
+            false => Bringer::List,
+        };
         let (mut hits, mut not_view, mut written) = (0u64, 0u64, 0u64);
         // TASKS "Descriptors read at record time": off by default; with the switch, compare the
         // words the PE recorded with what title memory holds when the renderer executes the list.
@@ -92,17 +94,8 @@ impl Live {
                     }
                 }
             }
-            let known_index = if !tracing && r.addr >= ps && r.addr < pe && (r.addr & 31) == 0 {
-                let index = ((r.addr - ps) >> 5) as u32;
-                if let Some(cached) = self.slot_cache.primary_slot_mut(index)
-                    && *cached == r.words
-                {
-                    hits += 1;
-                    self.be.slot_read_at_index(r.addr, index);
-                    continue;
-                }
-                Some(index)
-            } else if r.addr & DEDUPED != 0 {
+            let primary = (r.addr >= ps && r.addr < pe && (r.addr & 31) == 0).then(|| ((r.addr - ps) >> 5) as u32);
+            if primary.is_none() && r.addr & DEDUPED != 0 {
                 // A read the PE side left out (`VICTORY_VKBACK_DEDUPE=check`, address bit 63): not
                 // processed (as with the dedupe on), only checked: it must neither change the slot
                 // nor touch a depth twin.
@@ -116,31 +109,30 @@ impl Live {
                     self.dedupe_check[2] += 1;
                 }
                 continue;
-            } else {
-                if !tracing
-                    && let Some(cached) = self.slot_cache.slot_mut(r.addr)
-                    && *cached == r.words
-                {
+            }
+            let known_index = primary.filter(|_| !tracing);
+            let unchanged = match self.stale_words.read(&mut self.slot_cache, r, primary, bringer) {
+                Read::Cached if tracing => true,
+                Read::Cached => {
                     hits += 1;
-                    self.be.slot_read_at(r.addr);
+                    match known_index {
+                        Some(index) => self.be.slot_read_at_index(r.addr, index),
+                        None => self.be.slot_read_at(r.addr),
+                    }
                     continue;
                 }
-                None
-            };
-            // A slot nulled because its placed texture was superseded, read with the words it had
-            // then: left null at the index slots, written again when a list reads it (a draw's
-            // table), as victory-gpu makes such a record's texture only at its first use
-            // (`VulkanBackend::supersede_placed`). Other words: an ordinary write.
-            if !self.stale_words.is_empty() {
-                if index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {
+                Read::LeftNull => {
                     self.be.retry_dropped(r.addr, "slot of a superseded placed texture read with its old words at the index slots (null until a list reads it)");
                     continue;
                 }
-                // Counted: how often the reference's "a draw's read makes it again" happens here.
-                if self.stale_words.remove(&r.addr) == Some(r.words) {
-                    self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
+                Read::Write { again } => {
+                    // Counted: how often the reference's "a draw's read makes it again" happens here.
+                    if again {
+                        self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
+                    }
+                    false
                 }
-            }
+            };
             let resolved = self.table.resolve_ref(r.words);
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;
@@ -148,7 +140,6 @@ impl Live {
                 line.truncate(400);
                 let _ = writeln!(t, "{line}");
             }
-            let unchanged = tracing && self.slot_cache.holds(r.addr, r.words);
             // In a list the op reads what is written below, not what the slot showed until now: that part
             // of the read follows the write (a twin's first op was not seen as writing it, twin.rs).
             let after = !index_slots && !unchanged;

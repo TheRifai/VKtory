@@ -174,6 +174,41 @@ fn twin_slot_brought_again_keeps_drawn_depth() {
     std::mem::forget(b);
 }
 
+/// Whether a slot nulled by a supersede is written with its old words at the index slots, after `zeros` brought it empty.
+fn written_after(traced: bool, zeros: impl FnOnce(&mut Bench, SlotRead)) -> bool {
+    let mut b = Bench::new();
+    let slot = read(9, b.shader);
+    b.execute(&[slot], |_| {});
+    b.live.be.superseded.push(slot.addr);
+    b.execute(&[], |_| {});
+    assert_eq!(b.live.slot_cache.get(slot.addr), EMPTY, "nulled");
+    if traced {
+        b.live.trace = Some(std::fs::File::create("/dev/null").expect("no trace kept"));
+    }
+    zeros(&mut b, read(9, EMPTY));
+    b.execute(&[slot], |_| {});
+    let written = b.live.slot_cache.get(slot.addr) == slot.words;
+    std::mem::forget(b);
+    written
+}
+
+/// Only the zeros an Execute brings say that the title emptied the slot (issue #128), with a frame trace open too.
+#[test]
+#[ignore = "needs the GPU"]
+fn a_nulled_slot_is_written_again_once_the_title_emptied_it() {
+    for traced in [false, true] {
+        assert!(written_after(traced, |b, zeros| b.execute(&[zeros], |_| {})));
+        assert!(!written_after(traced, |b, zeros| b.execute(&[], |b| b.op(&[zeros], None))));
+        assert!(!written_after(traced, |b, zeros| {
+            b.live.be.index_slots_begin();
+            b.live.be.retry_pass(true);
+            b.live.slot_reads(&[zeros], b.seq);
+            b.live.be.retry_pass(false);
+            b.live.be.index_slots_end();
+        }));
+    }
+}
+
 /// The title reuses the twin's slot for something else (its slots are a ring).
 #[test]
 #[ignore = "needs the GPU"]
