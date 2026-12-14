@@ -28,6 +28,7 @@
 # --- crates/victory-core, victory-formats, victory-loader, victory-shader, apps (TASKS "Every crate's switches")
 LOCALAPPDATA path
 RUST_LOG external
+DXIL_SPIRV_CONFIG external  settings of the dxil-spirv library; its value is in the translator key (vkback shader.rs folder_name)
 TARGET path
 VICTORY_ALLOC_LOCK ab
 VICTORY_BCPACK_TABLES path

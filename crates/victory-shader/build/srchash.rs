@@ -528,11 +528,13 @@ mod tests {
 
     #[test]
     fn switches_are_the_literals_that_name_one() {
-        let text = r##"fn f() { g("VICTORY_A"); g(r"VICTORY_B2"); g(r#"VICTORY_C"#); g("VICTORY_"); g("VICTORY_D is on"); g("XVICTORY_E"); } // "VICTORY_F"
+        // `V_` stands for the switches' prefix: the toggle policy (vkback's tests/policy.rs) takes
+        // whole names in any file for switches somebody reads.
+        let text = r##"fn f() { g("V_A"); g(r"V_B2"); g(r#"V_C"#); g("V_"); g("V_D is on"); g("XV_E"); } // "V_F"
 #[cfg(test)]
-mod tests { const T: &str = "VICTORY_G"; }"##;
-        let found = switches(&[("a.rs".to_owned(), strip(text).0)]);
-        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["VICTORY_A", "VICTORY_B2", "VICTORY_C"]);
+mod tests { const T: &str = "V_G"; }"##;
+        let found = switches(&[("a.rs".to_owned(), strip(&text.replace("V_", "VICTORY_")).0)]);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["A", "B2", "C"].map(|n| format!("VICTORY_{n}")));
     }
 
     #[test]

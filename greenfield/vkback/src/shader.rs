@@ -249,12 +249,10 @@ fn tools_fingerprint(translate_dir: &Path, converter: &[Vec<u8>]) -> Result<Stri
     Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
-/// The variable dxil-spirv's library takes settings from that change what it writes.
-const CONVERTER_CONFIG: &str = "DXIL_SPIRV_CONFIG";
-
 /// `cache_folder`'s name: BLAKE3 of translate-dir's two words, vkback's own (`VKBACK_STORES_HASH`,
 /// build.rs: what it asks of the tools and adds to their answer), `converter`'s parts, what
-/// dxil-probe is told of the device, and `CONVERTER_CONFIG`'s value.
+/// dxil-probe is told of the device, and the value of `DXIL_SPIRV_CONFIG` (`config`), from which the
+/// library takes settings that change what it writes.
 fn folder_name(said: &str, stores: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
     let mut h = blake3::Hasher::new();
     // Each part by its own hash: no two lists of parts read as one text.
@@ -329,7 +327,7 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(S
     if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-14? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
-    Ok((folder_name(&said, env!("VKBACK_STORES_HASH"), &converter, host, std::env::var_os(CONVERTER_CONFIG).as_deref()), build))
+    Ok((folder_name(&said, env!("VKBACK_STORES_HASH"), &converter, host, std::env::var_os("DXIL_SPIRV_CONFIG").as_deref()), build))
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the
