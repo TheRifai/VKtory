@@ -37,11 +37,64 @@ pub(crate) struct GraphicsState {
     pub(super) title_depth_format: DXGI_FORMAT,
 }
 
-/// A plain `#[repr(C)]` value's bytes (the recorder's pipeline events).
-fn put_pod<T: Copy>(out: &mut Vec<u8>, value: &T) {
-    // SAFETY: a plain value's own bytes.
+/// A `#[repr(C)]` type without padding: all its bytes are written.
+///
+/// # Safety
+/// The fields' sizes sum to the type's. `D3D12_BLEND_DESC` and `D3D12_DEPTH_STENCIL_DESC` are not such types
+/// (`put_blend`, `put_depth`).
+unsafe trait Packed: Copy {}
+// SAFETY: no fields.
+unsafe impl Packed for u32 {}
+// SAFETY: 32-bit fields only.
+unsafe impl Packed for D3D12_RASTERIZER_DESC {}
+// SAFETY: as above.
+unsafe impl Packed for D3D12_DEPTH_STENCILOP_DESC {}
+// SAFETY: a pointer, then six 32-bit fields: 32 bytes (asserted below).
+unsafe impl Packed for D3D12_INPUT_ELEMENT_DESC {}
+// SAFETY: 32-bit fields only.
+unsafe impl Packed for D3D12_RT_FORMAT_ARRAY {}
+// SAFETY: as above.
+unsafe impl Packed for DXGI_SAMPLE_DESC {}
+
+/// A value's bytes (the recorder's pipeline events).
+fn put_pod<T: Packed>(out: &mut Vec<u8>, value: &T) {
+    // SAFETY: the type has no padding, so every byte is written.
     out.extend_from_slice(unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast::<u8>(), size_of::<T>()) });
 }
+
+/// `D3D12_BLEND_DESC`'s bytes, its padding as zeros (3 bytes after each target's write mask). The title fills it on its
+/// stack: copied whole, the padding would carry whatever was there, and one state would have many names in the
+/// shader store (`frame::gfx::clear_padding` does the same for recordings and older builds).
+fn put_blend(out: &mut Vec<u8>, b: &D3D12_BLEND_DESC) {
+    put_pod(out, &(b.AlphaToCoverageEnable.0 as u32));
+    put_pod(out, &(b.IndependentBlendEnable.0 as u32));
+    for t in &b.RenderTarget {
+        for v in [t.BlendEnable.0, t.LogicOpEnable.0, t.SrcBlend.0, t.DestBlend.0, t.BlendOp.0, t.SrcBlendAlpha.0, t.DestBlendAlpha.0, t.BlendOpAlpha.0, t.LogicOp.0] {
+            put_pod(out, &(v as u32));
+        }
+        out.extend_from_slice(&[t.RenderTargetWriteMask, 0, 0, 0]);
+    }
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC`'s bytes, its padding as zeros (2 bytes after the stencil masks), as `put_blend`.
+fn put_depth(out: &mut Vec<u8>, d: &D3D12_DEPTH_STENCIL_DESC) {
+    for v in [d.DepthEnable.0, d.DepthWriteMask.0, d.DepthFunc.0, d.StencilEnable.0] {
+        put_pod(out, &(v as u32));
+    }
+    out.extend_from_slice(&[d.StencilReadMask, d.StencilWriteMask, 0, 0]);
+    put_pod(out, &d.FrontFace);
+    put_pod(out, &d.BackFace);
+}
+
+// `put_blend` and `put_depth` write the structs' own layout (frame::gfx reads it by offset).
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<D3D12_RENDER_TARGET_BLEND_DESC>() == 40 && offset_of!(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) == 36);
+    assert!(size_of::<D3D12_BLEND_DESC>() == 328 && offset_of!(D3D12_BLEND_DESC, RenderTarget) == 8);
+    assert!(size_of::<D3D12_DEPTH_STENCIL_DESC>() == 52 && offset_of!(D3D12_DEPTH_STENCIL_DESC, StencilReadMask) == 16);
+    assert!(offset_of!(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) == 17 && offset_of!(D3D12_DEPTH_STENCIL_DESC, FrontFace) == 20);
+    assert!(size_of::<D3D12_RASTERIZER_DESC>() == 44 && size_of::<D3D12_INPUT_ELEMENT_DESC>() == 32 && size_of::<D3D12_RT_FORMAT_ARRAY>() == 36);
+};
 
 impl GraphicsState {
     /// The state as bytes (`crate::record`'s CreatePipeline, read by vkback's
@@ -49,10 +102,10 @@ impl GraphicsState {
     /// target and depth formats (`title_targets`, `title_depth_format`) at the end.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_pod(&mut out, &self.blend);
+        put_blend(&mut out, &self.blend);
         put_pod(&mut out, &self.sample_mask);
         put_pod(&mut out, &self.rasterizer);
-        put_pod(&mut out, &self.depth);
+        put_depth(&mut out, &self.depth);
         put_pod(&mut out, &(self.inputs.len() as u32));
         for input in &self.inputs {
             // SAFETY: the name points into `names`, which this state holds.
@@ -63,14 +116,14 @@ impl GraphicsState {
             plain.SemanticName = windows::core::PCSTR::null();
             put_pod(&mut out, &plain);
         }
-        put_pod(&mut out, &self.strip_cut);
-        put_pod(&mut out, &self.topology);
+        put_pod(&mut out, &(self.strip_cut.0 as u32));
+        put_pod(&mut out, &(self.topology.0 as u32));
         put_pod(&mut out, &self.targets);
-        put_pod(&mut out, &self.depth_format);
+        put_pod(&mut out, &(self.depth_format.0 as u32));
         put_pod(&mut out, &self.samples);
         put_pod(&mut out, &u32::from(self.depth_bounds));
         put_pod(&mut out, &self.title_targets);
-        put_pod(&mut out, &self.title_depth_format);
+        put_pod(&mut out, &(self.title_depth_format.0 as u32));
         out
     }
 }
@@ -459,5 +512,41 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// A state's bytes are its fields, each where d3d12.h has it, and what the title's stack left in the structs'
+    /// padding is not in them.
+    #[test]
+    fn bytes_are_the_fields_without_the_padding() {
+        // A different value in each field's bytes, as they lie in memory; padding bytes too.
+        fn fill<T: Copy>(v: &mut T, from: usize) -> Vec<u8> {
+            let bytes: Vec<u8> = (0..size_of::<T>()).map(|i| ((from + i) % 251 + 1) as u8).collect();
+            // SAFETY: plain C structs of integers: every byte pattern is a value.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), std::ptr::from_mut(v).cast::<u8>(), bytes.len()) };
+            bytes
+        }
+        let mut g = GraphicsState { inputs: vec![element(DXGI_FORMAT(41), 12)], ..GraphicsState::default() };
+        let mut want = fill(&mut g.blend, 0);
+        want.extend(fill(&mut g.sample_mask, 7));
+        want.extend(fill(&mut g.rasterizer, 50));
+        let depth = want.len();
+        want.extend(fill(&mut g.depth, 100));
+        for pad in (0..8).map(|t| 8 + 40 * t + 37..8 + 40 * t + 40).chain(std::iter::once(depth + 18..depth + 20)) {
+            want[pad].fill(0);
+        }
+        want.extend([1, 0, 0, 0, 8, 0, 0, 0]);
+        want.extend(b"TEXCOORD");
+        want.extend([0; 8]);
+        want.extend([0u32, 41, 0, 12, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        want.extend(fill(&mut g.strip_cut, 11));
+        want.extend(fill(&mut g.topology, 22));
+        want.extend(fill(&mut g.targets, 33));
+        want.extend(fill(&mut g.depth_format, 44));
+        want.extend(fill(&mut g.samples, 55));
+        g.depth_bounds = true;
+        want.extend([1, 0, 0, 0]);
+        want.extend(fill(&mut g.title_targets, 66));
+        want.extend(fill(&mut g.title_depth_format, 77));
+        assert_eq!(g.to_bytes(), want);
     }
 }

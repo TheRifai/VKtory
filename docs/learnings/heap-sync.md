@@ -46,7 +46,7 @@
 - **Not covered, older than this (issue #118):** a heap made or released while another thread submits (its slots can go out before
   vkback knows the heap), and a heap made where a released one was: vkback keeps the old heap's entries in
   `slot_cache` and the descriptor buffers.
-- **Not covered, older than this, not searched for:** two live shader-visible heaps over the same memory. A call's slot is
+- **Not covered, older than this, not searched for (disroot issue #139):** two live shader-visible heaps over the same memory. A call's slot is
   sent and marked for the first of them only (`descriptor::mirror`).
 
 ## State of 2026-11-27

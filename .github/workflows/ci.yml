@@ -74,6 +74,11 @@ jobs:
         working-directory: greenfield/vkback/translate
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The test run below builds victory-gpu natively only as a test binary, and clippy above builds it for Windows: an
+      # item gated cfg(any(windows, test)) but read from a module built on every target would pass both (#111).
+      - name: Check, victory-gpu natively
+        run: cargo check -p victory-gpu --locked
+
       # Every test suite runs through tools/testcount/testcount.py: the suite's command from
       # tools/testcount/counts.toml, then a failure when a test binary ran fewer tests than its floor there
       # (a test that silently stopped running: compiled out, renamed out of a filter, its binary not run).

@@ -145,13 +145,61 @@ impl Tail {
     }
 }
 
+/// `D3D12_RENDER_TARGET_BLEND_DESC`: two flags, the colour and alpha factors and operations, the logic operation, then
+/// the write mask, a byte.
+#[repr(C)]
+struct TargetBlend {
+    words: [u32; 9],
+    write_mask: u8,
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC`: the depth test and the stencil enable, the masks, a byte each, the two faces.
+#[repr(C)]
+struct DepthStencil {
+    words: [u32; 4],
+    read_mask: u8,
+    write_mask: u8,
+    faces: [[u32; 4]; 2],
+}
+
+/// The part before the input elements: `D3D12_BLEND_DESC`, the sample mask, `D3D12_RASTERIZER_DESC`, the depth and
+/// stencil state, the count of input elements.
+#[repr(C)]
+struct Head {
+    blend_flags: [u32; 2],
+    targets: [TargetBlend; RENDER_TARGETS],
+    sample_mask: u32,
+    rasterizer: [u32; 11],
+    depth: DepthStencil,
+    inputs: u32,
+}
+
+/// The bytes of [`Head`] that no field has: 3 after each target's write mask, 2 after the stencil masks.
+fn padding() -> impl Iterator<Item = std::ops::Range<usize>> {
+    use std::mem::offset_of;
+    let after = |at, byte, end| at + byte + 1..at + end;
+    (0..RENDER_TARGETS)
+        .map(move |t| after(offset_of!(Head, targets) + t * size_of::<TargetBlend>(), offset_of!(TargetBlend, write_mask), size_of::<TargetBlend>()))
+        .chain(std::iter::once(after(offset_of!(Head, depth), offset_of!(DepthStencil, write_mask), offset_of!(DepthStencil, faces))))
+}
+
+/// Clears the padding in a state blob. The title fills its descriptions on its stack, so a recording holds whatever was
+/// there, and one state named by its bytes has many names. [`GraphicsState::parse`] reads none of these bytes
+/// (tested byte by byte below). A blob too short to parse stays as it is. Other bytes `parse` skips are left alone, they
+/// are the same in every run: an input element's name pointer (sent as null) and the host formats of a blob that has
+/// the title's.
+pub fn clear_padding(b: &mut [u8]) {
+    if b.len() >= size_of::<Head>() {
+        padding().for_each(|r| b[r].fill(0));
+    }
+}
+
 impl GraphicsState {
     pub fn parse(b: &[u8]) -> Result<GraphicsState, GraphicsStateError> {
+        use std::mem::offset_of;
         use GraphicsStateError::{Malformed, RenderTargetCount};
 
-        const BLEND: usize = 8 + RENDER_TARGETS * 40;
-        let fixed = BLEND + 4 + 44 + 52 + 4;
-        if b.len() < fixed {
+        if b.len() < size_of::<Head>() {
             return Err(Malformed);
         }
         let mut blend = [RtBlend {
@@ -181,15 +229,10 @@ impl GraphicsState {
                 write_mask: b[o + 36],
             };
         }
-        let mut at = BLEND;
-        let sample_mask = u32_at(b, at);
-        at += 4;
-        let r = at;
-        at += 44;
-        let d = at;
-        at += 52;
-        let n = u32_at(b, at) as usize;
-        at += 4;
+        let sample_mask = u32_at(b, offset_of!(Head, sample_mask));
+        let (r, d) = (offset_of!(Head, rasterizer), offset_of!(Head, depth));
+        let n = u32_at(b, offset_of!(Head, inputs)) as usize;
+        let mut at = size_of::<Head>();
         if n > 64 {
             return Err(Malformed);
         }
@@ -274,6 +317,59 @@ mod tests {
         w(&mut b, &[1]);
         w(&mut b, &[86, 10, 0, 0, 0, 0, 0, 0, 2, 118]);
         b
+    }
+
+    /// `blob` with one input element, every byte of it set to something `parse` takes.
+    fn full_blob() -> Vec<u8> {
+        let mut b = blob();
+        let tail = b.split_off(size_of::<Head>());
+        b[std::mem::offset_of!(Head, inputs)] = 1;
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(b"POSITION");
+        b.extend_from_slice(&[0; 8]);
+        [0u32, 6, 0, 12, 0, 0].iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        b.extend_from_slice(&tail);
+        b
+    }
+
+    /// The one rule of `clear_padding`, byte by byte: a byte it clears changes nothing `parse` gives, and a byte
+    /// `parse` reads is never cleared, so it still tells two states apart.
+    #[test]
+    fn padding_is_cleared_and_no_byte_that_is_read() {
+        let base = full_blob();
+        let parsed = GraphicsState::parse(&base).unwrap();
+        let mut clean = base.clone();
+        clear_padding(&mut clean);
+        assert_eq!(GraphicsState::parse(&clean).as_ref(), Ok(&parsed));
+        let mut cleared = vec![];
+        for i in 0..base.len() {
+            let mut all = true;
+            for bit in [0x01u8, 0x80] {
+                let mut b = base.clone();
+                b[i] ^= bit;
+                let read = GraphicsState::parse(&b).as_ref() != Ok(&parsed);
+                let mut c = b.clone();
+                clear_padding(&mut c);
+                assert!(!read || c != clean, "byte {i} is read and was cleared");
+                assert_eq!(GraphicsState::parse(&c), GraphicsState::parse(&b), "byte {i}: clearing changed the state");
+                all &= c == clean;
+            }
+            if all {
+                cleared.push(i);
+            }
+        }
+        // d3d12.h: a 40-byte target with its write mask at 36, after two flags; the depth state at 376, its masks at 16 and 17.
+        let want: Vec<usize> = (0..8).flat_map(|t| 8 + 40 * t + 37..8 + 40 * t + 40).chain(394..396).collect();
+        assert_eq!(cleared, want);
+    }
+
+    #[test]
+    fn a_blob_too_short_to_parse_is_left_alone() {
+        let b = vec![0xffu8; size_of::<Head>() - 1];
+        let mut c = b.clone();
+        clear_padding(&mut c);
+        assert_eq!(c, b);
+        clear_padding(&mut []);
     }
 
     #[test]

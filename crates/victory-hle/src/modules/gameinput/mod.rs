@@ -366,6 +366,8 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// F1-F12 held at the last poll, for [`hotkeys_down`].
+    hotkeys_held: std::sync::atomic::AtomicU16,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -383,16 +385,13 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// F1-F12 held at the last poll (bit i = F(i+1)), for [`hotkeys_down`].
-static HOTKEYS_HELD: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-
 /// The F1-F12 keys (virtual-key codes 0x70-0x7B) that went down since the last poll: vkback's hotkeys
 /// (greenfield/vkback hotkey.rs maps them to actions, e.g. F9 = mark). They still reach the title as keys.
-/// Only the poll thread calls this.
-fn hotkeys_down(keys: &[KeyState]) -> Vec<u8> {
+/// `was_held` is the hub's own F1-F12 at its last poll (bit i = F(i+1)). Only the poll thread calls this.
+fn hotkeys_down(was_held: &std::sync::atomic::AtomicU16, keys: &[KeyState]) -> Vec<u8> {
     use std::sync::atomic::Ordering::Relaxed;
-    let held = keys.iter().filter(|k| (0x70..=0x7B).contains(&k.virtual_key)).fold(0u16, |m, k| m | 1 << (k.virtual_key - 0x70));
-    let new = held & !HOTKEYS_HELD.swap(held, Relaxed);
+    let down = keys.iter().filter(|k| (0x70..=0x7B).contains(&k.virtual_key)).fold(0u16, |m, k| m | 1 << (k.virtual_key - 0x70));
+    let new = down & !was_held.swap(down, Relaxed);
     (0..12u8).filter(|i| new & 1 << i != 0).map(|i| 0x70 + i).collect()
 }
 
@@ -411,6 +410,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            hotkeys_held: Default::default(),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -453,7 +453,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.scripted())
         };
-        for vk in hotkeys_down(&keys) {
+        for vk in hotkeys_down(&self.hotkeys_held, &keys) {
             victory_gpu::hotkey(vk);
         }
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, scripted);
@@ -1407,14 +1407,25 @@ mod tests {
         }
     }
 
+    /// A hub holds its own keys: another hub's poll (another test's) does not send a held key again (#96).
+    #[test]
+    fn another_hubs_poll_does_not_resend_a_held_hotkey() {
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(0x78)];
+        hub.poll();
+        fake();
+        assert_eq!(hotkeys_down(&hub.hotkeys_held, &[key(0x78)]), Vec::<u8>::new());
+    }
+
     #[test]
     fn hotkeys_are_sent_once_per_press() {
-        assert_eq!(hotkeys_down(&[key(0x78), key(0x41)]), vec![0x78]);
-        assert_eq!(hotkeys_down(&[key(0x78)]), Vec::<u8>::new());
-        assert_eq!(hotkeys_down(&[key(0x7B), key(0x78)]), vec![0x7B]);
-        assert_eq!(hotkeys_down(&[]), Vec::<u8>::new());
-        assert_eq!(hotkeys_down(&[key(0x78)]), vec![0x78]);
-        hotkeys_down(&[]);
+        let held = Default::default();
+        let down = |keys: &[KeyState]| hotkeys_down(&held, keys);
+        assert_eq!(down(&[key(0x78), key(0x41)]), vec![0x78]);
+        assert_eq!(down(&[key(0x78)]), Vec::<u8>::new());
+        assert_eq!(down(&[key(0x7B), key(0x78)]), vec![0x7B]);
+        assert_eq!(down(&[]), Vec::<u8>::new());
+        assert_eq!(down(&[key(0x78)]), vec![0x78]);
     }
 
     fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {
