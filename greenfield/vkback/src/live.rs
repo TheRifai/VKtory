@@ -31,6 +31,8 @@ mod liststage;
 mod slots;
 #[cfg(test)]
 pub(crate) mod twinslots;
+#[cfg(test)]
+mod supersedesame;
 mod storestart;
 mod present;
 pub use liststage::{Decoded, Decoder};

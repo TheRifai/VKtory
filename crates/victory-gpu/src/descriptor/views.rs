@@ -20,11 +20,14 @@ use super::*;
 /// after four minutes of play, 1,047 MB with the index, and 11,000 more
 /// every second (run 65). So the two kinds that carry an address are not
 /// entries any more: their records name them whole ([`constant_words`],
-/// [`placed_words`]), and the table holds only what is bounded: views of
-/// resource objects (freed with the resource), samplers (as many as there
-/// are sampler states), and the shapes of placed views (their descriptions
-/// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// [`placed_words`]), and the table holds views of resource objects (freed
+/// with the resource), samplers (as many as there are sampler states), and
+/// the shapes of placed views (their descriptions without the address and the
+/// junk between their fields, `clean`). Nothing frees a shape, and their
+/// number is not bounded yet: a buffer view's shape holds its size, its
+/// stride and the buffer's size, and the title cuts buffers of ever new
+/// sizes (docs/learnings/view-table.md). Past [`SHAPES`] a placed view is an
+/// entry, kept for the run.
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 pub(super) struct Views {
     /// Each entry's view and generation.
@@ -122,11 +125,12 @@ pub(super) fn constant_of(i: u32, generation: u32) -> View {
 }
 
 /// A placed view's shape and its address. The resource description's
-/// filler words are not part of it (`crate::resource::without_filler`):
-/// the title leaves stack garbage there, and every new value made a new
-/// shape (569 shapes became 321,829 in twelve minutes of play, each a
-/// record nobody would name again). A view read back from its record has
-/// them zeroed, as the texture it names is keyed anyway.
+/// filler words are not part of it (`crate::resource::without_filler`),
+/// with `VICTORY_VIEW_CLEAN=0` as without: the title leaves stack garbage
+/// there, and every new value made a new shape (569 shapes became 321,829
+/// in twelve minutes of play, each a record nobody would name again). A
+/// view read back from its record has them zeroed, as the texture it names
+/// is keyed anyway.
 pub(super) fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);

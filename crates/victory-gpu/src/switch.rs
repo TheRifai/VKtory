@@ -98,6 +98,20 @@ pub(crate) static DISPLAY_MODE: Switch<(u32, u32)> = Switch::new(
     },
 );
 
+// Owner: victory-gpu view table. `0` leaves the words no field covers in placed
+// views' descriptions (`descriptor::clean`), for picture and speed comparisons.
+// Remove once buffer views carry their size in the record (the other half of the
+// table's growth, docs/learnings/view-table.md) and that change passed its checks.
+pub(crate) static VIEW_CLEAN: Switch<bool> = Switch::new(
+    "VICTORY_VIEW_CLEAN",
+    || true,
+    |s| match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("expected 0 or 1".to_owned()),
+    },
+);
+
 /// Validates the switches used by victory-gpu before the title is read.
 /// An injected lookup checks values without changing their startup cache.
 pub fn validate_switches(
@@ -105,8 +119,8 @@ pub fn validate_switches(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let switches: [&dyn SwitchCheck; 6] = [
-            &VIEW_THREADS, &FAST_CORES, &SHADER_KEY, &VKBACK_DEDUPE, &GUARD_REST, &DISPLAY_MODE,
+        let switches: [&dyn SwitchCheck; 7] = [
+            &VIEW_THREADS, &FAST_CORES, &SHADER_KEY, &VKBACK_DEDUPE, &GUARD_REST, &DISPLAY_MODE, &VIEW_CLEAN,
         ];
         validate_switch_list(&switches, lookup)
     }
@@ -179,6 +193,17 @@ mod tests {
         for bad in ["", "-1", "1.5", "four", "4294967296"] {
             let err = FAST_CORES.parse_raw(Ok(bad.into())).unwrap_err();
             assert!(err.contains("VICTORY_FAST_CORES") && err.contains(&format!("{bad:?}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn view_clean_is_on_unless_switched_off() {
+        assert_eq!(VIEW_CLEAN.parse_raw(Err(VarError::NotPresent)), Ok(true));
+        assert_eq!(VIEW_CLEAN.parse_raw(Ok("0".into())), Ok(false));
+        assert_eq!(VIEW_CLEAN.parse_raw(Ok("1".into())), Ok(true));
+        for bad in ["", "off", "2"] {
+            let err = VIEW_CLEAN.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_VIEW_CLEAN") && err.contains(&format!("{bad:?}")), "{err}");
         }
     }
 
