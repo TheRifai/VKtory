@@ -393,14 +393,25 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
+        // Released on the way out, a panic in `f` included.
+        let _held = Held(self);
+        f()
+    }
+}
+
+/// One level of a [`LoaderLock`] held; dropping it gives it up.
+#[cfg(windows)]
+struct Held<'a>(&'a LoaderLock);
+
+#[cfg(windows)]
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
         owner.1 -= 1;
         if owner.1 == 0 {
             owner.0 = None;
-            self.free.notify_one();
+            self.0.free.notify_one();
         }
-        result
     }
 }
 
@@ -460,6 +471,21 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn loader_lock_is_released_when_the_holder_panics() {
+        let lock = Arc::new(super::LoaderLock::default());
+        let theirs = lock.clone();
+        let holder = std::thread::spawn(move || {
+            theirs.hold(|| theirs.hold(|| panic!("inside the lock")))
+        });
+        assert!(holder.join().is_err());
+        // Another thread gets it: checked with a timeout, so that a lock
+        // left held fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || lock.hold(|| tx.send(()).unwrap()));
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     }
 
     #[test]
