@@ -40,7 +40,7 @@ pub(crate) fn sync_heaps() {
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut job_ns = [0u64; 3];
-    let mut short = [0u64; 2];
+    let mut short = 0u64;
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -115,19 +115,14 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
-        // What a call sent since the last round and no look at a page took along.
-        let mut left = SyncPart::default();
-        // SAFETY: the looks are done (`each_view` returns after the last), and no other sync has `copied`.
-        unsafe { sent.send_left(&copied, start, step, &mut left.finds) };
-        let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len() + 1);
+        let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len());
         let mut unread = Vec::new();
-        for part in found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner())).chain([left]) {
+        for part in found.into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner())) {
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
-            short[0] += part.finds.unread.len() as u64;
-            short[1] += part.finds.kept;
+            short += part.finds.unread.len() as u64;
             mirrored += part.finds.found;
             unread.extend(part.finds.unread);
             for (ns, n) in job_ns.iter_mut().zip(part.finds.ns) {
@@ -162,15 +157,12 @@ pub(crate) fn sync_heaps() {
     for (count, n) in SYNC_JOBS_NS.iter().zip(job_ns) {
         count.fetch_add(n, Relaxed);
     }
-    for (all, n) in SYNC_SHORT.iter().zip(short) {
-        all.fetch_add(n, Relaxed);
-    }
+    SYNC_SHORT.fetch_add(short, Relaxed);
 }
 
 /// Since the last frame line, over all rounds: pages (4 KiB) [`sync_heaps`]
-/// could not read, and slots marked to be sent again that it could not read.
-/// The next round looks at them again, at the cost of a fault each.
-static SYNC_SHORT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// could not read. The next round looks at them again, at the cost of a fault each.
+static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How often [`sync_heaps`] got no answer to what was written.
 pub(super) static NO_ANSWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -248,9 +240,9 @@ pub(crate) fn sync_line(frames: f64) {
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
-    let short = [0, 1].map(|i| SYNC_SHORT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if short != [0, 0] {
-        tracing::info!("the heaps' records that could not be read, looked at again next round, a fault each (per frame): {:.1} pages of 4 KiB, {:.1} slots a call sent", short[0] as f64 / frames, short[1] as f64 / frames);
+    let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if short != 0 {
+        tracing::info!("the heaps' records that could not be read, looked at again next round, a fault each (per frame): {:.1} pages of 4 KiB", short as f64 / frames);
     }
     if pages == 0 {
         return;

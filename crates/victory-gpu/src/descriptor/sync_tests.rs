@@ -2,7 +2,7 @@
 //! own calls and byte copies go in; [`Title`] applies the slot events in order, as vkback does.
 //!
 //! The rule under test: after an Execute, a slot holds the words last remembered for it, or its page is still marked
-//! written or kept as not read yet, or it is marked to be sent again. So once the title stops writing, one more Execute makes every slot right.
+//! written or kept as not read yet. So once the title stops writing, one more Execute makes every slot right.
 
 use super::{Heap, VIEW_TAG, copy_simple, create_heap, create_placed_srv};
 use crate::object::{S_OK, This, guid};
@@ -25,15 +25,13 @@ pub(crate) mod pause {
     pub(crate) const LOOKED: usize = 1;
     /// An Execute took the waiting slots and has not written them yet.
     pub(crate) const TAKEN: usize = 2;
-    /// The marked slots of a block that no look at a page took along were read again and are not numbered yet.
-    pub(crate) const READ_AGAIN: usize = 3;
     /// A call's own sending read a slot's words and has not numbered them yet.
-    pub(crate) const CALL_READ: usize = 4;
+    pub(crate) const CALL_READ: usize = 3;
     /// A slot is being marked to be sent again: its word of marks was read and is not written yet.
-    pub(crate) const MARKING: usize = 5;
+    pub(crate) const MARKING: usize = 4;
 
     type Step = Box<dyn FnOnce() + Send>;
-    static AT: [Mutex<Option<Step>>; 6] = [const { Mutex::new(None) }; 6];
+    static AT: [Mutex<Option<Step>>; 5] = [const { Mutex::new(None) }; 5];
 
     pub(super) fn set(at: usize, step: impl FnOnce() + Send + 'static) {
         *AT[at].lock().unwrap() = Some(Box::new(step));
@@ -247,17 +245,26 @@ fn a_record_put_back_after_a_call_changed_it_is_sent() {
     assert_eq!(t.wrong(), []);
 }
 
-/// A call's write marks the page its slot is on, so the look at that page sends the slot again: nothing is left to the
-/// thread that submits.
+/// The title copies a record onto itself: nothing is written (`VICTORY_SAME_RECORDS`), so no look comes by the slot, and what
+/// went out is what was remembered. Where the same record got there as bytes the sync has not seen, the call sends words
+/// the sync does not know, and the record put back afterwards must go out all the same.
 #[test]
-fn a_slot_a_call_wrote_goes_out_with_its_page() {
+fn a_record_copied_onto_itself_leaves_every_slot_right() {
     let t = Title::new();
-    let before = super::sent::left();
-    for slot in [5, 6, 2000, COUNT - 1] {
-        copy_simple(std::ptr::null(), 1, t.at(slot), std::ptr::from_ref(&t.views[1]) as u64, 0);
+    let (v, n) = (t.views[0], t.views[1]);
+    let onto_itself = |slot: u32| copy_simple(std::ptr::null(), 1, t.at(slot), std::ptr::from_ref(&get(t.at(slot))) as u64, 0);
+    for slot in [5, 6] {
+        put(t.at(slot), v);
     }
     execute(1);
-    assert_eq!(super::sent::left(), before);
+    onto_itself(5);
+    put(t.at(6), n);
+    onto_itself(6);
+    assert_eq!(t.held(6), Some(words(v)), "not sent before an Execute");
+    execute_without_sync(1);
+    assert_eq!((t.held(5), t.held(6)), (Some(words(v)), Some(words(n))), "the calls' own sending");
+    put(t.at(6), v);
+    execute(1);
     assert_eq!(t.wrong(), []);
 }
 
@@ -313,11 +320,6 @@ fn the_later_read_wins(step: usize, first: fn(usize, u64), second: fn(usize, u64
     let t = Title::new();
     let (v, n, at, heap) = (t.views[0], t.views[1], t.at(5), t.heap as usize);
     put(at, v);
-    if step == pause::READ_AGAIN {
-        // The page is no longer marked written, the slot is marked: only the sending of what is left reads it in the round below.
-        execute(1);
-        call_sends(heap, 5, at);
-    }
     let other = meanwhile(step, move || {
         put(at, n);
         second(heap, at);
@@ -331,11 +333,6 @@ fn the_later_read_wins(step: usize, first: fn(usize, u64), second: fn(usize, u64
 #[test]
 fn a_call_that_reads_after_a_look_has_the_higher_number() {
     the_later_read_wins(pause::COMPARED, |_, _| execute(1), |heap, at| call_sends(heap, 5, at));
-}
-
-#[test]
-fn a_call_that_reads_after_a_sending_again_has_the_higher_number() {
-    the_later_read_wins(pause::READ_AGAIN, |_, _| execute(1), |heap, at| call_sends(heap, 5, at));
 }
 
 #[test]

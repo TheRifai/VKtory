@@ -3,8 +3,7 @@
 ## Current state (2026-12-14): what the sync remembers is what it sent
 
 - **The rule:** after an Execute, for each slot of a watched heap, the words vkback has are the ones the sync
-  last saw, or the slot's page is still marked written (or kept as not read yet), or the slot is marked to be
-  sent again. So a slot the title stops writing is right after one more Execute (once its page can be read;
+  last saw, or the slot's page is still marked written (or kept as not read yet). So a slot the title stops writing is right after one more Execute (once its page can be read;
   one case is not covered, see issue #123 below).
   Tests: `descriptor/sync_tests.rs` (the events applied in order as vkback does, held against title memory).
 - **Eight ways around it are closed,** each with a test. On the code before (e17b78f) six of the tests fail and the
@@ -13,7 +12,7 @@
 
   | Way | Closed by |
   |---|---|
-  | A call's own sending was unknown to the sync: a record put back after it looked unchanged | `SentSlots::send` marks the slot, the next sync sends it again |
+  | A call's own sending was unknown to the sync: a record put back after it looked unchanged | `SentSlots::send` marks the slot, the next look at its page sends it again |
   | The record was read once to compare and once more to send | `Copied::read`: one read, remembered and sent |
   | A watch query without an answer read as "nothing written" | `Tracked::take` gives `None`: the whole heap is read |
   | A sync's older words go out after a call's newer ones | the mark again; healed by the page compare before, for a view only |
@@ -29,10 +28,10 @@
   given back, it holds zeros, and no write marks it. Whether the title does this to a heap in use is not known; the
   frame line "the heaps' records that could not be read" counts the pages (no line: none).
 - **Who sends a marked slot again:** the sync's look at its page, under the same lock as the compare
-  (`SentSlots::look`); the call's write put that page among the written ones. What no look came by
-  (`SentSlots::send_left`) the submitting thread sends itself. First that thread sent all of them: at most 4,400
-  slots and 0.25 ms a frame in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the boat (2026-12-14,
-  ba5b100).
+  (`SentSlots::look`). A mark on a page no look comes by waits, and may: nothing was written there since the last
+  look, so what the call read and sent are the words that look remembered. (A record the title copies onto itself
+  writes nothing, `VICTORY_SAME_RECORDS`.) First the submitting thread sent all marked slots: at most 4,400 a frame and
+  0.25 ms in the city, 6,635 and 0.33 in the prison, 5,102 and 0.34 on the boat (2026-12-14, ba5b100).
 - **Not covered (issue #123):** a page the title takes away and gives back between two syncs, with nothing else
   written on it. It holds zeros then, no write marks it, and vkback keeps the views it had.
 - **Not covered, older than this (issue #118):** a heap made or released while another thread submits (its slots can go out before
