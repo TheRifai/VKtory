@@ -8,6 +8,7 @@ use crate::WeatherFix;
 
 use crate::RainRange;
 
+use crate::{BlockTaker, FrameBlocks};
 
 pub(crate) const BUILD: Build = Build {
     label: "Series X 1.0.2.1",
@@ -21,6 +22,7 @@ pub(crate) const BUILD: Build = Build {
 
     rain_range: Some(RAIN_RANGE),
 
+    frame_blocks: Some(FRAME_BLOCKS),
 
     sites: SITES,
 };
@@ -122,5 +124,30 @@ const RAIN_RANGE: RainRange = RainRange {
     range: 0xf50,
 };
 
+/// The frame's blocks of view descriptors. First pointed at by HioShan (VIctory-xmem-bazzite f70e028),
+/// GPL-3.0; the calls are ours. Checked in the executable on 2026-12-14 (docs/learnings/title-bug-fixes.md).
+const FRAME_BLOCKS: FrameBlocks = FrameBlocks {
+    takers: [
+        BlockTaker {
+            take: Call { what: "frame blocks: count a block taken", rva: 0x4a45, bytes: [0xe8, 0x26, 0x6a, 0xe9, 0x04], target: 0x4e9b470 },
+            share: [
+                Call { what: "frame blocks: time the wait for a share", rva: 0x4a14, bytes: [0xe8, 0x37, 0x30, 0x03, 0x00], target: 0x37a50 },
+                Call { what: "frame blocks: time the second wait for a share", rva: 0x4ad2, bytes: [0xe8, 0x79, 0x2f, 0x03, 0x00], target: 0x37a50 },
+            ],
+            wait_begins: Call { what: "frame blocks: a wait for a free block begins", rva: 0x4aec, bytes: [0xe8, 0xaf, 0x57, 0x10, 0x00], target: 0x10a2a0 },
+            after_sleep: Call { what: "frame blocks: time the wait for a free block", rva: 0x4b09, bytes: [0xe8, 0xb2, 0x55, 0x10, 0x00], target: 0x10a0c0 },
+        },
+        BlockTaker {
+            take: Call { what: "frame blocks: count a block taken", rva: 0x31c25, bytes: [0xe8, 0x36, 0x6d, 0x08, 0x05], target: 0x50b8960 },
+            share: [
+                Call { what: "frame blocks: time the wait for a share", rva: 0x31bf4, bytes: [0xe8, 0x57, 0x5e, 0x00, 0x00], target: 0x37a50 },
+                Call { what: "frame blocks: time the second wait for a share", rva: 0x31cb9, bytes: [0xe8, 0x92, 0x5d, 0x00, 0x00], target: 0x37a50 },
+            ],
+            wait_begins: Call { what: "frame blocks: a wait for a free block begins", rva: 0x31cd3, bytes: [0xe8, 0xc8, 0x85, 0x0d, 0x00], target: 0x10a2a0 },
+            after_sleep: Call { what: "frame blocks: time the wait for a free block", rva: 0x31ceb, bytes: [0xe8, 0xd0, 0x83, 0x0d, 0x00], target: 0x10a0c0 },
+        },
+    ],
+    made: 0x75df1c8,
+};
 
 const SITES: &[Site] = &[];

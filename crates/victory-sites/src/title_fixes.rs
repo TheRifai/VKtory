@@ -101,3 +101,28 @@ impl RainRange {
     }
 }
 
+/// One of the two functions that take a frame block.
+#[derive(Debug)]
+pub struct BlockTaker {
+    /// The first try to take one.
+    pub take: Call,
+    /// The two waits for a share.
+    pub share: [Call; 2],
+    /// The wait for a free block: its begin, and the mark after each millisecond.
+    pub wait_begins: Call,
+    pub after_sleep: Call,
+}
+
+/// The blocks of view descriptors a frame is recorded with (victory-loader `title_fixes/frame_blocks.rs`).
+#[derive(Debug)]
+pub struct FrameBlocks {
+    pub takers: [BlockTaker; 2],
+    /// How many were made (`u32`).
+    pub made: usize,
+}
+
+impl FrameBlocks {
+    pub fn calls(&self) -> impl Iterator<Item = &Call> {
+        self.takers.iter().flat_map(|t| [&t.take, &t.share[0], &t.share[1], &t.wait_begins, &t.after_sleep])
+    }
+}

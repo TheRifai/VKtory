@@ -58,6 +58,8 @@ fxceless (BC7 rotation in BCPack).
 - Rain height range (`VICTORY_RAIN_RANGE`, `title_fixes/rain.rs`): adapted from larp `rainrange.rs` (gamingwithhomie)
   and Mandy `title_fixes.rs` (e620718e4), GPL-3.0.
 
+- Frame blocks (`VICTORY_FRAME_BLOCKS`, `title_fixes/frame_blocks.rs`): the place from VIctory-xmem-bazzite (f70e028,
+  HioShan), GPL-3.0; the count is ours.
 
 - Timed pad lines in the keys file (`crates/victory-hle/src/modules/gameinput/script.rs`,
   `gameinput/mod.rs`): own implementation, no code copied. Studied: ReVIctory's step runner pad

@@ -32,6 +32,7 @@ mod weather;
 
 mod rain;
 
+mod frame_blocks;
 
 use block::Block;
 
@@ -54,6 +55,8 @@ pub(crate) unsafe fn start(base: usize, hash: &blake3::Hash) {
     // SAFETY: from this function's contract; the places are this build's.
     counts.extend(unsafe { rain::start(base, build.and_then(|b| b.rain_range.as_ref())) });
 
+    // SAFETY: from this function's contract; the places are this build's.
+    counts.extend(unsafe { frame_blocks::start(base, build.and_then(|b| b.frame_blocks.as_ref())) });
 
     report::every_ten_seconds(counts);
 }

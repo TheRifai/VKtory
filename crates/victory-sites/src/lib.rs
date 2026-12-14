@@ -17,6 +17,7 @@ pub use title_fixes::WeatherFix;
 
 pub use title_fixes::RainRange;
 
+pub use title_fixes::{BlockTaker, FrameBlocks};
 
 /// One build of the title executable we have facts for.
 #[derive(Debug)]
@@ -39,6 +40,8 @@ pub struct Build {
     /// The rain's height range (`VICTORY_RAIN_RANGE`, off by default).
     pub rain_range: Option<RainRange>,
 
+    /// The frame's blocks of view descriptors (`VICTORY_FRAME_BLOCKS`, off by default).
+    pub frame_blocks: Option<FrameBlocks>,
 
     /// Functions the diagnostics hook engine may count (`VICTORY_HOOKS`).
     pub sites: &'static [Site],
@@ -171,6 +174,7 @@ mod tests {
 
         calls.extend(b.rain_range.iter().flat_map(|r| r.calls()));
 
+        calls.extend(b.frame_blocks.iter().flat_map(|f| f.calls()));
 
         calls
     }

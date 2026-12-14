@@ -74,6 +74,21 @@ own functions with a calendar of ours:
   number and is judged when the next one closes it. The last copy of a run proves nothing and is printed apart: judge by
   the last line in which it is drawn and built, or neither, and the very last line must say 0 split too.
 
+## `VICTORY_FRAME_BLOCKS` (0, count): the blocks of view descriptors a frame is recorded with
+
+- **What it is:** the title makes 32 blocks of 256 KB for its recording threads, once at the start (the 32 is in
+  +0x5c5ff00, at +0x5c5ff4a). Two twin functions take one (+0x49b0, +0x31b90). A thread waits when its share is used
+  up (+0x37a50), or, when no block is free, in steps of one millisecond.
+- **No claim about speed.** Whether any thread waits with our layer is not known. `count` counts the blocks taken and
+  times both waits.
+- **96 blocks would stop the renderer today, so there is no switch for it.** The blocks are the last part of the
+  title's view heap (+0x5c5ff00 sizes it, +0x5cabb00 makes it). 32 blocks of 256 KB at 32 bytes a slot are 262,144 of
+  its 1,245,184 slots; 96 make it 1,769,472. vkback's `HEAP_SLOTS` is exactly 1,245,184: it refuses to make a bigger
+  heap, and shaders read a slot past it as null. If `count` shows a wait worth removing, the order is: more slots in
+  vkback and the translator (a new `TRANSLATOR_VERSION`, so every shader is translated anew), then the 96.
+- **Not counted:** the wait for the lock of the list (+0x5c280), the work just before a wait (+0x2474f70, +0x581ce20),
+  and a submission's wait for a free place in the queue (+0x2a42d0: it takes one from a counter at +0x75e5ed8, then
+  gives the blocks back through +0x24749d0). More blocks would not shorten any of them.
 
 ## Rules
 
