@@ -367,6 +367,13 @@ impl VulkanBackend {
                         self.ahead_released(id, n, part);
                         continue;
                     }
+                    // Failed ahead of any draw: its first draw makes it itself (premake.rs).
+                    if let Err(e) = &r
+                        && self.ahead.as_ref().is_some_and(|a| a.book.failed_unasked(id, n))
+                    {
+                        self.ahead_failed(id, e, part);
+                        continue;
+                    }
                     let _ = self.pipe_made(id, r, part);
                 }
                 // The object went (or was made again) meanwhile.

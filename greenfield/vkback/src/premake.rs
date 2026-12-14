@@ -134,14 +134,18 @@ pub enum Ask {
     NotAhead,
     /// Built ahead and not done: kept for the asker, who waits for it as for any job.
     InFlight,
-    /// Built and let go already; its result is in the workers' done list: taken, then made again.
+    /// Over before anybody asked: built and let go, or failed. Its result is in the workers' done
+    /// list: taken, then made (again).
     Released,
 }
 
 struct Entry {
     n: u64,
     asked: bool,
+    /// Over, unasked: its result is in the done list.
     released: bool,
+    /// Over because the driver refused it ([`Book::failed_unasked`]).
+    failed: bool,
 }
 
 /// Counts since the start: `started == released + kept + failed + gone + in flight`.
@@ -174,7 +178,7 @@ impl Book {
     /// Request `n` for object `id` goes to the workers as a build ahead (before it is sent).
     pub fn start(&self, id: u64, n: u64) {
         let mut b = self.lock();
-        if b.jobs.insert(id, Entry { n, asked: false, released: false }).is_some() {
+        if b.jobs.insert(id, Entry { n, asked: false, released: false, failed: false }).is_some() {
             // An older request for the same object (made again by the title): its result is stale.
             b.counts.gone += 1;
         }
@@ -192,7 +196,10 @@ impl Book {
             return Ask::NotAhead;
         }
         if e.released {
-            b.jobs.remove(&id);
+            // A failed one stays in the book until its result is taken (`failed_unasked`).
+            if !e.failed {
+                b.jobs.remove(&id);
+            }
             return Ask::Released;
         }
         e.asked = true;
@@ -200,8 +207,8 @@ impl Book {
     }
 
     /// A worker made request `n` for `id` (`r`). Unasked and made: let go now (`destroy`), and the
-    /// renderer gets a null pipeline ([`released`]); asked, failed or not in the book: the result as
-    /// it is. `push` hands the result over while the book is locked, so it is in the done list
+    /// renderer gets a null pipeline ([`released`]); unasked and failed: the error, which is no
+    /// draw's ([`Book::failed_unasked`]); asked or not in the book: the result as it is. `push` hands the result over while the book is locked, so it is in the done list
     /// before an ask can see the choice.
     pub fn finish(&self, id: u64, n: u64, r: Result<vk::Pipeline, String>, destroy: impl FnOnce(vk::Pipeline), push: impl FnOnce(Done)) {
         let mut b = self.lock();
@@ -215,6 +222,12 @@ impl Book {
                 b.jobs.get_mut(&id).unwrap().released = true;
                 b.counts.released += 1;
                 push((id, n, Ok(vk::Pipeline::null())));
+            }
+            Err(e) if ours && !asked => {
+                let j = b.jobs.get_mut(&id).unwrap();
+                (j.released, j.failed) = (true, true);
+                b.counts.failed += 1;
+                push((id, n, Err(e)));
             }
             r => {
                 if ours {
@@ -232,6 +245,19 @@ impl Book {
         if b.jobs.get(&id).is_some_and(|e| e.n == n && e.released) {
             b.jobs.remove(&id);
         }
+    }
+
+    /// The renderer took a failed result of request `n` for `id`: whether no draw had asked for it
+    /// when it failed. Then the failure is not the pipeline's answer for the run: its first draw makes
+    /// it itself, and only that result counts (a failure met while 80,000 are being built, memory
+    /// for one, must not drop every later draw of the pipeline).
+    pub fn failed_unasked(&self, id: u64, n: u64) -> bool {
+        let mut b = self.lock();
+        let ours = b.jobs.get(&id).is_some_and(|e| e.n == n && e.failed);
+        if ours {
+            b.jobs.remove(&id);
+        }
+        ours
     }
 
     /// The title released object `id`.
@@ -885,10 +911,6 @@ impl crate::VulkanBackend {
 
     /// A build ahead was let go by its worker (`Book::finish`): its layouts go, its key is built.
     pub(crate) fn ahead_released(&mut self, id: u64, n: u64, part: crate::PartPipe) {
-        unsafe {
-            self.d.dev.destroy_pipeline_layout(part.layout, None);
-            self.d.dev.destroy_descriptor_set_layout(part.set2_layout, None);
-        }
         if let Some(a) = self.ahead.as_mut() {
             a.book.collected(id, n);
             if let (Some(key), Some(driver)) = (a.released(id), a.driver.clone()) {
@@ -897,6 +919,25 @@ impl crate::VulkanBackend {
                     self.note("build ahead: mark not stored", || e);
                 }
             }
+        }
+        self.ahead_out(id, part);
+    }
+
+    /// A build ahead failed before any draw asked for it ([`Book::failed_unasked`]): no mark, and not
+    /// in `pipe_failed`, so its first draw makes it itself.
+    pub(crate) fn ahead_failed(&mut self, id: u64, e: &str, part: crate::PartPipe) {
+        self.note("build ahead failed (made again at its first draw)", || format!("{id:#x}: {e}"));
+        if let Some(a) = self.ahead.as_mut() {
+            a.done_with(id);
+        }
+        self.ahead_out(id, part);
+    }
+
+    /// The end of a build ahead nobody asked for: its layouts go, and its description.
+    fn ahead_out(&mut self, id: u64, part: crate::PartPipe) {
+        unsafe {
+            self.d.dev.destroy_pipeline_layout(part.layout, None);
+            self.d.dev.destroy_descriptor_set_layout(part.set2_layout, None);
         }
         // Not used yet: out again, so that 84,000 descriptions do not stay (made at the first use).
         if self.warm_inserted.remove(&id) {
@@ -980,6 +1021,48 @@ mod tests {
         let c = b.counts();
         assert_eq!(c, Counts { started: 5, released: 1, kept: 1, failed: 1, gone: 2 });
         assert_eq!(c.started, c.released + c.kept + c.failed + c.gone + b.in_flight() as u64, "every start is accounted for");
+    }
+
+    /// A build ahead that failed before anybody asked is not the pipeline's answer: a draw that comes
+    /// before its result is taken is told to take it and make the pipeline itself, and the renderer
+    /// learns that the failure was nobody's. Once a draw had asked, the failure is its answer.
+    #[test]
+    fn an_unasked_failure_is_not_the_draws_answer() {
+        // Failed, then a draw asks before the result is taken.
+        let b = Book::default();
+        b.start(1, 10);
+        let (out, _) = finish(&b, 1, 10, Err("no memory".into()));
+        assert_eq!(out, [(1, 10, Err("no memory".into()))]);
+        assert_eq!(b.ask(1, 10), Ask::Released, "the draw does not wait for, or get, this failure");
+        assert!(b.failed_unasked(1, 10), "the result taken after the ask is still nobody's");
+        assert!(!b.failed_unasked(1, 10) && !b.holds(1), "taken once");
+        assert_eq!(b.ask(1, 10), Ask::NotAhead);
+
+        // Failed and taken, with no draw yet.
+        b.start(2, 11);
+        finish(&b, 2, 11, Err("no".into()));
+        assert_eq!(b.in_flight(), 0, "over: not on the workers");
+        assert!(!b.failed_unasked(2, 99), "another request's result");
+        assert!(b.failed_unasked(2, 11) && !b.holds(2));
+
+        // Asked while on the workers: the draw's own failure.
+        b.start(3, 12);
+        assert_eq!(b.ask(3, 12), Ask::InFlight);
+        finish(&b, 3, 12, Err("no".into()));
+        assert!(!b.failed_unasked(3, 12));
+
+        // Let go: not a failure. Never a build ahead: the same.
+        b.start(4, 13);
+        finish(&b, 4, 13, Ok(pipe(5)));
+        assert!(!b.failed_unasked(4, 13) && b.holds(4), "still to be collected");
+        assert!(!b.failed_unasked(9, 1));
+
+        // The object went before its result was taken: counted once.
+        b.start(5, 14);
+        finish(&b, 5, 14, Err("no".into()));
+        b.gone(5);
+        assert!(!b.failed_unasked(5, 14));
+        assert_eq!(b.counts(), Counts { started: 5, released: 1, kept: 0, failed: 4, gone: 0 });
     }
 
     /// An ask for a stale request (the title made the object again) is not a build ahead and
