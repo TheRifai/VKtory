@@ -21,6 +21,11 @@
 //! named, of none for `-` (the `loop-*` folders are keyed by a rule no build uses any more). The
 //! files stay; what is in the databases already is left alone, so it can be run again.
 //!
+//! `vk-store compact <source.sqlite> <new file>`: the store's source database again as `<new file>`, each state and
+//! each pipeline once (shaderstore/compact.rs: older builds stored one state under many names). The
+//! first file is opened to read only and stays as it is; putting the new one in its place is left to the user, with
+//! no game and no vk-store running.
+//!
 //! `vk-store stat [--check]`: what the databases hold; with `--check`, SQLite's integrity check.
 //!
 //! The store is `VKB_SHADER_STORE` or `~/.local/share/victory/shader-store`.
@@ -28,7 +33,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vkback::shader::{Containers, Tools};
-use vkback::shaderdb::{self, Db, Kind, Write};
+use vkback::shaderdb::{self, Batch, Db, Kind, Write};
 use vkback::shaderstore;
 
 fn main() {
@@ -41,9 +46,10 @@ fn main() {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
         Some("warm") if args.len() <= 2 => warm(&store),
         Some("import") => import(&store, &args[1..]),
+        Some("compact") if args.len() == 3 => compact(Path::new(&args[1]), Path::new(&args[2])),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         _ => {
-            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check]");
+            eprintln!("usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store compact <source.sqlite> <new file> | vk-store stat [--check]");
             std::process::exit(2);
         }
     };
@@ -61,33 +67,6 @@ fn container_name(name: &str) -> Option<(&str, &str)> {
 
 fn is_hash(h: &str) -> bool {
     h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Collects writes and writes them some MB a transaction: a kill loses little, and another
-/// process's writes get their turn.
-struct Batch {
-    db: Db,
-    waiting: Vec<Write>,
-    bytes: usize,
-}
-
-impl Batch {
-    fn new(path: &Path, kind: Kind) -> Result<Batch, String> {
-        Ok(Batch { db: Db::open(path, kind)?, waiting: vec![], bytes: 0 })
-    }
-
-    fn add(&mut self, w: Write, bytes: usize) -> Result<(), String> {
-        self.waiting.push(w);
-        self.bytes += bytes;
-        if self.bytes >= 8 << 20 || self.waiting.len() >= 512 { self.flush() } else { Ok(()) }
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
-        self.db.write(&self.waiting)?;
-        self.waiting.clear();
-        self.bytes = 0;
-        Ok(())
-    }
 }
 
 fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
@@ -226,10 +205,12 @@ fn import(store: &Path, folders: &[String]) -> Result<(), String> {
             _ => unreadable += 1,
         }
     }
-    let known_states: HashSet<String> = out.db.states()?.into_iter().map(|(h, _)| h).collect();
     for e in std::fs::read_dir(store.join("states")).into_iter().flatten().flatten() {
         let fname = e.file_name().to_string_lossy().into_owned();
-        let Some(h) = fname.strip_suffix(".bin").filter(|h| is_hash(h) && !known_states.contains(*h)) else { continue };
+        let Some(h) = fname.strip_suffix(".bin").filter(|h| is_hash(h)) else { continue };
+        if out.db.state(h)?.is_some() {
+            continue;
+        }
         match std::fs::read(e.path()) {
             Ok(blob) if shaderstore::hex(&shaderstore::hash16(&blob)) == h => {
                 let n = blob.len();
@@ -338,6 +319,29 @@ fn import_translations(dir: &Path, db: &Path, source: &Path, vertex: &HashSet<St
         out.db.count("shaders")?,
         out.db.count("dxil")?,
         out.db.count("rectgs")?,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn compact(from: &Path, to: &Path) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let c = shaderstore::compact(from, to)?;
+    let mb = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len()) as f64 / (1 << 20) as f64;
+    println!(
+        "vk-store compact: {} ({:.1} MB) -> {} ({:.1} MB), checked: {} containers, {} wanted shaders; {} of {} states, {} of {} pipelines are different ones ({} lines unreadable and left out, {} without their state kept as they were); {:.1} s",
+        from.display(),
+        mb(from),
+        to.display(),
+        mb(to),
+        c.containers,
+        c.wanted,
+        c.states,
+        c.states_before,
+        c.pipelines,
+        c.pipelines_before,
+        c.unreadable,
+        c.no_state,
         t0.elapsed().as_secs_f64()
     );
     Ok(())

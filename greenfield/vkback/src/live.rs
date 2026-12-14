@@ -514,7 +514,7 @@ impl Live {
                             // The shader store's writer gets each new container and state blob
                             // (shaderstore.rs).
                             let jobs: Vec<(String, Vec<u8>)> = shaders.iter().map(|(stage, code)| (stage.to_string(), code.to_vec())).collect();
-                            let state = graphics.map(|b| (crate::shaderstore::hash16(b), b.to_vec()));
+                            let state = graphics.map(crate::shaderstore::clean_state);
                             if let Some((h, _)) = &state {
                                 self.be.sstore.created(c.made, *h);
                             }

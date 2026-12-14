@@ -15,7 +15,10 @@
 //!   - `containers`: each console shader container the title created, as it came, by stage and
 //!     hash (the first 16 bytes of its BLAKE3, hex).
 //!   - `states`: each graphics pipeline description the title passed (the PE side's
-//!     graphics-state blob, `frame::gfx::GraphicsState::parse` reads it), by BLAKE3 too.
+//!     graphics-state blob, `frame::gfx::GraphicsState::parse` reads it), by BLAKE3 too, of the blob
+//!     with its padding cleared ([`clean_state`]). Older builds name the blob as it comes, with what the
+//!     title's stack left in the padding: their rows are the same states again under other names. They
+//!     are still read ([`recorded`]), and `vk-store compact` leaves them out.
 //!   - `pipelines`: one line per pipeline a draw or dispatch used, added by every run:
 //!     `{"shaders":[["vertex","<hash>"],["pixel","<hash>"]],"state":"<hash>"}` (`state` null for
 //!     compute).
@@ -49,6 +52,10 @@
 //! must be the very create infos the run makes later, on a device with the same features and
 //! extensions (`Dev::from_umem`); an offline device made another way would key Mesa's cache
 //! differently, and a second copy of the pipeline builder would drift (rule 3).
+mod compact;
+#[cfg(test)]
+mod tests;
+
 use crate::fx::{FxMap, FxSet};
 use crate::shader::Tools;
 use crate::shaderdb::{self, Kind, Write};
@@ -56,6 +63,8 @@ use crate::VulkanBackend;
 use frame::objects::PipelineInfo;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub use compact::{Compacted, compact};
 
 /// The store's warm-up pipelines carry ids with this tag in the top 16 bits (title object ids are
 /// user-space addresses, below 2^48).
@@ -84,6 +93,14 @@ pub fn hex(h: &[u8]) -> String {
 /// The content address of a container or a state blob.
 pub fn hash16(bytes: &[u8]) -> [u8; 16] {
     blake3::hash(bytes).as_bytes()[..16].try_into().unwrap()
+}
+
+/// A graphics state blob as the store names and keeps it: its address and its bytes, the padding cleared
+/// (`frame::gfx::clear_padding`), so one state has one name however the title's stack looked.
+pub fn clean_state(blob: &[u8]) -> ([u8; 16], Vec<u8>) {
+    let mut b = blob.to_vec();
+    frame::gfx::clear_padding(&mut b);
+    (hash16(&b), b)
 }
 
 /// One recorded pipeline: (stage, container hash) of each shader and its state blob's hash.
@@ -164,6 +181,59 @@ pub fn entries(source: &Path) -> Result<Vec<Entry>, String> {
     Ok(shaderdb::with(source, Kind::Source, |d| d.pipelines())?.iter().filter_map(|l| Entry::parse(l)).collect())
 }
 
+/// A recorded pipeline, its state named by the clean blob ([`clean_state`]), and that blob (`None`: a compute
+/// pipeline, or a state the store does not have: `entry.state` is then as recorded).
+pub struct Recorded {
+    pub entry: Entry,
+    pub state: Option<Vec<u8>>,
+}
+
+/// The store's recorded pipelines ([`recorded`]).
+#[derive(Default)]
+pub struct Records {
+    /// Each pipeline once, in the order they were first recorded.
+    pub pipes: Vec<Recorded>,
+    /// Lines in the store, those that do not parse, those that name a pipeline an earlier line named already (the
+    /// same state under another name).
+    pub lines: usize,
+    pub unreadable: usize,
+    pub again: usize,
+    /// State rows read.
+    pub states_read: usize,
+}
+
+/// The recorded pipelines of `db` with their states, each state looked up by its name: the table may hold millions
+/// of rows no pipeline names.
+pub fn recorded(db: &shaderdb::Db) -> Result<Records, String> {
+    let mut r = Records::default();
+    let mut seen = FxSet::default();
+    // Recorded state name -> clean name and blob (`None`: not in the store).
+    let mut states: FxMap<String, Option<([u8; 16], Vec<u8>)>> = FxMap::default();
+    for line in db.pipelines()? {
+        r.lines += 1;
+        let Some(mut entry) = Entry::parse(&line) else {
+            r.unreadable += 1;
+            continue;
+        };
+        let mut state = None;
+        if let Some(name) = entry.state.take() {
+            if !states.contains_key(&name) {
+                let s = db.state(&name)?.map(|b| clean_state(&b));
+                r.states_read += usize::from(s.is_some());
+                states.insert(name.clone(), s);
+            }
+            state = states[&name].as_ref();
+            entry.state = Some(state.map_or(name, |(h, _)| hex(h)));
+        }
+        if seen.insert(entry.key()) {
+            r.pipes.push(Recorded { entry, state: state.map(|(_, b)| b.clone()) });
+        } else {
+            r.again += 1;
+        }
+    }
+    Ok(r)
+}
+
 /// Every shader the store wants translated: those of the recorded pipelines and of the `wanted`
 /// list, each once, as (stage, hash).
 pub fn wanted_shaders(source: &Path) -> Result<Vec<(String, String)>, String> {
@@ -180,7 +250,7 @@ pub fn wanted_shaders(source: &Path) -> Result<Vec<(String, String)>, String> {
 
 /// Live, on the container thread at a pipeline's creation: its containers (`jobs`: stage, bytes)
 /// are hashed; those the run does not know yet are kept in memory for the translation that reads
-/// them (`shader::Mem`) and handed to the writer for the store, its state blob (hash, bytes) too.
+/// them (`shader::Mem`) and handed to the writer for the store, its state blob (`clean_state`) too.
 /// No file is touched here; `record` is off in a run without a store.
 pub fn write_created(tools: &Tools, record: bool, jobs: Vec<(String, Vec<u8>)>, state: Option<([u8; 16], Vec<u8>)>) {
     for (stage, code) in jobs {
@@ -209,9 +279,13 @@ pub struct StartPipe {
 /// What a run reads of the databases at its start (`read_start`).
 pub struct StartData {
     pub pipes: Vec<StartPipe>,
-    /// Keys of the recorded pipelines (`Entry::key`).
+    /// Keys of the recorded pipelines (`Entry::key`, the state named by its clean blob), each once.
     pub known: Vec<[u8; 16]>,
+    /// Pipeline lines in the store, and those of them that name a pipeline again ([`Records`]).
     pub recorded: usize,
+    pub again: usize,
+    /// State rows read: those the recorded pipelines name, not the whole table.
+    pub states_read: usize,
     pub no_container: u64,
     pub no_state: u64,
     /// Translations whose interface is in memory now, containers the store has.
@@ -231,7 +305,7 @@ pub struct StartData {
 /// every shader as not known yet, which costs a job each and no more.
 pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
     let t0 = Instant::now();
-    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
+    let mut s = StartData { pipes: vec![], known: vec![], recorded: 0, again: 0, states_read: 0, no_container: 0, no_state: 0, interfaces: 0, containers: 0, warm: vec![], swept: tools.sweep_scratch(), errors: vec![], took: Duration::ZERO };
     match tools.preload() {
         Ok(n) => s.interfaces = n,
         Err(e) => s.errors.push(e),
@@ -240,8 +314,8 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
         s.took = t0.elapsed();
         return s;
     };
-    let read = shaderdb::with(source, Kind::Source, |d| Ok((d.containers()?, d.pipelines()?, d.states()?)));
-    let (containers, lines, states) = match read {
+    let read = shaderdb::with(source, Kind::Source, |d| Ok((d.containers()?, recorded(d)?)));
+    let (containers, records) = match read {
         Ok(r) => r,
         Err(e) => {
             s.errors.push(e);
@@ -251,10 +325,9 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
     };
     s.containers = containers.len();
     let len_of: FxMap<(&str, &str), u32> = containers.iter().map(|(st, h, n)| ((st.as_str(), h.as_str()), *n)).collect();
-    let state_of: FxMap<&str, &[u8]> = states.iter().map(|(h, b)| (h.as_str(), b.as_slice())).collect();
     tools.mem.containers_known(containers.iter().map(|(st, h, _)| format!("{st}-{h}")));
-    s.recorded = lines.len();
-    'entries: for e in lines.iter().filter_map(|l| Entry::parse(l)) {
+    (s.recorded, s.again, s.states_read) = (records.lines, records.again, records.states_read);
+    'entries: for Recorded { entry: e, state } in records.pipes {
         s.known.push(e.key());
         let mut shaders = Vec::with_capacity(e.shaders.len());
         for (stage, hash) in &e.shaders {
@@ -270,7 +343,7 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
         }
         let graphics = match &e.state {
             None => None,
-            Some(st) => match state_of.get(st.as_str()).map(|b| frame::gfx::GraphicsState::parse(b)) {
+            Some(st) => match state.map(|b| frame::gfx::GraphicsState::parse(&b)) {
                 Some(Ok(g)) => Some(Box::new(g)),
                 Some(Err(error)) => {
                     crate::pipestate::report_invalid_graphics(error, || format!("shader store state {st}"));
@@ -450,44 +523,5 @@ impl VulkanBackend {
 
     pub fn store_report(&self) -> String {
         self.sstore.report()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_entry_survives_its_line() {
-        let e = Entry { shaders: vec![("vertex".into(), "0123456789abcdef0123456789abcdef".into()), ("pixel".into(), "fedcba9876543210fedcba9876543210".into())], state: Some("00112233445566778899aabbccddeeff".into()) };
-        assert_eq!(Entry::parse(&e.line()), Some(e.clone()));
-        let c = Entry { shaders: vec![("compute".into(), "0123456789abcdef0123456789abcdef".into())], state: None };
-        assert_eq!(Entry::parse(&c.line()), Some(c.clone()));
-        assert_ne!(e.key(), c.key());
-        // Not a path: a stage or hash that could name another file is refused.
-        assert_eq!(Entry::parse(r#"{"shaders":[["../x","0123456789abcdef0123456789abcdef"]],"state":null}"#), None);
-        assert_eq!(Entry::parse(r#"{"shaders":[["vertex","nothex"]],"state":null}"#), None);
-        assert_eq!(Entry::parse("garbage"), None);
-    }
-
-    #[test]
-    fn warm_ids_are_not_title_ids() {
-        assert!(is_warm_id(WARM_TAG | 7));
-        assert!(!is_warm_id(0x7fff_1234_5678));
-    }
-
-    #[test]
-    fn refused_graphics_pipeline_cannot_be_recorded_as_compute() {
-        let info = PipelineInfo {
-            shaders: vec![("vertex".into(), 0), ("pixel".into(), 1)],
-            graphics: None,
-            graphics_bad: true,
-        };
-        let shaders = vec![("vertex".into(), "11".repeat(16)), ("pixel".into(), "22".repeat(16))];
-        assert_eq!(record_entry(&info, &shaders, Some(&[3; 16])), None);
-
-        let compute = PipelineInfo { shaders: vec![("compute".into(), 0)], graphics: None, graphics_bad: false };
-        let compute_shaders = vec![("compute".into(), "33".repeat(16))];
-        assert_eq!(record_entry(&compute, &compute_shaders, None).unwrap().state, None);
     }
 }
