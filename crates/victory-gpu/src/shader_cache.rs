@@ -44,10 +44,9 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
 
-/// How cached translations are keyed (`VICTORY_SHADER_KEY`).
-fn keyed_by_source() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_KEY").is_ok_and(|v| v == "source"))
+/// Validates the cache key setting before the offline precompiler scans its inputs.
+pub fn validate_shader_key() -> Result<(), String> {
+    crate::switch::SHADER_KEY.init().map(|_| ())
 }
 
 /// Whether a run translates entries of an earlier build again
@@ -95,7 +94,7 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = if keyed_by_source() {
+        let mut bytes = if *crate::switch::SHADER_KEY.get() {
             SOURCE.as_bytes().to_vec()
         } else {
             format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()

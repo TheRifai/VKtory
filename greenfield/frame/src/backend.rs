@@ -151,7 +151,8 @@ pub trait Backend {
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}
     fn copy_buffer_region(&mut self, _dst: Id, _dst_offset: u64, _src: Id, _src_offset: u64, _len: u64) {}
     fn copy_texture_region(&mut self, _dst: Option<TexLoc>, _x: u32, _y: u32, _z: u32, _src: Option<TexLoc>, _b: Option<Box3>) {}
-    fn copy_resource(&mut self, _dst: Id, _src: Id) {}
+    /// `flags`: the console word of a CopyResourceX before it (0 for the plain call; vkback copy_resource).
+    fn copy_resource(&mut self, _dst: Id, _src: Id, _flags: u32) {}
     fn resolve(&mut self, _dst: Id, _dst_sub: u32, _src: Id, _src_sub: u32, _format: u32) {}
     fn barrier(&mut self, _b: &[ResBarrier]) {}
     fn barrier_groups(&mut self, _g: &[BarrierGroup]) {}

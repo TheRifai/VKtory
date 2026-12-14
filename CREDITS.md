@@ -55,6 +55,12 @@ fxceless (BC7 rotation in BCPack).
   adapted from takeone's `premake.rs` (VIctory-Native e36fd84 by takeone, read at 432032f). Both
   GPL-3.0-or-later.
 
+- Timed pad lines in the keys file (`crates/victory-hle/src/modules/gameinput/script.rs`,
+  `gameinput/mod.rs`): own implementation, no code copied. Studied: ReVIctory's step runner pad
+  (`crates/victory-hle/src/bench.rs` `BenchPad`/`pad_state()`, 688d587, by zeex64) and larp's input
+  script (`crates/larp-hle/src/modules/gameinput/script.rs`, 85b5b41, by gamingwithhomie), both
+  GPL-3.0.
+
 ## Prior art read
 
 shadPS4, vkd3d-proton, dxil-spirv (MIT, used as the DXIL to SPIR-V step), DXVK, Wine/Proton, XCL

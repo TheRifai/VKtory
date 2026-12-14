@@ -106,6 +106,7 @@ VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/victor
 VKB_SKIP_FILE          debug  pipelines to skip
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_TEXTURE_ROOM       ab     texture budget (texture code)
+VKB_EXACT_CHUNK_KB     debug  exact-copy chunk size, smaller for the forced-growth test (exact.rs)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
@@ -146,13 +147,13 @@ XDG_CACHE_HOME                   external
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu
-VICTORY_DISPLAY_MODE                     gpu
+VICTORY_DISPLAY_MODE                     option  reported display dimensions (WxH, unset = 3840x2160; switch.rs)
 VICTORY_F16_NEAREST                      gpu
-VICTORY_FAST_CORES                       gpu
+VICTORY_FAST_CORES                       tune  fast-core thread groups (u32, default 2, 3 or higher enables all; switch.rs)
 VICTORY_FIRST_HALF                       gpu
 VICTORY_GUARD_ASK                        gpu
 VICTORY_GUARD_HOLES                      gpu
-VICTORY_GUARD_REST                       gpu
+VICTORY_GUARD_REST                       tune  write guard rest in microseconds (u64, zero including 00/+0 = off, 1 invalid, unset = 3000; switch.rs)
 VICTORY_HEAP_SYNC                        gpu
 VICTORY_HELPER_OWN                       gpu
 VICTORY_HOLES_TOLD                       gpu
@@ -168,7 +169,7 @@ VICTORY_PLACED_FILLER                    gpu
 VICTORY_SAFE_COPY                        gpu
 VICTORY_SAME_RECORDS                     gpu
 VICTORY_SHADER_FRESH                     gpu
-VICTORY_SHADER_KEY                       gpu
+VICTORY_SHADER_KEY                       debug  source = key translations by translator source (unset uses version; switch.rs)
 VICTORY_SHADER_SAVE                      gpu
 VICTORY_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
 VICTORY_STRICT_JOINS                     gpu
@@ -182,8 +183,8 @@ VICTORY_UMEM_SO                          path   unix library .so path (vklive.rs
 VICTORY_UPLOAD_LOW                       gpu
 VICTORY_VIEW_GUARD                       gpu
 VICTORY_VIEW_INLINE                      gpu
-VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; spread.rs)
-VICTORY_VKBACK_DEDUPE                    gpu
+VICTORY_VIEW_THREADS                     tune  descriptor heap-sync threads, including the caller (1..=16, default scales with logical CPUs; switch.rs)
+VICTORY_VKBACK_DEDUPE                    debug  check = send skipped slot reads for verification (switch.rs)
 VICTORY_VKBACK_FENCE_LOG                 gpu
 VICTORY_WAVE_WIDE                        gpu
 
@@ -204,8 +205,8 @@ VICTORY_EFFICIENCY_MODE   option   1 = leave Windows efficiency mode to the syst
 VICTORY_HOST_PADS         debug    host gamepads: on or off (default on; gameinput.rs)
 VICTORY_IMAGE_WATCH       debug    image write watch list: name=hex[:1|2|4|8],... (image_watch.rs)
 VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
-VICTORY_KEYS              test     scripted key presses (gameinput.rs)
-VICTORY_KEYS_FILE         path     live key-press file (gameinput.rs)
+VICTORY_KEYS              test     scripted key presses (gameinput/script.rs)
+VICTORY_KEYS_FILE         path     live key-press and pad-line file (gameinput/script.rs)
 VICTORY_MAP_LEAN          ab       lean page mapping
 VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad

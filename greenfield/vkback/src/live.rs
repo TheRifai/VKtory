@@ -1058,7 +1058,13 @@ impl Live {
                 Call::ListClose => be.end_list(list),
                 // Companions of the plain record next to them, which carries what a replay runs (frame
                 // decode.rs `Call::DispatchX`); the list stage checks their flags (`check_x_flags`).
-                Call::ListResetX { .. } | Call::CopyResourceX { .. } | Call::CopyTextureRegionX { .. } => {}
+                Call::ListResetX { .. } | Call::CopyTextureRegionX { .. } => {}
+                // In a list only with nonzero flags; the plain call after it carries them (issue #77).
+                Call::CopyResourceX { dst, src, flags } => {
+                    if !liststage::x_then_plain(calls.get(i + 1), dst, src) {
+                        be.fail("console X call not followed by its plain call", || format!("CopyResourceX {dst:#x} <- {src:#x} flags {flags:#x} list {list:#x} seq {seq}"));
+                    }
+                }
                 Call::DispatchX(raw) => {
                     let w = |i: usize| raw.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                     if raw.len() >= 16 {
@@ -1086,7 +1092,7 @@ impl Live {
                 Call::CopyResource { dst, src } => {
                     self.obj(dst, seq);
                     self.obj(src, seq);
-                    self.be.copy_resource(dst, src)
+                    self.be.copy_resource(dst, src, liststage::x_flags_before(calls, i, dst, src))
                 }
                 Call::Resolve { dst, dst_sub, src, src_sub, format } => {
                     self.obj(dst, seq);

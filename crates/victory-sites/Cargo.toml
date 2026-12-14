@@ -1,0 +1,11 @@
+[package]
+name = "victory-sites"
+description = "Facts about the title's binary, per build: build keys, code patches, hook sites. Data only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

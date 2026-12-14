@@ -3,8 +3,6 @@
 #![cfg(windows)]
 
 use std::ffi::CString;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use victory_loader::{
     ImportResolver, Provenance, Resolution, UnimplementedPolicy, WithTitleDlls, prepare,
@@ -14,28 +12,6 @@ use victory_pe::ImportSymbol;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
-/// Builds the fixture into its own target dir (the outer cargo holds the
-/// lock on the main one while tests run), in the outer one's scratch folder
-/// for tests, so that it follows `CARGO_TARGET_DIR` like the rest of the
-/// build.
-fn build_probe() -> PathBuf {
-    let manifest = workspace_root().join("tests/fixtures/hle-probe/Cargo.toml");
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hle-probe");
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "--quiet", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&target)
-        .status()
-        .expect("running cargo");
-    assert!(status.success(), "building hle-probe failed");
-    target.join("debug").join("hle_probe.dll")
-}
 
 extern "system" fn fake_xgameruntime_initialize() -> i32 {
     0x1234
@@ -98,8 +74,9 @@ fn host(dll: &str, name: &str) -> Option<usize> {
 
 #[test]
 fn loads_binds_and_calls_probe() {
-    let dll = build_probe();
-    let original = std::fs::read(&dll).unwrap();
+    let dll = std::env::var_os("VKTORY_HLE_PROBE_DLL")
+        .expect("tools/proton-run.sh must supply the built hle-probe fixture");
+    let original = std::fs::read(&dll).expect("read the hle-probe fixture DLL");
     let prepared = prepare(&original).unwrap();
 
     let imports: Vec<_> = prepared

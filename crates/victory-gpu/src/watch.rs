@@ -938,14 +938,7 @@ fn rest() -> std::time::Duration {
     }
     #[cfg(not(test))]
     {
-        static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        if !crate::toggled!("VICTORY_GUARD_REST") {
-            return std::time::Duration::ZERO;
-        }
-        let us = *US.get_or_init(|| {
-            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
-        });
-        std::time::Duration::from_micros(us)
+        *crate::switch::GUARD_REST.get()
     }
 }
 

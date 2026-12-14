@@ -139,7 +139,7 @@ tools/build.sh                             # victory.exe, libvkback_unix.so, tra
 Native unit tests of the pure crates:
 
 ```sh
-cargo test -p victory-shader -p victory-formats -p victory-core -p xtask   # xtask: the asset policy
+cargo test -p victory-shader -p victory-formats -p victory-core -p victory-sites -p xtask   # xtask: the asset policy
 (cd greenfield && cargo test -p umem -p frame -p vkback --lib)
 ```
 

@@ -883,6 +883,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wait_site_formats_resolved_symbols() {
+        let mut names = Names {
+            known: HashMap::from([
+                (1, "victory_gpu::timeline::hooks::wait".into()),
+                (2, "std::sync::Mutex::lock".into()),
+                (3, "victory_gpu::queue::wait_for_work".into()),
+                (4, "victory_hle::worker::run".into()),
+                (5, "victory_gpu::queue::submit_work".into()),
+            ]),
+            symbols: None,
+        };
+        let mut stack = [0; DEPTH];
+        stack[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(
+            names.site(&stack),
+            "queue::wait_for_work < hle::worker::run < queue::submit_work"
+        );
+    }
+
     /// Real threads, real waits: what the wrappers record names who ended
     /// them, and the chain leads to the thread that worked.
     #[test]
@@ -943,15 +963,43 @@ mod tests {
         let contended = trace.waits[&second]
             .iter()
             .filter(|w| ms(w.t1 - w.t0) >= 10.0)
-            .find_map(|w| trace.waker(second, w));
-        assert_eq!(contended.map(|c| c.0), Some(me));
-        let mut names = Names::new();
-        let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
-        assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
+            .find_map(|w| trace.waker(second, w).map(|(who, _)| (w, who)));
+        let (wait, who) = contended.expect("a contended wait with a recorded waker");
+        assert_eq!(who, me);
+
+        let stack_id = trace.events[wait.event].stack;
+        let stack = stack_id
+            .checked_sub(1)
+            .and_then(|i| data.stacks.get(i as usize))
+            .expect("the contended wait has a captured stack");
+        // The report must identify a location from that stack even without
+        // a symbol library or a PDB.
+        let mut names = Names { known: HashMap::new(), symbols: None };
+        let site = names.site(stack);
+        let own_frame = stack.iter().take_while(|&&address| address != 0).any(|&address| {
+            let (module, offset, ours) = Names::module(address);
+            ours && offset != 0 && site.split(" < ").any(|part| part == format!("{module}+{offset:#x}"))
+        });
+        assert!(own_frame, "wait site {site:?} has no location from the test executable");
+
         let mut json = Vec::new();
         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
         assert!(json.starts_with(b"{\"traceEvents\""));
+        assert!(
+            String::from_utf8(json)
+                .unwrap()
+                .contains(&format!("\"at\":\"{}\"", escaped(&site)))
+        );
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
+
+        // Seen with Proton Experimental 1795610945: names in the default test profile, module offsets with
+        // --profile diag; the cause within that profile is not established (#47).
+        let mut resolved_names = Names::new();
+        let resolved_site = resolved_names.site(stack);
+        assert!(
+            resolved_site.contains("real_waits_are_recorded"),
+            "issue #47: expected the contended wait site to name its test caller, got {resolved_site:?}"
+        );
     }
 }

@@ -272,6 +272,7 @@ impl VulkanBackend {
         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
         let (blocks, free) = self.arena.usage();
         let (empty, largest) = self.arena.empty_and_largest();
+        let ec = self.exact.chunk_usage();
         let gtt_free = self.arena.free_where(|ty| !self.device_local(ty));
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
@@ -296,7 +297,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}; {}", parts.join(", "), self.rtsize_report())
         };
-        format!("images own memory {own} (~{} MB), bound in place over title memory {inp} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {} ({} copies); temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {} MB of it in GTT blocks, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, inp_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), self.twin_copies, temps >> 20, free >> 20, gtt_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        format!("images own memory {own} (~{} MB), bound in place over title memory {inp} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {} ({} copies); temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {} MB of it in GTT blocks, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back, in {} chunks ({} MB), let go and not free yet {} KB, most held and waiting {} KB{report}", own_b >> 20, inp_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), self.twin_copies, temps >> 20, free >> 20, gtt_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs, ec.0, ec.1 >> 20, ec.2 >> 10, ec.3 >> 10)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).

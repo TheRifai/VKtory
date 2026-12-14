@@ -122,7 +122,7 @@ class Check(unittest.TestCase):
 class Manifest(unittest.TestCase):
     def test_the_repository_manifest(self):
         m = tc.load()
-        for s in ('root', 'gpu-lib', 'greenfield', 'policy', 'x11', 'vkback-gpu', 'vkback-twinslots'):
+        for s in ('root', 'gpu-lib', 'loader-windows', 'greenfield', 'policy', 'x11', 'vkback-gpu', 'vkback-twinslots'):
             self.assertIn(s, m)
         for s, spec in m.items():
             self.assertTrue(spec['cmd'].strip(), s)

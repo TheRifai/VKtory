@@ -143,7 +143,7 @@ pub(crate) struct Open {
     /// this order, so a repeat changes nothing there.
     sent_for: u64,
     sent: crate::hash::Map<u64, [u32; 3]>,
-    /// Left-out reads go out marked ([`dedupe_mode`] 2).
+    /// Left-out reads go out marked (`VICTORY_VKBACK_DEDUPE=check`).
     check: bool,
     /// An emptied buffer for the next list's calls.
     spare: Vec<u8>,
@@ -162,7 +162,7 @@ impl Default for Open {
             targets: Vec::new(),
             sent_for: 0,
             sent: Default::default(),
-            check: dedupe_mode() == 2,
+            check: *crate::switch::VKBACK_DEDUPE.get(),
             spare: Vec::new(),
             counts: [0; COUNTED],
         }
@@ -255,16 +255,6 @@ pub(crate) fn counted(what: usize) -> u64 {
     COUNTS[what].load(Relaxed)
 }
 
-/// `VICTORY_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
-/// vkback to verify that they would have changed nothing (no descriptor write, no depth-twin
-/// copy). Owner: live-CPU work. Reason: the proof of the dedupe (learnings vkback-live-cpu.md,
-/// p26: 11,958,258 left out, 0 changes). Remove when the depth twins or the descriptor path change
-/// shape and the check has been run once more on the new code.
-fn dedupe_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| if std::env::var("VICTORY_VKBACK_DEDUPE").as_deref() == Ok("check") { 2 } else { 1 })
-}
-
 /// Appends one 20-byte slot read (`handle`, three descriptor words) to `out`.
 fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
     out.extend_from_slice(&handle.to_le_bytes());
@@ -273,7 +263,7 @@ fn append_slot(out: &mut Vec<u8>, handle: u64, words: [u32; 3]) {
     }
 }
 
-/// The check mark on a left-out slot read's address (`dedupe_mode` 2).
+/// The check mark on a left-out slot read's address (`VICTORY_VKBACK_DEDUPE=check`).
 pub const DEDUPED: u64 = 1 << 63;
 
 /// A list call running (made by [`call!`]): when the outermost on the

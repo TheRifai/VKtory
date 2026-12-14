@@ -140,7 +140,7 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   <run>/shot.src` -> `<run>/shot-K.src.bin` + `.src.txt` of the next title frame (reader: <scratch>/pscale/offline.py).
   Lines: `grep -a '^vkback shot' <run>/vk.log` (`renderer U us; convert C ms vkback-shot, write W ms vkback-shotio`).
   At fixed times from world entry, without a second process: play.sh's `WORLD_AT` (`N:burst:<frames>`, `N:shot`,
-  `N:key:<line>`; see the top of tools/play.sh).
+  `N:key:<line>`, `N:texcheck`; see the top of tools/play.sh).
 - **How:** the same path as F9 marks. A ring of 2 host-cached readback buffers made with the swapchain; the copy of the
   shown swapchain image rides in the frame's own present submission, then a TRANSFER->HOST barrier; the next present that
   finds the blit's fence done hands it to `vkback-shot` (RGB in memory, buffer freed), `vkback-shotio` writes PPM/PNG.
@@ -389,6 +389,9 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `tools/proton-run.sh <dir>/victory_hle-*.exe` (and the `tests/*-*.exe` binaries) from there.
   Without `DISPLAY` and `WAYLAND_DISPLAY`, proton-run.sh runs Wine in `gamescope --backend headless` (Wine
   otherwise waits forever at its first window-system call) and passes the test exe's exit status through.
+  The headless window is 3840x2160 (`VKTORY_HEADLESS_SIZE=WxH` changes it). Before this change it was gamescope's own
+  default, 1280x720, which scaled every headless run's shots down; headless runs before and after the change are not
+  comparable.
 - **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under
   wine (it needs a real NTFS temp folder); 2026-12-01: 169 passed, that 1 failed, 2 ignored, the three
   integration tests pass.
@@ -456,7 +459,10 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
 - **Run:** `python3 -I tools/testcount/testcount.py run <suite> [--log FILE]` runs the suite's command from
   `tools/testcount/counts.toml` and fails when a test binary ran (passed + failed) fewer tests than its floor;
   `check <suite> <log>...` does the same on saved output, `count <log>...` prints the counts as floor lines, `list`
-  the suites. CI's suites: root, gpu-lib, greenfield, policy, x11 (ci.yml runs them so). GPU suites: vkback-gpu,
+  the suites. On Linux, run `python3 -I tools/testcount/testcount.py run loader-windows` with Proton
+  configured in `vktory.conf`. The Proton runner builds the loader's synthetic DLL fixture on the host
+  before starting the integration test. CI does not provision Proton or run this suite.
+  CI's suites: root, gpu-lib, greenfield, policy, x11 (ci.yml runs them so). GPU suites: vkback-gpu,
   vkback-twinslots (under `tools/lock.sh gpu`). A suite may set `max_skipped` (the most lines saying "skipped",
   with `--nocapture` in its command). Exit 0 ok, 1 a floor missed, the command's status when it failed, 2 usage.
 - **Where:** `tools/testcount/{testcount.py,counts.toml,test_testcount.py}`.
@@ -524,6 +530,22 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   from the same point every time.
 - With `VKTORY_LOCK=1`, the GPU lock covers the backup and both restores, so a second
   run cannot replace the shared prefix's saves while the first run is using them.
+- A TERM, HUP or INT while the title runs (gamescope closed with Alt+F4, the terminal closed, Ctrl-C, a group kill)
+  ends the run cleanly: play.sh ends the title with `wineserver -k` (again at 5 s; TERM at 20 s, KILL at 25 s, each
+  step logged), writes `EXIT 128+N`, puts the saves back and runs loud-summary, then exits 128+N itself (a Python
+  caller sees 143, not -15). Ctrl-C shows as TERM (143): the shells play.sh starts in the background ignore INT, so
+  it passes the signal on as TERM. A signal during the save steps waits for that step, then starts no title (an EXIT
+  line, no run). After a signal, play.sh writes one line to its own output and the rest of the end (and
+  loud-summary's output) to `<run>/play-end.txt`, since the reader may be gone. lock.sh passes the signal on and keeps
+  the lock until the command has ended; a Ctrl-C still reaches a build's whole tree. Only SIGKILL still leaves a
+  `before-run-*` copy and Wine processes behind. A signal that play.sh was started with ignored (bash cannot trap
+  it) still does nothing, as before: a script that starts it in the background without job control passes INT and
+  QUIT down ignored. Queue runs get INT (only QUIT is ignored there) and are stopped with TERM anyway. Test:
+  `tools/test_play_signals.py`.
+- play.sh's status: the title's own; 124 when a limit ended the run (`RUN_SECS` after world entry, or no world within
+  `RUN_WAIT_SECS`; `<run>/run-secs.txt` says which); 3 when the run was cold (`<run>/warm-key.txt`) and would have said
+  0 or 124; 128+N after a signal, whatever else happened. log.txt's `EXIT` line has the title's own or 124 or 128+N,
+  never 3. Same test.
 - Each launch creates its own timestamped run directory with a unique suffix, including when two
   launches start in the same second. The directory name also identifies its pre-run save backup.
 
@@ -550,6 +572,21 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `<run>/perf.leaf.txt` from perf.data, ~30 s for a 150 s run). victory.exe addresses are named from the PDB in the run
   dir (`FREC_PDB_DIR=<bin>` for older runs), the title's code as `[title +offset]`. Older runs without frec/sched/perf
   still get the lat-trace part; runs before boat30-2 have no own times (groups then count nested labels twice).
+- **schedsamp.py stops** (play.sh starts it with `HANG_SCHED=1`, or a runner script beside play.sh): on play.sh's
+  `EXIT <rc>` line (a whole line of log.txt, read on from a kept offset, so any amount written after it is fine); when its
+  parent is gone (play.sh died with no EXIT line: a note on stderr); while waiting for the title, after
+  `SCHEDSAMP_FIND_S` seconds (default 900, a finite number > 0; "giving up" on stderr, exit 1). Evidence check for a
+  run: `<run>/sched.txt` not empty and schedsamp's own output (`<run>/schedsamp.txt` when play.sh starts it) empty, and
+  no schedsamp.py left after play.sh returns. Whatever starts it must stay alive for the whole run: if the starter exits
+  first, the sampler stops with the parent-gone note.
+- **Load-hang catcher** (`HANG_CATCH=1` in play.sh's environment, default off; `tools/hangcatch.sh`; spec: the
+  header of that file): arms after 3 `victory_gpu::host` lines; fires once when no host line came
+  for `HANG_CATCH_SECS` (12) s while log.txt still grows and has no EXIT line. It writes `<run>/hang/` (thread
+  states twice 2 s apart, log tails, winedbg backtraces; `when.txt` ends with `HANG` once complete), then ends the
+  run with `wineserver -k`. Its own lines: `<run>/hangcatch.txt`, ending "no hang seen" on a normal run. It disarms
+  once a `texcheck` event is asked (that stalls the renderer by design). `HANG_CATCH_TEST=N` fires at world + N s
+  on a healthy run without ending it; `HANG_CATCH_WINEDBG=0` skips winedbg. play.sh stops it (and schedsamp)
+  after the EXIT line, before its last `wineserver -k`.
 - **Drill in (armed gpuprof):** `VKB_FREC_ARM=<from_s>,<to_s>[,<min_ms>]` in the run env: gpuprof (see below) on every
   frame whose present step falls between from_s and to_s seconds after the FIRST present (the frec line's clock, not
   world seconds: take it from run 1's frames.py output), reports logged only for frames >= min_ms (`gpuprof: frame of
@@ -558,7 +595,7 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   (called from `pf_span`, lib.rs), counters in pipejob.rs `make`, xlate.rs `run`, vkback-unix `live_events`/
   `live_frame` (`OP_LIVE_FRAME`, codes.rs); PE side victory-gpu vklive.rs `frame_note` (queue.rs present),
   `FRAME_SYNC_US` (descriptor/sync.rs), `FRAME_IO` (victory-hle dstorage `enqueue_request`);
-  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}`. Grown from <scratch>/spikes/frames.py (stream-spikes).
+  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
 - **Cost (measured, boat30-2):** the frec line itself: 6 perf samples of `Rec::at_present` over a whole 150 s run
   (~12 ms in all); own time per label 2.8 ns (3.5M in 9.9 ms; ~0.1 ms a frame at ~35k labels); perf at 500 Hz with
   frame-pointer chains moved a synthetic 8-thread load by <1 % (36.9M against 36.5-36.8M iterations in 8 s,

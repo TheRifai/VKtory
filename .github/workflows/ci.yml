@@ -63,7 +63,7 @@ jobs:
       - name: Clippy, PE side
         run: cargo xwin clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Clippy, native crates of the root workspace
-        run: cargo clippy -p victory-shader -p victory-formats -p victory-core -p xtask --all-targets --locked -- -D warnings
+        run: cargo clippy -p victory-shader -p victory-formats -p victory-core -p victory-sites -p xtask --all-targets --locked -- -D warnings
       - name: Clippy, greenfield
         working-directory: greenfield
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -73,6 +73,11 @@ jobs:
       - name: Clippy, translate
         working-directory: greenfield/vkback/translate
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The test run below builds victory-gpu natively only as a test binary, and clippy above builds it for Windows: an
+      # item gated cfg(any(windows, test)) but read from a module built on every target would pass both (#111).
+      - name: Check, victory-gpu natively
+        run: cargo check -p victory-gpu --locked
 
       # Every test suite runs through tools/testcount/testcount.py: the suite's command from
       # tools/testcount/counts.toml, then a failure when a test binary ran fewer tests than its floor there
@@ -90,6 +95,10 @@ jobs:
         run: python3 -I tools/testcount/testcount.py run x11
       - name: Tests, tool scripts
         run: |
+          python3 -I tools/test_play_world_at.py
+          python3 -I tools/test_play_log_exit.py
+          python3 -I tools/test_play_signals.py
           python3 -I tools/testcount/test_testcount.py
           python3 -I greenfield/tools/frec/test_wincov.py
+          python3 -I greenfield/tools/frec/test_schedsamp.py
           python3 -I greenfield/tools/loud/test_loud_summary.py

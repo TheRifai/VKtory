@@ -443,7 +443,7 @@ impl Backend for StatsBackend<'_> {
     fn copy_texture_region(&mut self, _d: Option<TexLoc>, _x: u32, _y: u32, _z: u32, _s: Option<TexLoc>, _b: Option<Box3>) {
         self.n("copy_texture_region");
     }
-    fn copy_resource(&mut self, _d: Id, _s: Id) {
+    fn copy_resource(&mut self, _d: Id, _s: Id, _flags: u32) {
         self.n("copy_resource");
     }
     fn resolve(&mut self, _d: Id, _ds: u32, _s: Id, _ss: u32, _f: u32) {

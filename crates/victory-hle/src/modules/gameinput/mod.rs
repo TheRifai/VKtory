@@ -113,6 +113,11 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The scripted pad (`VICTORY_KEYS_FILE` pad lines), merged into the pad the title sees
+    /// ([`State::poll`]); all zero, which changes nothing, without pad lines.
+    fn scripted(&mut self) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -392,10 +397,12 @@ fn hotkeys_down(keys: &[KeyState]) -> Vec<u8> {
 }
 
 /// While vkback holds the menu for its pipelines built ahead (`victory_gpu::input_held`): the pads
-/// stay connected and at rest, no key and no mouse button is down (adapted from takeone's
-/// `premake.rs` hold, VIctory-Native e36fd84, GPL-3.0-or-later). F1-F12 still reach vkback's hotkeys.
-fn at_rest(pads: [Option<PadState>; PADS]) -> ([Option<PadState>; PADS], Vec<KeyState>) {
-    (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+/// stay connected and at rest, no key and no mouse button is down, and the scripted pad
+/// (`VICTORY_KEYS_FILE` pad lines) is at rest too (adapted from takeone's `premake.rs` hold,
+/// VIctory-Native e36fd84, GPL-3.0-or-later). Scripted lines go on running meanwhile: what a line
+/// presses during the hold is lost, as a host key is. F1-F12 still reach vkback's hotkeys.
+fn at_rest(pads: [Option<PadState>; PADS]) -> ([Option<PadState>; PADS], Vec<KeyState>, PadState) {
+    (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), PadState::default())
 }
 
 /// Microseconds, the clock of every timestamp we hand out.
@@ -450,16 +457,16 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.scripted())
         };
         for vk in hotkeys_down(&keys) {
             victory_gpu::hotkey(vk);
         }
-        let (pads, keys) = if victory_gpu::input_held() { at_rest(pads) } else { (pads, keys) };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let (pads, keys, scripted) = if victory_gpu::input_held() { at_rest(pads) } else { (pads, keys, scripted) };
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, scripted);
         self.deliver(events);
     }
 
@@ -503,22 +510,30 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        scripted: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), scripted), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
+        // Each pad on its own: the scripted pad goes to the first host pad present (slot 0 in
+        // the usual case), else the stand-in. Never dropped: with slot 0 empty and a pad in slot
+        // 1-3, the pad lines still reach a pad the title sees. (The scripted keys' pad buttons go
+        // to slot 0 only, as before; the keys themselves always reach the keyboard.)
         let any_pad = pads.iter().any(Option::is_some);
+        if let Some(first) = pads.iter_mut().flatten().next() {
+            *first = merged(*first, scripted);
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), scripted)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1158,6 +1173,10 @@ fn host_pads_off() -> bool {
     *HOST_PADS.get()
 }
 
+/// Scripted input for unattended runs (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`): diagnostics builds only.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod script;
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 pub(crate) mod host {
@@ -1246,7 +1265,7 @@ pub(crate) mod host {
             // to the pad (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                for vk in scripted() {
+                for vk in super::script::scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
@@ -1257,7 +1276,7 @@ pub(crate) mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down = super::script::scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             if focused() {
@@ -1282,6 +1301,11 @@ pub(crate) mod host {
                 .collect()
         }
 
+        #[cfg(feature = "diagnostics")]
+        fn scripted(&mut self) -> PadState {
+            super::script::pad()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1290,158 +1314,6 @@ pub(crate) mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
-    }
-
-    /// A key name of the scripted keys: a letter, a digit, `F1`-`F12`, or `Enter`,
-    /// `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
-    #[cfg(feature = "diagnostics")]
-    fn key_code(key: &str) -> Option<u8> {
-        Some(match key.trim() {
-            "Enter" => 0x0D,
-            "Esc" => 0x1B,
-            "Tab" => 0x09,
-            "Back" => 0x08,
-            "Up" => 0x26,
-            "Down" => 0x28,
-            "Left" => 0x25,
-            "Right" => 0x27,
-            // F1-F12 (vkback's hotkeys: `F9` = mark, see `hotkeys_down`).
-            k if k.len() >= 2 && k.starts_with('F') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) => 0x6F + k[1..].parse::<u8>().unwrap(),
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
-            _ => return None,
-        })
-    }
-
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus (key names as [`key_code`]; the stand-in
-    /// pad's table maps them to buttons). Owner: gameinput test/diagnostic
-    /// harness; removal: not planned (test hook).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) static KEYS: crate::env::Switch<Vec<(Duration, Duration, u8)>> =
-        crate::env::Switch::new("VICTORY_KEYS", Vec::new, parse_keys);
-
-    #[cfg(feature = "diagnostics")]
-    pub(super) fn parse_keys(list: &str) -> Result<Vec<(Duration, Duration, u8)>, String> {
-        if list.is_empty() {
-            return Err("expected comma-separated <seconds>:<key> entries".to_owned());
-        }
-        let parse_time = |entry: &str, t: &str| -> Result<Duration, String> {
-            let secs: f64 = t
-                .trim()
-                .parse()
-                .map_err(|_| format!("entry {entry:?}: invalid time {:?}", t.trim()))?;
-            Duration::try_from_secs_f64(secs)
-                .map_err(|_| format!("entry {entry:?}: invalid time {:?}", t.trim()))
-        };
-        list.split(',')
-            .map(|raw| {
-                let entry = raw.trim();
-                if entry.is_empty() {
-                    return Err("empty key entry".to_owned());
-                }
-                let (at, key) = entry
-                    .split_once(':')
-                    .ok_or_else(|| format!("entry {entry:?}: expected <time>:<key>"))?;
-                let vk = key_code(key)
-                    .ok_or_else(|| format!("entry {entry:?}: unknown key {:?}", key.trim()))?;
-                let (from, to) = match at.split_once('-') {
-                    Some((from, to)) => {
-                        let from = parse_time(entry, from)?;
-                        let to = parse_time(entry, to)?;
-                        if to < from {
-                            return Err(format!("entry {entry:?}: end time precedes start time"));
-                        }
-                        (from, to)
-                    }
-                    None => {
-                        let from = parse_time(entry, at)?;
-                        (from, from + Duration::from_millis(200))
-                    }
-                };
-                Ok((from, to, vk))
-            })
-            .collect()
-    }
-
-    /// Reads scripted keys (`VICTORY_KEYS`) and live keys (`VICTORY_KEYS_FILE`:
-    /// one key name a line appended to the file, each held 0.2 s after the one
-    /// before has been let go for 0.2 s, or `<key> <seconds>`).
-    #[cfg(feature = "diagnostics")]
-    fn scripted() -> Vec<u8> {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let start = *START.get_or_init(Instant::now);
-        let now = start.elapsed();
-        let mut down: Vec<u8> = KEYS
-            .get()
-            .iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect();
-        down.extend(sent_keys());
-        down
-    }
-
-    /// The key `VICTORY_KEYS_FILE` holds down now, if any.
-    #[cfg(feature = "diagnostics")]
-    fn sent_keys() -> Option<u8> {
-        struct Sent {
-            /// Bytes of the file read so far.
-            read: u64,
-            last_poll: Option<Instant>,
-            /// Keys to press and how long each is held.
-            waiting: VecDeque<(u8, Duration)>,
-            /// The key held, since when and for how long.
-            held: Option<(u8, Instant, Duration)>,
-            /// No key before this.
-            next_at: Option<Instant>,
-        }
-        static PATH: LazyLock<Option<std::path::PathBuf>> =
-            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(Into::into));
-        static SENT: Mutex<Sent> =
-            Mutex::new(Sent { read: 0, last_poll: None, waiting: VecDeque::new(), held: None, next_at: None });
-        let path = PATH.as_ref()?;
-        let mut sent = SENT.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if sent.last_poll.is_none_or(|t| now - t >= Duration::from_millis(100)) {
-            sent.last_poll = Some(now);
-            if let Ok(bytes) = std::fs::read(path) {
-                // Whole lines only; a shorter file starts over.
-                if (bytes.len() as u64) < sent.read {
-                    sent.read = 0;
-                }
-                let fresh = &bytes[sent.read as usize..];
-                if let Some(end) = fresh.iter().rposition(|&b| b == b'\n') {
-                    let text = String::from_utf8_lossy(&fresh[..end]).into_owned();
-                    sent.read += end as u64 + 1;
-                    for line in text.lines() {
-                        let (key, hold) = match line.trim().split_once(' ') {
-                            Some((key, secs)) => (key, secs.trim().parse::<f64>().ok().and_then(|s| Duration::try_from_secs_f64(s).ok())),
-                            None => (line, Some(Duration::from_millis(200))),
-                        };
-                        match (key_code(key), hold) {
-                            (Some(vk), Some(hold)) => sent.waiting.push_back((vk, hold)),
-                            _ if line.trim().is_empty() => {}
-                            _ => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key"),
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((vk, since, hold)) = sent.held {
-            if now - since < hold {
-                return Some(vk);
-            }
-            sent.held = None;
-            sent.next_at = Some(now + Duration::from_millis(200));
-        }
-        if sent.next_at.is_some_and(|t| now < t) {
-            return None;
-        }
-        let (vk, hold) = sent.waiting.pop_front()?;
-        tracing::info!(vk, hold_s = hold.as_secs_f64(), "VICTORY_KEYS_FILE: key pressed");
-        sent.held = Some((vk, now, hold));
-        Some(vk)
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1505,6 +1377,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        scripted: PadState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1519,6 +1392,9 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
+        }
+        fn scripted(&mut self) -> PadState {
+            self.0.lock().unwrap().scripted
         }
     }
 
@@ -1546,10 +1422,11 @@ mod tests {
         let pressed = PadState { buttons: 0x10, left_trigger: 1.0, left_x: -0.5, ..Default::default() };
         let mut pads: [Option<PadState>; PADS] = [None; PADS];
         pads[0] = Some(pressed);
-        let (held, keys) = at_rest(pads);
+        let (held, keys, scripted) = at_rest(pads);
         assert_eq!(held[0], Some(PadState::default()), "connected, at rest");
         assert!(held[1..].iter().all(Option::is_none), "no pad appears");
         assert!(keys.is_empty());
+        assert_eq!(scripted, PadState::default(), "the keys file's pad lines press nothing either");
     }
 
     #[test]
@@ -1670,6 +1547,52 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn the_scripted_pad_merges_where_the_scripted_keys_go() {
+        let push = PadState { left_y: 1.0, buttons: Y, ..Default::default() };
+        // One pad: merged with the stand-in and every host pad.
+        let (hub, host) = fake_with(true);
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().scripted = push;
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap());
+        assert_eq!((p.left_x, p.left_y, p.buttons), (1.0, 1.0, Y));
+        // Each pad on its own, none from the host: the stand-in gets it.
+        let (hub, host) = fake();
+        host.lock().unwrap().scripted = push;
+        hub.poll();
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).left_y, 1.0);
+        // A pad in host slot 0: that pad gets it, the stand-in is gone as before.
+        host.lock().unwrap().pads[0] = Some(PadState { left_x: -0.5, ..Default::default() });
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, 0).unwrap());
+        assert_eq!((p.left_x, p.left_y, p.buttons), (-0.5, 1.0, Y));
+        // All zero changes nothing.
+        host.lock().unwrap().scripted = PadState::default();
+        hub.poll();
+        let left = PadState { left_x: -0.5, ..Default::default() };
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 0).unwrap()), left);
+    }
+
+    #[test]
+    fn the_scripted_pad_is_never_dropped_when_slot_0_is_empty() {
+        // Each pad on its own, slot 0 empty, a pad in slot 2: the scripted pad goes to slot 2
+        // (the first pad present), and no stand-in appears.
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[2] = Some(PadState { right_x: 0.25, ..Default::default() });
+        host.lock().unwrap().scripted = PadState { left_y: 1.0, ..Default::default() };
+        hub.poll();
+        let p = pad(current(hub, GAMEPAD_KIND, 2).unwrap());
+        assert_eq!((p.left_y, p.right_x), (1.0, 0.25));
+        assert!(current(hub, GAMEPAD_KIND, 0).is_err(), "slot 0 has no pad");
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+        // A pad arriving in slot 1 takes it over: still one pad gets it, the first present.
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 1).unwrap()).left_y, 1.0);
+        assert_eq!(pad(current(hub, GAMEPAD_KIND, 2).unwrap()).left_y, 0.0);
     }
 
     #[test]
@@ -1902,34 +1825,5 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
-    }
-
-    #[cfg(all(windows, feature = "diagnostics"))]
-    #[test]
-    fn victory_keys_parses_schedule_and_rejects_malformed() {
-        let parsed = host::parse_keys("30:Enter, 35-37.5:X").unwrap();
-        assert_eq!(
-            parsed,
-            vec![
-                (Duration::from_secs(30), Duration::from_millis(30_200), 0x0D),
-                (Duration::from_secs(35), Duration::from_millis(37_500), b'X'),
-            ]
-        );
-        assert_eq!(
-            host::KEYS.parse_raw(Err(std::env::VarError::NotPresent)),
-            Ok(Vec::new())
-        );
-        for bad in [
-            "",
-            "abc:Enter",
-            "5:BadKey",
-            "10-5:Enter",
-            "-1:Enter",
-            "5:Enter,",
-            "no_colon",
-        ] {
-            let err = host::KEYS.parse_raw(Ok(bad.into())).unwrap_err();
-            assert!(err.contains("VICTORY_KEYS"), "bad {bad:?}: {err}");
-        }
     }
 }
