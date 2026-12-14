@@ -40,6 +40,39 @@
 - **Not covered, older than this, none seen:** two live shader-visible heaps over the same memory. A call's slot is
   sent and marked for the first of them only (`descriptor::mirror`).
 
+## Whose words a slot shows (2026-12-14, vkback `live/slots.rs`)
+
+- **The rule:** a slot shows what title memory held at the Execute, as the console's GPU reads the slot while the list
+  runs. The Execute's index slots bring that; a list's record of the slot was read before, while the list was
+  recorded. So a list's record that differs from the words an Execute brought is left out (`Live::older_record`); its
+  read counts as one of the words the slot has.
+- **Wrong before:** the record was written over them. The title fills the sun's table (DIRLUT) null first, then the
+  view; a list that read the table in between put the null back after the sync had brought the view. Recorded at all
+  five sun losses of 2026-12-06, at none of 95 other presents. That this is all of the sun loss on today's code is
+  **not shown yet**.
+- **The title's null is a view record** that names no resource (`vVIE 4 1`), not an empty slot: "resolves to no view"
+  does not find it.
+- **Only in a heap the sync covers, and only while it is the one view heap:** its creation says so (victory-gpu
+  `create_heap` notes the start of a placed heap that has a write watch; frame `Kind::DescriptorHeap::synced`).
+  Elsewhere lists' records are written as they come.
+- **Not with two view heaps:** they share the descriptors by index, so a write to the other heap's slot changes what a
+  slot shows while its entry stays. Whether the title ever has two is not known: noted as "more than one
+  shader-visible view heap at once", and the frame line below says whether the rule holds.
+- **The Execute's words can be behind title memory:** a page that could not be read is read at a later round, and a
+  marked slot goes out with the next Execute (above). Until then the rule leaves a list's newer record out too. The
+  frame line "the heaps' records that could not be read" shows whether the first happens.
+- **Not an Execute's words**, so a list's record is written over them: what `retry_slot_reads` reads (title memory at the
+  replay), words a list brought, a slot the backend took out of the cache, and words that resolve to nothing because
+  of the view table (a stale generation, past the table, a bad shape).
+- **Two view heaps, one released again:** the marks go (the heap the rule holds for is another), the words stay in the
+  cache. A slot the other heap wrote meanwhile shows that write until the title writes the slot with other words. So it
+  was before the rule too.
+- **After a retry a slot is open to older records** until an Execute brings it again: what was read at the replay may be
+  later than the Execute, and the title need not write the slot again. As before the rule.
+- **A refused slot** (no room for its texture) keeps the Execute's words in the cache and is null: an older record no
+  longer fills it until there is room.
+- Counted on the frame line "list records older than their Execute's words".
+
 ## State of 2026-11-27
 
 - Known: in standalone the HostHeap is never made (the standalone bind returns before asking

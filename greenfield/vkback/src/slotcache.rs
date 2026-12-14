@@ -43,8 +43,100 @@ impl<T: Copy + Default + PartialEq> Default for Paged<T> {
 // SAFETY: `recent` points into boxes owned by `pages`; the map is used by one thread at a time.
 unsafe impl<T: Copy + Default + PartialEq + Send> Send for Paged<T> {}
 
-/// The slot cache: the words each slot last resolved to a view with.
-pub type SlotCache = Paged<[u32; 3]>;
+/// Live's slot cache: the words each slot last resolved to a view with, and for the primary view heap's slots whether an
+/// Execute's index slots brought them ([`SlotCache::of_execute`]). That mark is the entry's: it goes when the entry
+/// goes or other words are stored.
+#[derive(Default)]
+pub struct SlotCache {
+    words: Paged<[u32; 3]>,
+    /// A bit a primary slot; none while the heap sync does not cover the primary heap (`synced`).
+    of_execute: Vec<u64>,
+    /// The heap the marks are of (`VulkanBackend::primary_synced`).
+    synced: Option<u64>,
+}
+
+impl SlotCache {
+    /// The primary view heap `[start, end)`, and which heap that is if the heap sync covers it. With another one all
+    /// marks go: what the last heap's Executes brought says nothing about this one's slots.
+    pub fn set_primary(&mut self, start: u64, end: u64, synced: Option<u64>) {
+        self.words.set_primary(start, end);
+        if synced != self.synced {
+            self.synced = synced;
+            self.of_execute.clear();
+            self.of_execute.resize(synced.map_or(0, |_| self.words.primary.len().div_ceil(64)), 0);
+        }
+    }
+
+    /// The number of the primary slot at `addr`.
+    #[inline]
+    pub fn primary_index(&self, addr: u64) -> Option<u32> {
+        self.words.primary_index(addr).map(|i| i as u32)
+    }
+
+    /// The words of primary slot `index` (zeros: none).
+    #[inline]
+    pub fn primary(&self, index: u32) -> [u32; 3] {
+        self.words.primary.get(index as usize).copied().unwrap_or_default()
+    }
+
+    /// Whether an Execute's index slots brought the words of primary slot `index`: title memory as of that Execute.
+    #[inline]
+    pub fn of_execute(&self, index: u32) -> bool {
+        self.of_execute.get(index as usize / 64).is_some_and(|w| w >> (index % 64) & 1 != 0)
+    }
+
+    /// An Execute's index slots brought the words primary slot `index` has already (`yes`), or its words are not, or
+    /// no longer, an Execute's.
+    #[inline]
+    pub fn mark(&mut self, index: u32, yes: bool) {
+        if let Some(w) = self.of_execute.get_mut(index as usize / 64) {
+            *w = *w & !(1 << (index % 64)) | u64::from(yes) << (index % 64);
+        }
+    }
+
+    /// Primary slot `index` has `words` now (zeros: none), from an Execute's index slots or not.
+    #[inline]
+    pub fn store_primary(&mut self, index: u32, words: [u32; 3], of_execute: bool) {
+        if let Some(w) = self.words.primary.get_mut(index as usize) {
+            *w = words;
+        }
+        self.mark(index, of_execute);
+    }
+
+    /// [`Paged::slot_mut`] of a slot that is not a primary one (those have a mark: `store_primary`).
+    #[inline]
+    pub fn other_slot_mut(&mut self, addr: u64) -> Option<&mut [u32; 3]> {
+        debug_assert!(self.words.primary_index(addr).is_none());
+        self.words.slot_mut(addr)
+    }
+
+    /// [`Paged::insert`] of a slot that is not a primary one.
+    #[inline]
+    pub fn insert_other(&mut self, addr: u64, words: [u32; 3]) {
+        debug_assert!(self.words.primary_index(addr).is_none());
+        self.words.insert(addr, words);
+    }
+
+    #[inline]
+    pub fn holds(&mut self, addr: u64, words: [u32; 3]) -> bool {
+        self.words.holds(addr, words)
+    }
+
+    /// The words at `addr` (zeros when none).
+    #[inline]
+    pub fn get(&mut self, addr: u64) -> [u32; 3] {
+        self.words.get(addr)
+    }
+
+    /// The slot's entry goes.
+    #[inline]
+    pub fn remove(&mut self, addr: u64) {
+        match self.words.primary_index(addr) {
+            Some(i) => self.store_primary(i as u32, [0; 3], false),
+            None => self.words.remove(addr),
+        }
+    }
+}
 
 impl<T: Copy + Default + PartialEq> Paged<T> {
     #[inline]
@@ -86,12 +178,6 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     #[inline]
     pub fn primary_range(&self) -> (u64, u64) {
         (self.primary_start, self.primary_end)
-    }
-
-    /// Direct mutable slot access for index `((addr - start) >> 5) as u32` inside `primary_range()`.
-    #[inline]
-    pub fn primary_slot_mut(&mut self, index: u32) -> Option<&mut T> {
-        self.primary.get_mut(index as usize)
     }
 
     /// Sets the address range `[start, end)` covered by the direct 32-byte-strided table, migrating
@@ -267,7 +353,42 @@ impl SlotFlags {
 
 #[cfg(test)]
 mod bits_tests {
-    use super::{FLAG_BUFFER, FLAG_HOOK, FLAG_IMAGE, FLAG_RETRY, Paged, SlotFlags};
+    use super::{FLAG_BUFFER, FLAG_HOOK, FLAG_IMAGE, FLAG_RETRY, Paged, SlotCache, SlotFlags};
+
+    /// The mark of an Execute's words goes with the entry, and with the heap.
+    #[test]
+    fn an_executes_mark_is_its_entrys() {
+        const START: u64 = 0x10_0000;
+        const END: u64 = START + 130 * 32;
+        let words = [1, 2, 3];
+        let mut c = SlotCache::default();
+        c.set_primary(START, END, Some(7));
+        for index in [0, 63, 64, 129] {
+            c.store_primary(index, words, true);
+            assert!(c.of_execute(index) && c.primary(index) == words);
+            assert!(!c.of_execute(index ^ 1), "its neighbour");
+        }
+        c.remove(START + 63 * 32);
+        assert!(!c.of_execute(63) && c.primary(63) == [0; 3]);
+        assert!(c.of_execute(64));
+        c.store_primary(64, [4, 5, 6], false);
+        assert!(!c.of_execute(64) && c.primary(64) == [4, 5, 6]);
+        c.mark(64, true);
+        assert!(c.of_execute(64));
+        // Past the heap: no such slot.
+        c.store_primary(1 << 20, words, true);
+        assert!(!c.of_execute(1 << 20));
+        // The same heap again: nothing changes. Another heap at the same place: the words stay (its slots show them
+        // until they are written), the marks go.
+        c.set_primary(START, END, Some(7));
+        assert!(c.of_execute(0));
+        c.set_primary(START, END, Some(8));
+        assert!(!c.of_execute(0) && !c.of_execute(64) && c.primary(0) == words);
+        // A heap the sync does not cover has no marks.
+        c.set_primary(START, END, None);
+        c.store_primary(0, words, true);
+        assert!(!c.of_execute(0) && c.get(START) == words);
+    }
 
     #[test]
     fn slot_flags_even_odd_and_take() {
@@ -336,7 +457,7 @@ mod bits_tests {
         assert!(c.holds(0x2010, [4, 5, 6]));
         assert!(c.holds(0x1000, [7, 8, 9]));
 
-        *c.primary_slot_mut(1).unwrap() = [11, 12, 13];
+        c.insert(0x2020, [11, 12, 13]);
         assert_eq!(c.get(0x2020), [11, 12, 13]);
         c.remove(0x2000);
         assert!(!c.holds(0x2000, [1, 2, 3]));

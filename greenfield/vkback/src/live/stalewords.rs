@@ -50,10 +50,10 @@ impl StaleWords {
     #[inline]
     pub(super) fn read(&mut self, cache: &mut SlotCache, r: &SlotRead, primary: Option<u32>, by: Bringer) -> Read {
         let cached = match primary {
-            Some(index) => cache.primary_slot_mut(index),
-            None => cache.slot_mut(r.addr),
+            Some(index) => Some(cache.primary(index)),
+            None => cache.other_slot_mut(r.addr).copied(),
         };
-        let hit = cached.as_deref() == Some(&r.words);
+        let hit = cached == Some(r.words);
         // A nulled slot has no words in the cache, which reads as zeros, with or without an entry. Only an Execute's
         // zeros say that the title emptied it since: a list's can be from before the words, a retry's from after them.
         if hit || (cached.is_none() && r.words == [0; 3]) {
@@ -93,10 +93,18 @@ mod tests {
     impl Slot {
         fn nulled(addr: u64, primary: Option<u32>) -> Self {
             let mut s = Slot { cache: Default::default(), stale: Default::default(), addr, primary };
-            s.cache.set_primary(HEAP, HEAP + 32 * 16);
-            s.cache.insert(addr, OLD);
+            s.cache.set_primary(HEAP, HEAP + 32 * 16, Some(1));
+            s.shows(OLD);
             s.stale.nulled(&mut s.cache, addr);
             s
+        }
+
+        /// The cache has `words` for it.
+        fn shows(&mut self, words: [u32; 3]) {
+            match self.primary {
+                Some(index) => self.cache.store_primary(index, words, false),
+                None => self.cache.insert_other(self.addr, words),
+            }
         }
 
         fn read(&mut self, by: Bringer, words: [u32; 3]) -> Read {
@@ -165,7 +173,7 @@ mod tests {
     #[test]
     fn words_in_the_cache_are_a_hit_for_anyone() {
         each(|mut s| {
-            s.cache.insert(s.addr, OTHER);
+            s.shows(OTHER);
             for by in [Execute, Retry, List] {
                 assert_eq!(s.read(by, OTHER), Read::Cached);
             }

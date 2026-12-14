@@ -38,18 +38,27 @@ impl VulkanBackend {
             }
             self.heaps.insert(obj.id, Heap { kind, start: s, count, made: obj.created, synced });
             self.rebuild_view_heaps();
+            if kind == 0 && self.view_heaps.len() > 1 {
+                let n = self.view_heaps.len();
+                self.note("more than one shader-visible view heap at once (a write to one changes the others' slots of the same index)", || format!("{n}, the new one {s:#x}+{:#x}", end - s));
+            }
         }
     }
 
     pub(crate) fn rebuild_view_heaps(&mut self) {
-        self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
-        self.view_heaps.sort_unstable_by_key(|&(s, e)| std::cmp::Reverse(e - s));
+        let mut heaps: Vec<&Heap> = self.heaps.values().filter(|h| h.kind == 0).collect();
+        // (Of two of one size the newer first: of two at one place, the older not released yet, its memory it is.)
+        heaps.sort_unstable_by_key(|h| std::cmp::Reverse((h.count, h.made)));
+        self.view_heaps = heaps.iter().map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
+        // Only while it is the only one: all view heaps share the descriptors by index, so with another one a slot need
+        // not show what an Execute brought for it.
+        self.primary_synced = match heaps[..] {
+            [h] if h.synced => Some(h.made),
+            _ => None,
+        };
         self.primary_view_heap = self.view_heaps.first().copied().unwrap_or((0, 0));
         let (s, e) = self.primary_view_heap;
         self.view_addr.set_primary(s, e);
-        // (Two heaps at one place, the older not released yet: the newer one's memory it is.)
-        let primary = self.heaps.values().filter(|h| h.kind == 0 && (h.start, h.start + u64::from(h.count) * 32) == (s, e)).max_by_key(|h| h.made);
-        self.primary_synced = primary.filter(|h| h.synced).map(|h| h.made);
     }
 
     #[inline]

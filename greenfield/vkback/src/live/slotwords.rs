@@ -2,6 +2,7 @@
 //! the slot was read before. Without the title: a real backend, Executes as the event stream brings them
 //! (`Live::call_inner`), textures placed in real memory. Run with `--ignored slotwords --test-threads=1`.
 
+use super::slots::OlderRecords;
 use super::twinslots::setup;
 use super::*;
 use ash::vk;
@@ -23,6 +24,11 @@ type List = Arc<Vec<Rec>>;
 
 /// A cleared record: no view at all.
 const EMPTY: Words = [0; 3];
+/// A view record whose entry the view table does not have (yet).
+const PAST_THE_TABLE: Words = [VIEW_TAG, 1 << 20, 1];
+
+/// A placed view whose shape the view table does not have.
+const NO_SHAPE: Words = [VIEW_TAG, 0, 2 << 30 | 0x3fff_ffff];
 
 /// Memory of the test's own, as title memory: zeroed, aligned to 64 KiB, never freed.
 fn memory(len: usize) -> u64 {
@@ -34,7 +40,7 @@ fn memory(len: usize) -> u64 {
 }
 
 struct Bench {
-    /// Never dropped: a red test must leave the other tests to run, so no backend teardown on a panic.
+    /// Dropped with the bench, but not on a panic: a red test must leave the other tests to run.
     live: ManuallyDrop<Live>,
     heap: u64,
     seq: u64,
@@ -54,6 +60,16 @@ enum Shown {
     C,
     D,
     Other,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.settle();
+            // SAFETY: nothing uses the bench after its drop.
+            unsafe { ManuallyDrop::drop(&mut self.live) };
+        }
+    }
 }
 
 impl Bench {
@@ -82,6 +98,14 @@ impl Bench {
         assert_eq!((t.shows(t.c_slot), t.shows(t.d_slot)), (Shown::C, Shown::D));
         assert_ne!(t.image(t.c_slot), t.image(t.d_slot));
         t
+    }
+
+    /// A second view heap, smaller than the bench's: its start.
+    fn second_heap(&mut self) -> u64 {
+        let start = memory(64 * 32);
+        self.live.be.heaps.insert(HEAP_ID + 1, crate::Heap { kind: 0, start, count: 64, made: 2, synced: true });
+        self.live.be.rebuild_view_heaps();
+        start
     }
 
     fn entry(&mut self, view: View) -> Words {
@@ -131,6 +155,12 @@ impl Bench {
         }
         let recs: Vec<_> = lists.iter().map(|l| Some((*l).clone())).collect();
         self.live.call_inner(self.seq, queue, &Call::Execute { lists: LISTS[..lists.len()].to_vec() }, &slots, &recs);
+        self.settle();
+    }
+
+    /// The helper thread has written its descriptors and the GPU is done: the descriptor buffer is at rest.
+    fn settle(&mut self) {
+        self.live.be.aside_join();
         self.live.be.wait_gpu();
     }
 
@@ -163,7 +193,7 @@ impl Bench {
             vk::BufferCopy { src_offset: be.desc_off(binding, slot), dst_offset: to - size, size }
         });
         assert!(to <= 256);
-        // SAFETY: nothing else runs (`wait_gpu` after each Execute), and `one_shot` waits for the copy.
+        // SAFETY: nothing else runs (`settle` after each Execute), and `one_shot` waits for the copy.
         be.d.one_shot(|cb| unsafe { be.d.dev.cmd_copy_buffer(cb, be.dbuf0.buf, out.buf, &parts) }).expect("copy");
         // SAFETY: a mapped buffer of 256 bytes the GPU is done with.
         unsafe { std::slice::from_raw_parts(out.ptr as *const u8, to as usize) }.to_vec()
@@ -192,6 +222,7 @@ fn a_null_recorded_before_the_view_was_written_does_not_hide_it() {
     t.execute(&[(5, t.d)], &[&list]);
     assert_eq!(t.shows(5), Shown::D);
     assert_eq!(t.cached(5), t.d);
+    assert_eq!(t.live.older_records, OlderRecords { null_over_view: 1, ..Default::default() });
 }
 
 /// The same where the Execute's view is of a texture that is made for it (the sun's table has another one at each use).
@@ -208,6 +239,23 @@ fn a_null_does_not_hide_a_texture_made_for_the_execute() {
         assert_eq!(t.shows(5), Shown::Other);
         t.execute(&[], &[]);
     }
+}
+
+/// The same with `VKB_EXECUTE_WORDS=0`: the record is written, and counted.
+#[test]
+#[ignore = "needs the GPU"]
+fn switched_off_the_lists_null_is_written() {
+    let mut t = Bench::new();
+    t.live.execute_words = false;
+    let list = t.list(&[(5, t.none)]);
+    t.execute(&[(5, t.d)], &[&list]);
+    assert_eq!(t.shows(5), Shown::Nothing);
+    assert_eq!(std::mem::take(&mut t.live.older_records), OlderRecords { null_over_view: 1, ..Default::default() });
+    // The first one's words are the list's: the next is not counted.
+    let list = t.list(&[(5, t.none), (5, t.c)]);
+    t.execute(&[(5, t.d)], &[&list]);
+    assert_eq!(t.shows(5), Shown::C);
+    assert_eq!(t.live.older_records, OlderRecords { null_over_view: 1, ..Default::default() });
 }
 
 /// Every older record of the Execute, not only the first: the index slot's write is the only one.
@@ -290,7 +338,7 @@ fn a_held_list_shows_the_newer_words() {
     t.execute_on(OTHER_QUEUE, &[(t.at(5), t.d)], &[]);
     t.live.fence_values.insert(FENCE, 1);
     t.live.release(false);
-    t.live.be.wait_gpu();
+    t.settle();
     assert_eq!(t.live.stats.lists_run, before + 1, "the list ran");
     assert_eq!(t.shows(5), Shown::D);
 }
@@ -367,21 +415,136 @@ fn in_a_heap_without_the_sync_the_lists_words_are_written() {
     assert_eq!(t.shows(5), Shown::C);
 }
 
-/// Outside the primary heap, and between two slots of it, the same.
+/// In another view heap, the same.
 #[test]
 #[ignore = "needs the GPU"]
-fn outside_the_primary_heaps_slots_the_lists_words_are_written() {
+fn outside_the_primary_heap_the_lists_words_are_written() {
     let mut t = Bench::new();
-    let second = memory(64 * 32);
-    t.live.be.heaps.insert(HEAP_ID + 1, crate::Heap { kind: 0, start: second, count: 64, made: 2, synced: true });
-    t.live.be.rebuild_view_heaps();
-    for at in [second + 9 * 32, t.at(5) + 16] {
-        let list = t.list_at(&[(at, t.c)]);
-        t.execute_on(QUEUE, &[(at, t.d)], &[&list]);
-        assert_eq!(t.live.slot_cache.get(at), t.c);
-    }
+    let at = t.second_heap() + 9 * 32;
+    let list = t.list_at(&[(at, t.c)]);
+    t.execute_on(QUEUE, &[(at, t.d)], &[&list]);
+    assert_eq!(t.live.slot_cache.get(at), t.c);
     // (Both heaps' slots are the descriptor buffer's: slot 9.)
     assert_eq!(t.shows(9), Shown::C);
+}
+
+/// Between two slots of the primary heap, the same.
+#[test]
+#[ignore = "needs the GPU"]
+fn between_two_slots_the_lists_words_are_written() {
+    let mut t = Bench::new();
+    let at = t.at(5) + 16;
+    let list = t.list_at(&[(at, t.c)]);
+    t.execute_on(QUEUE, &[(at, t.d)], &[&list]);
+    assert_eq!(t.live.slot_cache.get(at), t.c);
+}
+
+/// Two view heaps share the descriptors by index: what the other heap's slot 5 got is what slot 5 shows, whatever an
+/// Execute brought for it before. A list's record of it is written, as without the rule.
+#[test]
+#[ignore = "needs the GPU"]
+fn with_two_view_heaps_the_lists_words_are_written() {
+    let mut t = Bench::new();
+    t.execute(&[(5, t.c)], &[]);
+    let second = t.second_heap();
+    t.execute_on(QUEUE, &[(second + 5 * 32, t.d)], &[]);
+    assert_eq!(t.shows(5), Shown::D);
+    let list = t.list(&[(5, t.none)]);
+    t.execute(&[], &[&list]);
+    assert_eq!(t.shows(5), Shown::Nothing);
+    // The other one released: what was brought before says nothing, what is brought now counts.
+    t.execute(&[(5, t.c)], &[]);
+    t.live.be.heaps.remove(&(HEAP_ID + 1));
+    t.live.be.rebuild_view_heaps();
+    let list = t.list(&[(5, t.d)]);
+    t.execute(&[], &[&list]);
+    assert_eq!(t.shows(5), Shown::D);
+    t.execute(&[(5, t.c)], &[&list]);
+    assert_eq!(t.shows(5), Shown::C);
+}
+
+/// Words the view table has no view for (past it, of an older generation, of a shape it does not have): the slot
+/// names nothing, whoever brought them.
+#[test]
+#[ignore = "needs the GPU"]
+fn words_without_a_view_show_nothing() {
+    let mut t = Bench::new();
+    for gone in [PAST_THE_TABLE, [t.c[0], t.c[1], t.c[2] + 1], NO_SHAPE] {
+        t.execute(&[(5, t.c)], &[]);
+        t.execute(&[(5, gone)], &[]);
+        assert_eq!(t.shows(5), Shown::Nothing, "an Execute's {gone:x?}");
+        // A slot no Execute brought.
+        let (view, gone_after) = (t.list(&[(6, t.c)]), t.list(&[(6, gone)]));
+        t.execute(&[], &[&view]);
+        assert_eq!(t.shows(6), Shown::C);
+        t.execute(&[], &[&gone_after]);
+        assert_eq!(t.shows(6), Shown::Nothing, "a list's {gone:x?}");
+    }
+}
+
+/// The title empties a slot after such words: it shows nothing, and a list's older record does not fill it. With
+/// `VKB_EXECUTE_WORDS=0` the record is written.
+#[test]
+#[ignore = "needs the GPU"]
+fn a_slot_emptied_after_words_without_a_view_shows_nothing() {
+    for (on, shown) in [(true, Shown::Nothing), (false, Shown::D)] {
+        let mut t = Bench::new();
+        t.live.execute_words = on;
+        t.execute(&[(5, t.c)], &[]);
+        t.execute(&[(5, PAST_THE_TABLE)], &[]);
+        let list = t.list(&[(5, t.d)]);
+        t.execute(&[(5, EMPTY)], &[]);
+        assert_eq!(t.shows(5), Shown::Nothing);
+        t.execute(&[], &[&list]);
+        assert_eq!(t.shows(5), shown);
+    }
+}
+
+/// An Execute's words the view table has no view for (past it, or of an older generation) are none to keep: the list's
+/// record is written.
+#[test]
+#[ignore = "needs the GPU"]
+fn over_words_without_a_view_the_lists_words_are_written() {
+    let mut t = Bench::new();
+    for gone in [PAST_THE_TABLE, [t.c[0], t.c[1], t.c[2] + 1]] {
+        t.execute(&[(5, t.c)], &[]);
+        let list = t.list(&[(5, t.d)]);
+        t.execute(&[(5, gone)], &[&list]);
+        assert_eq!(t.shows(5), Shown::D);
+    }
+}
+
+/// A list brought the words first, an Execute the same ones after it: from then on they are the Execute's.
+#[test]
+#[ignore = "needs the GPU"]
+fn words_an_execute_brings_again_are_the_executes() {
+    let mut t = Bench::new();
+    let (first, old) = (t.list(&[(5, t.c)]), t.list(&[(5, t.d)]));
+    t.execute(&[], &[&first]);
+    t.execute(&[(5, t.c)], &[]);
+    t.execute(&[], &[&old]);
+    assert_eq!(t.shows(5), Shown::C);
+}
+
+/// Each kind of older record is counted as what it shows: a constant buffer at address 0 is a null, a ray-tracing
+/// structure's view names no resource and is none.
+#[test]
+#[ignore = "needs the GPU"]
+fn older_records_are_counted_by_what_they_show() {
+    let mut t = Bench::new();
+    let null_constants = t.entry(View::Constant { address: 0, size: 0 });
+    let structure = t.entry(View::Shader { resource: 0, desc: Some([0, crate::viewdesc::SRV_STRUCTURE, 0x1688, 0, 0x10_0000, 0, 0, 0, 0, 0]) });
+    for (execute, record, counted) in [
+        (t.c, null_constants, OlderRecords { null_over_view: 1, ..Default::default() }),
+        (t.none, t.c, OlderRecords { view_over_null: 1, ..Default::default() }),
+        (t.none, structure, OlderRecords { view_over_null: 1, ..Default::default() }),
+        (t.c, t.d, OlderRecords { other: 1, ..Default::default() }),
+        (t.none, EMPTY, OlderRecords { other: 1, ..Default::default() }),
+    ] {
+        let list = t.list(&[(5, record)]);
+        t.execute(&[(5, execute)], &[&list]);
+        assert_eq!(std::mem::take(&mut t.live.older_records), counted, "{record:x?} over {execute:x?}");
+    }
 }
 
 /// Another heap is made where the old one was: what the old one's Executes brought says nothing about its slots.

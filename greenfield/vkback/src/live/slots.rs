@@ -4,6 +4,30 @@
 
 use super::stalewords::{Bringer, Read};
 use super::*;
+use frame::views::ViewRef;
+
+/// `VKB_EXECUTE_WORDS` (ab, default 1): `1` (and unset) leaves a list's record of a slot out where an Execute brought
+/// the slot's words (`Live::older_record`); `0` writes the record over them. `0` counts fewer: the first older record
+/// makes the words the list's, so the next ones of the slot are not counted until an Execute brings it again. Parsed
+/// here; read once, at the start (`Live::new`), which any other value stops.
+/// Owner: the one-frame sun loss. Reason: one binary for both arms of its gate. Removal: at the merge, the default
+/// becomes plain code.
+pub(super) fn execute_words(v: Option<&str>) -> Result<bool, String> {
+    match v {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) => Err(format!("VKB_EXECUTE_WORDS={v:?}: must be 0 or 1")),
+    }
+}
+
+/// Lists' records that differ from the words an Execute brought (`Live::older_record`), since the last line.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct OlderRecords {
+    /// The record shows nothing, the slot's words a view.
+    pub(super) null_over_view: u64,
+    pub(super) view_over_null: u64,
+    pub(super) other: u64,
+}
 
 impl Live {
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
@@ -46,6 +70,38 @@ impl Live {
         retry
     }
 
+    /// A list's record of primary slot `index` differs from the words an Execute brought. Whether it is left out.
+    ///
+    /// The console's GPU reads the slot when the list runs, so a draw sees title memory as of the Execute. That is
+    /// what the index slots brought: victory-gpu syncs the heap inside the Execute, after every list of it was
+    /// closed, and what it holds for sent is what it sent (docs/learnings/heap-sync.md). The record was read before,
+    /// while the list was recorded: the title had not written the slot yet, or has changed it since. Written over the
+    /// Execute's words it showed an older view, or none (the sun missing for one frame: DIRLUT's table, null first).
+    /// The read counts as one of the words the slot has. `VKB_EXECUTE_WORDS=0`: written.
+    ///
+    /// The Execute's words can be behind title memory: a page the sync could not read is read at a later round, and a
+    /// marked slot goes out with the next Execute. A list's newer record is left out until then too.
+    fn older_record(&mut self, index: u32, r: &SlotRead) -> bool {
+        let shows = |w: [u32; 3]| match self.table.resolve_ref(w) {
+            // (A ray-tracing structure's view names no resource either.)
+            ResolvedRef::View(ViewRef::Shader { desc: Some(d), .. }) if d[1] == crate::viewdesc::SRV_STRUCTURE => crate::viewdesc::structure(d) != 0,
+            // (The title's null is a view of no resource.)
+            ResolvedRef::View(ViewRef::Shader { resource: 0, .. } | ViewRef::Unordered { resource: 0, .. } | ViewRef::Constant { address: 0, .. }) => false,
+            ResolvedRef::View(_) => true,
+            _ => false,
+        };
+        *match (shows(r.words), shows(self.slot_cache.primary(index))) {
+            (false, true) => &mut self.older_records.null_over_view,
+            (true, false) => &mut self.older_records.view_over_null,
+            _ => &mut self.older_records.other,
+        } += 1;
+        if let Some(t) = self.trace.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(t, "    slot {:#x} {:x?} older than the Execute's {:x?}", r.addr, r.words, self.slot_cache.primary(index));
+        }
+        self.execute_words
+    }
+
     pub(super) fn slot_reads(&mut self, slots: &[SlotRead], seq: u64) {
         if slots.is_empty() {
             return;
@@ -68,9 +124,10 @@ impl Live {
         // own-queue race the map-order counter was missing (PR #128's follow-up). One lock for all.
         crate::maporder::check_all(slots.iter().filter(|r| r.addr & DEDUPED == 0).map(|r| r.addr), 12, crate::maporder::SLOT);
         let (ps, pe) = self.be.primary_view_heap();
-        self.slot_cache.set_primary(ps, pe);
+        self.slot_cache.set_primary(ps, pe, self.be.primary_synced);
         let tracing = self.trace.is_some();
         let index_slots = self.be.index_slots;
+        // (The retries, between the same marks, bring what title memory holds at this replay: later than any Execute.)
         let bringer = match index_slots {
             true if self.be.in_retry_pass() => Bringer::Retry,
             true => Bringer::Execute,
@@ -94,7 +151,7 @@ impl Live {
                     }
                 }
             }
-            let primary = (r.addr >= ps && r.addr < pe && (r.addr & 31) == 0).then(|| ((r.addr - ps) >> 5) as u32);
+            let primary = self.slot_cache.primary_index(r.addr);
             if primary.is_none() && r.addr & DEDUPED != 0 {
                 // A read the PE side left out (`VICTORY_VKBACK_DEDUPE=check`, address bit 63): not
                 // processed (as with the dedupe on), only checked: it must neither change the slot
@@ -102,7 +159,9 @@ impl Live {
                 let a = r.addr & !DEDUPED;
                 crate::tlcap::slot_read(a);
                 self.dedupe_check[0] += 1;
-                if !self.slot_cache.holds(a, r.words) {
+                // (Other words than an Execute's would not be written either, `older_record`.)
+                let kept = self.execute_words && self.slot_cache.primary_index(a).is_some_and(|i| self.slot_cache.of_execute(i));
+                if !kept && !self.slot_cache.holds(a, r.words) {
                     self.dedupe_check[1] += 1;
                 }
                 if self.be.twin_relevant(a) {
@@ -110,8 +169,24 @@ impl Live {
                 }
                 continue;
             }
+            if bringer == Bringer::List
+                && let Some(index) = primary
+                && self.slot_cache.of_execute(index)
+                && self.slot_cache.primary(index) != r.words
+                && self.older_record(index, r)
+            {
+                self.be.slot_read_at_index(r.addr, index);
+                continue;
+            }
             let known_index = primary.filter(|_| !tracing);
-            let unchanged = match self.stale_words.read(&mut self.slot_cache, r, primary, bringer) {
+            let read = self.stale_words.read(&mut self.slot_cache, r, primary, bringer);
+            if read == Read::Cached
+                && bringer == Bringer::Execute
+                && let Some(index) = primary
+            {
+                self.slot_cache.mark(index, true);
+            }
+            let unchanged = match read {
                 Read::Cached if tracing => true,
                 Read::Cached => {
                     hits += 1;
@@ -189,16 +264,14 @@ impl Live {
                     false
                 }
             };
-            if let Some(index) = known_index {
-                if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
-                    *cached = if cache_words { r.words } else { [0; 3] };
-                }
+            if let Some(index) = primary {
+                self.slot_cache.store_primary(index, if cache_words { r.words } else { [0; 3] }, bringer == Bringer::Execute && cache_words);
             } else {
-                match (self.slot_cache.slot_mut(r.addr), cache_words) {
+                match (self.slot_cache.other_slot_mut(r.addr), cache_words) {
                     (Some(c), true) => *c = r.words,
                     // `remove`, not a zero store: an odd address's entry goes (zeros would read as a hit).
                     (Some(_), false) => self.slot_cache.remove(r.addr),
-                    (None, true) => self.slot_cache.insert(r.addr, r.words),
+                    (None, true) => self.slot_cache.insert_other(r.addr, r.words),
                     (None, false) => {}
                 }
             }
@@ -218,5 +291,16 @@ impl Live {
             self.ev_counts[8] += not_view;
         }
         self.be.pf_count_n("be: write_view (descriptor writes; count only)", written);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn execute_words_is_0_or_1() {
+        assert_eq!([None, Some("1"), Some("0")].map(super::execute_words), [Ok(true), Ok(true), Ok(false)]);
+        for bad in ["", "2", "on", " 1"] {
+            assert!(super::execute_words(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 }

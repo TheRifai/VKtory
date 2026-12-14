@@ -59,6 +59,13 @@ impl Live {
             }
             (self.log)(&format!("  events since the last line: slot-read {} list-call {} view-table {} other-call {}; replayed slot reads {} (slot cache hits {}, misses not a view {} of them {} index slots) list calls {}", self.ev_counts[0], self.ev_counts[1], self.ev_counts[2], self.ev_counts[3], self.ev_counts[4], self.ev_counts[6], self.ev_counts[7], self.ev_counts[8], self.ev_counts[5]));
             self.ev_counts = [0; 9];
+            let slots::OlderRecords { null_over_view: null, view_over_null: view, other } = std::mem::take(&mut self.older_records);
+            (self.log)(&format!(
+                "  list records older than their Execute's words since the last line ({}): null over a view {null}, a view over null {view}, other {other}; the rule holds (one view heap, covered by the heap sync): {}, view heaps {}",
+                if self.execute_words { "left out" } else { "written" },
+                self.be.primary_synced.is_some(),
+                self.be.view_heaps.len()
+            ));
             use std::sync::atomic::Ordering::Relaxed;
             let checked = super::DESC_REWRITES[0].swap(0, Relaxed);
             let rewritten = super::DESC_REWRITES[1].swap(0, Relaxed);

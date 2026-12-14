@@ -324,7 +324,7 @@ pub struct VulkanBackend {
     /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
     pub(crate) view_heaps: Vec<(u64, u64)>,
     pub(crate) primary_view_heap: (u64, u64),
-    /// The primary heap's `Heap::made`, if the heap sync covers it (`viewheaps.rs`).
+    /// The primary heap's `Heap::made`, if it is the only view heap and the heap sync covers it (`viewheaps.rs`).
     pub(crate) primary_synced: Option<u64>,
     // state
     pub tm: Option<tmem::TitleMemory>,
