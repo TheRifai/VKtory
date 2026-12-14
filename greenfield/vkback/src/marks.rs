@@ -5,22 +5,34 @@
 //!   name, gets a new one, and the marks made for the old one are no longer read,
 //! - the recipe: the code that turns a recorded pipeline into what the driver is given (build.rs `RECIPE`, its source
 //!   without comments and tests), the rectangle tool's build, and the variables that change what is given or what the driver makes of it
-//!   ([`VARIABLES`]).
+//!   ([`VARIABLES`]) or the kind of folder Mesa uses.
 //!
 //! Marks under a name that is not used any more stay in the translations database until that goes (`vk-store gc`).
-//! Not seen here: a folder that lost some of its entries (Mesa drops old ones at its size limit).
+//! Not seen here: a folder that lost some of its entries (Mesa drops old ones at its size limit), and the last builds of a run
+//! that was killed before Mesa's own thread had written them; nor a pipeline that came from our
+//! own cache file (`pipejob::cache_path`) and is in no Mesa folder, once that file goes. Each costs a compile at the first draw.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Variables that change what the driver is given for the same recorded pipeline (`VKB_`), or what it makes
-/// and stores of it (RADV hashes its own switches into its cache keys).
-const VARIABLES: [&str; 6] = ["VKB_NO_D16S8", "VKB_MSDEBUG", "VKB_VALDUMP", "RADV_DEBUG", "RADV_PERFTEST", "ACO_DEBUG"];
+/// and stores of it (RADV hashes its own switches into its cache keys), or in which kind of folder (`MESA_DISK_CACHE_`).
+const VARIABLES: [&str; 9] = [
+    "VKB_NO_D16S8",
+    "VKB_MSDEBUG",
+    "VKB_VALDUMP",
+    "RADV_DEBUG",
+    "RADV_PERFTEST",
+    "ACO_DEBUG",
+    "MESA_DISK_CACHE_MULTI_FILE",
+    "MESA_DISK_CACHE_DATABASE",
+    "MESA_DISK_CACHE_SINGLE_FILE",
+];
 
 /// The file in Mesa's folder that holds the folder's name.
 const TOKEN: &str = "vkback-marks";
 
 /// Every variable [`scope`] asks for, as this process has it.
-fn environment() -> [(&'static str, Option<OsString>); 10] {
+fn environment() -> [(&'static str, Option<OsString>); 13] {
     [
         ("MESA_SHADER_CACHE_DISABLE", std::env::var_os("MESA_SHADER_CACHE_DISABLE")),
         ("MESA_SHADER_CACHE_DIR", std::env::var_os("MESA_SHADER_CACHE_DIR")),
@@ -32,6 +44,9 @@ fn environment() -> [(&'static str, Option<OsString>); 10] {
         ("RADV_DEBUG", std::env::var_os("RADV_DEBUG")),
         ("RADV_PERFTEST", std::env::var_os("RADV_PERFTEST")),
         ("ACO_DEBUG", std::env::var_os("ACO_DEBUG")),
+        ("MESA_DISK_CACHE_MULTI_FILE", std::env::var_os("MESA_DISK_CACHE_MULTI_FILE")),
+        ("MESA_DISK_CACHE_DATABASE", std::env::var_os("MESA_DISK_CACHE_DATABASE")),
+        ("MESA_DISK_CACHE_SINGLE_FILE", std::env::var_os("MESA_DISK_CACHE_SINGLE_FILE")),
     ]
 }
 
@@ -45,7 +60,8 @@ pub fn of_run(driver: &str, rect_tool: &str) -> Result<String, String> {
 /// the folder cannot be named. `rect_tool`: the build of the tool that writes the rectangle stage
 /// (`shader::Tools::rect_tool`), the one shader the translations database's name does not cover.
 fn scope(driver: &str, rect_tool: &str, var: impl Fn(&str) -> Option<OsString>) -> Result<String, String> {
-    if var("MESA_SHADER_CACHE_DISABLE").is_some_and(|v| v == "true" || v == "1") {
+    // (Mesa has more words for yes; what is not plainly no counts as off.)
+    if var("MESA_SHADER_CACHE_DISABLE").is_some_and(|v| !v.is_empty() && v != "0" && v != "false") {
         return Err("Mesa's disk cache is off (MESA_SHADER_CACHE_DISABLE)".into());
     }
     // As Mesa finds it (util/disk_cache_os.c).
@@ -211,10 +227,12 @@ mod tests {
     #[test]
     fn no_marks_where_nothing_keeps_the_builds() {
         let d = scratch("off");
-        for off in ["true", "1"] {
+        for off in ["true", "1", "yes", "True"] {
             assert!(at(&d, &[("MESA_SHADER_CACHE_DISABLE", off)]).is_err());
         }
-        assert!(at(&d, &[("MESA_SHADER_CACHE_DISABLE", "false")]).is_ok());
+        for on in ["false", "0", ""] {
+            assert!(at(&d, &[("MESA_SHADER_CACHE_DISABLE", on)]).is_ok());
+        }
         // A folder that cannot be made or written.
         std::fs::write(d.join("file"), b"").unwrap();
         assert!(at(&d.join("file"), &[]).is_err());

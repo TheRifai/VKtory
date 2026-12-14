@@ -143,6 +143,9 @@ MESA_SHADER_CACHE_DISABLE        external  no build-ahead marks without Mesa's d
 RADV_DEBUG                       external  RADV's own switches: part of the name build-ahead marks are kept under (marks.rs)
 RADV_PERFTEST                    external  as RADV_DEBUG
 ACO_DEBUG                        external  as RADV_DEBUG (its shader compiler's)
+MESA_DISK_CACHE_MULTI_FILE       external  which kind of folder Mesa's cache uses: build-ahead marks are kept per kind (marks.rs)
+MESA_DISK_CACHE_DATABASE         external  as MESA_DISK_CACHE_MULTI_FILE
+MESA_DISK_CACHE_SINGLE_FILE      external  as MESA_DISK_CACHE_MULTI_FILE
 MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 
