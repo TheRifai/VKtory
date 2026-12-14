@@ -525,6 +525,8 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   difference is kernel time: perf samples user space only). Ranks the N slowest with a cause class (gpu,
   render:<group>, title:<heap-sync|io|title-cpu|title-blocked>). Frames with fresh shader work (PE cache misses `pexl`,
   vkback translations `xl`, pipelines made `pipe`) are exempt from the goal (maintainer rule 2026-11-29) and counted apart;
+  the line `every frame counted:` gives the same numbers with them in, and how many and how long they were: read it for
+  any change to when pipelines are made, and for what a player sees;
   goal runs need both caches warm (pexl = xl = 0 after the first frames), else warm first and drop that run. Also:
   renderer labels ranked by own time over all frames over the line (`-l N`), per-frame means, class split of the
   frames >= 100 / >= 50 ms.
@@ -559,7 +561,7 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   (called from `pf_span`, lib.rs), counters in pipejob.rs `make`, xlate.rs `run`, vkback-unix `live_events`/
   `live_frame` (`OP_LIVE_FRAME`, codes.rs); PE side victory-gpu vklive.rs `frame_note` (queue.rs present),
   `FRAME_SYNC_US` (descriptor/sync.rs), `FRAME_IO` (victory-hle dstorage `enqueue_request`);
-  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
+  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_frames.py`, `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
 - **Cost (measured, boat30-2):** the frec line itself: 6 perf samples of `Rec::at_present` over a whole 150 s run
   (~12 ms in all); own time per label 2.8 ns (3.5M in 9.9 ms; ~0.1 ms a frame at ~35k labels); perf at 500 Hz with
   frame-pointer chains moved a synthetic 8-thread load by <1 % (36.9M against 36.5-36.8M iterations in 8 s,
