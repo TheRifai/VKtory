@@ -59,17 +59,30 @@ struct Got {
     targets: usize,
 }
 
+/// Whether the event is the creation of the object named `name`.
+fn creates((kind, _, payload): &(u8, u64, Vec<u8>), name: [u8; 8]) -> bool {
+    *kind == CREATE && payload.get(10..18) == Some(&name[..])
+}
+
+/// What went out since `object`, which is alive, was made. A freed object's address is given out again, and what came
+/// before is the old one's (#107).
+fn since_made(object: This, events: &[(u8, u64, Vec<u8>)]) -> &[(u8, u64, Vec<u8>)] {
+    let name = (object as u64).to_le_bytes();
+    &events[events.iter().rposition(|e| creates(e, name)).expect("made while tapped")..]
+}
+
 /// The calls of `list` among `events` (other tests' lists are among them too), and the slots and targets that came right
 /// before each.
 fn calls_of(list: This, start: u64, events: &[(u8, u64, Vec<u8>)]) -> Vec<Got> {
+    let name = (list as u64).to_le_bytes();
     let (mut slots, mut targets, mut out) = (vec![], 0, vec![]);
-    for (kind, _, payload) in events {
+    for (kind, _, payload) in since_made(list, events) {
         match *kind {
             SLOTS => slots.extend(payload.chunks_exact(20)),
             MEMORY if payload.len() == 48 => targets += 1,
             CALL => {
                 let (slots, targets) = (std::mem::take(&mut slots), std::mem::take(&mut targets));
-                if payload[2..10] == (list as u64).to_le_bytes() {
+                if payload[2..10] == name {
                     let entry = Entry::from_u16(u16::from_le_bytes([payload[0], payload[1]])).unwrap();
                     let place = |s: &[u8]| (u64::from_le_bytes(s[..8].try_into().unwrap()) - start) / SLOT;
                     out.push(Got { entry, slots: slots.into_iter().map(place).collect(), targets });
@@ -79,6 +92,18 @@ fn calls_of(list: This, start: u64, events: &[(u8, u64, Vec<u8>)]) -> Vec<Got> {
         }
     }
     out
+}
+
+/// A freed list's address is given out again: what was called on the old one is not the new one's (#107).
+#[test]
+fn a_lists_calls_start_at_its_creation() {
+    let list = 0x1000 as This;
+    let name = (list as u64).to_le_bytes();
+    let call = |entry: Entry| (CALL, 0, [&(entry as u16).to_le_bytes()[..], &name].concat());
+    let made = (CREATE, 0, [&[0; 10][..], &name].concat());
+    let gone = (GONE, 0, name.to_vec());
+    let got = calls_of(list, 0, &[made.clone(), call(Entry::ListClose), gone, made, call(Entry::ListReset)]);
+    assert_eq!(got, [Got { entry: Entry::ListReset, slots: vec![], targets: 0 }]);
 }
 
 /// A heap of 64 constant buffer views, where it starts, and a list that has just been reset and has it bound.
@@ -209,7 +234,7 @@ fn lists_recorded_in_turns_keep_their_order() {
     lists.iter().for_each(|&l| assert_eq!(list::close(l as This), S_OK));
     let events = tap.events();
     for (l, &list) in lists.iter().enumerate() {
-        let calls: Vec<&[u8]> = events.iter().filter(|(kind, _, p)| *kind == CALL && p[2..10] == (list as u64).to_le_bytes()).map(|e| &e.2[..]).collect();
+        let calls: Vec<&[u8]> = since_made(list as This, &events).iter().filter(|(kind, _, p)| *kind == CALL && p[2..10] == (list as u64).to_le_bytes()).map(|e| &e.2[..]).collect();
         let values: Vec<u32> = calls.iter().filter(|p| p[..2] == (Entry::StencilRef as u16).to_le_bytes()).map(|p| u32::from_le_bytes(p[10..14].try_into().unwrap())).collect();
         assert_eq!(values, (0..1500).map(|i| i * 4 + l as u32).collect::<Vec<_>>());
         assert_eq!(calls.last().unwrap()[..2], (Entry::ListClose as u16).to_le_bytes());
@@ -222,15 +247,20 @@ fn a_calls_number_lies_in_the_life_of_what_it_names() {
     let tap = Tap::new();
     let list = list();
     let heap = heap(8);
+    // The heap is alive, so what was last made at its address is this one.
+    let made = since_made(heap, &tap.events())[0].1;
     state::heaps(list, 1, &heap);
     assert_eq!(slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap), 0);
     list::close(list);
     let events = tap.events();
-    let number = |f: &dyn Fn(u8, &[u8]) -> bool| events.iter().find(|(kind, _, p)| f(*kind, p)).expect("went out").1;
+    let named = since_made(list, &events)
+        .iter()
+        .find(|(kind, _, p)| *kind == CALL && p[..2] == (Entry::Heaps as u16).to_le_bytes() && p[2..10] == (list as u64).to_le_bytes())
+        .expect("went out")
+        .1;
+    // The heap's own end: the first after it was made (its address may be another object's before and after).
     let name = (heap as u64).to_le_bytes();
-    let made = number(&|kind, p| kind == CREATE && p[10..18] == name);
-    let gone = number(&|kind, p| kind == GONE && p[..] == name);
-    let named = number(&|kind, p| kind == CALL && p[..2] == (Entry::Heaps as u16).to_le_bytes() && p[2..10] == (list as u64).to_le_bytes());
+    let gone = events.iter().filter(|(kind, n, p)| *kind == GONE && p[..] == name && *n > made).map(|e| e.1).min().expect("went out");
     assert!(made <= named && named < gone, "{made} {named} {gone}");
 }
 
