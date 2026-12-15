@@ -97,7 +97,8 @@ impl Kind {
             }
             // `shaders`: a translation's interface (`Interface`); `base` is the stage's push block
             // base (`shader::push_base_of`). `spirv`: its code, written in the same transaction.
-            // `dxil` in a table of its own: only the rectangle geometry stage reads it.
+            // `dxil` in a table of its own: only the rectangle geometry stage reads it. By hash alone:
+            // one hash under two stages keeps the DXIL that was written first (none seen in a store).
             Kind::Translations => {
                 "CREATE TABLE IF NOT EXISTS shaders (hash TEXT NOT NULL, base INTEGER NOT NULL, meta BLOB NOT NULL, spirv_len INTEGER NOT NULL, PRIMARY KEY (hash, base)) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS spirv (hash TEXT NOT NULL, base INTEGER NOT NULL, code BLOB NOT NULL, PRIMARY KEY (hash, base));

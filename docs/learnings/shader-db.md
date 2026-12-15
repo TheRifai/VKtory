@@ -167,6 +167,25 @@ shaderstore.rs (the store, the start read), warm.rs, bin/vk-store.rs.
   renderer thread existed. The rerun (d4) passed.
 - **A child test process's first line** comes after libtest's `test <name> ... ` on the same line (with
   `--nocapture`): match with `contains`, not at the line's start.
+- **A rebuild alone made a new key** until 2026-12-14: the key held translate-dir's binary bytes, so any rebuild
+  (a comment, a test, a build in another folder) started a new database and translated the ~5,000 shaders of the
+  recorded pipelines again (1.4 GB, ~254 s of CPU, T10-A). All 19,166 stored shaders take 3.6 GB and ~700 s of CPU
+  (54 s and 84 s of waiting, 2026-12-14). The key now holds the token form of the translator's source and its lock file (`docs/tools.md`, "The
+  translator key"; idea after larp-amd `2e27d2c` / KittyGasm `71eda57`, our own lexer). A path dependency's source
+  would not be in it: victory-shader has none, and its test `this_crates_tree_leaves_out_its_test_files` fails when
+  one appears. A translator change still runs the whole-store DXIL diff (rule 15) and bumps `TRANSLATOR_VERSION` when its
+  output changes.
+- **The key did not see dxil-spirv's library** until 2026-12-14: dxil-probe is a 53 KB wrapper, and the converting is done by
+  `libdxil-spirv-c-shared.so.2`, which the probe loads from its build folder. Building the library again at another
+  commit left the probe's bytes, the key and every stored SPIR-V as they were. How to spot such a gap: run `ldd` on each tool
+  whose bytes stand for "what it does".
+- **Key on a file, not on a list of functions**: on 2026-12-14 the key first named vkback's own functions one by one. The
+  list missed the warm step's own call of translate-dir the same day, and the test that was to find such gaps had to
+  guess from names what Rust's compiler knows (43 exceptions for 187 lines of code, and three gaps in it at the next
+  review). Now all that decides a row is in one file, `shader/row.rs`; the key takes the file, the compiler keeps the
+  row's parts private, and a short test says that nobody else starts the tools or makes a row.
+- **The batch lost a row when one hash was asked for under two stages** (until 2026-12-14): it kept the stage by hash, and
+  translate-dir's answer does not say which stage was asked for. Each stage has its own folder and run now.
 - Reflink-copying the store's 60,000 small files took over 3 minutes, the same data as two SQLite files copies in
   under a second: the file-per-shader cost in one number.
 
