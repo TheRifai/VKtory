@@ -44,9 +44,32 @@ struct Log {
     saves: u64,
     /// Lines for the next present.
     lines: Vec<String>,
+    /// Pipelines a draw asked for since the last present: a build ahead is kept only if one of them.
+    asked: std::collections::BTreeSet<u64>,
+    /// Makings pushed out by newer ones since the last present.
+    pushed: u64,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { made: std::collections::VecDeque::new(), copies: std::collections::VecDeque::new(), saves: 0, lines: Vec::new() });
+impl Log {
+    const fn new() -> Log {
+        Log { made: std::collections::VecDeque::new(), copies: std::collections::VecDeque::new(), saves: 0, lines: Vec::new(), asked: std::collections::BTreeSet::new(), pushed: 0 }
+    }
+
+    /// Keeps a making for the next wait's line. A build ahead no draw asked for by its end is not kept: at the
+    /// menu thousands of them would push out the pipeline a draw waits for (Fable M3, 12-15).
+    fn keep(&mut self, m: Made, ahead: bool) {
+        if ahead && !self.asked.contains(&m.id) {
+            return;
+        }
+        if self.made.len() == KEPT {
+            self.made.pop_front();
+            self.pushed += 1;
+        }
+        self.made.push_back(m);
+    }
+}
+
+static LOG: Mutex<Log> = Mutex::new(Log::new());
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 thread_local! {
@@ -72,19 +95,21 @@ pub fn to_driver() {
     DRIVER.set(Some(Instant::now()));
 }
 
-/// Runs `make` on a worker, which took the job for `id` (queued at `queued`) just now. Not for the store's
-/// warm-up pipelines: no draw waits for one, and thousands of them would push the others out.
-pub fn making<R>(id: u64, queued: Instant, make: impl FnOnce() -> R) -> R {
+/// Runs `make` on a worker, which took the job for `id` (queued at `queued`) just now; `ahead`: a build
+/// ahead, kept only if a draw asked for it ([`asked`]). Not for the store's warm-up pipelines: no draw waits
+/// for one, and thousands of them would push the others out.
+pub fn making<R>(id: u64, queued: Instant, ahead: bool, make: impl FnOnce() -> R) -> R {
     let taken = Instant::now();
     DRIVER.set(None);
     let r = make();
     let m = Made { id, queued, taken, driver: DRIVER.take(), done: Instant::now() };
-    let mut l = log();
-    if l.made.len() == KEPT {
-        l.made.pop_front();
-    }
-    l.made.push_back(m);
+    log().keep(m, ahead);
     r
+}
+
+/// A draw asked for pipeline `id`, which is not made yet (the renderer's thread).
+pub fn asked(id: u64) {
+    log().asked.insert(id);
 }
 
 /// Ends its save's copy when dropped, a panic in the driver call included: a copy left open would count
@@ -184,24 +209,32 @@ impl Waits {
         self.spans.iter().map(|(a, b)| *b - *a).sum()
     }
 
-    /// The end of these waits' line, for the pipelines `wanted` (`key` names one).
-    pub(crate) fn tail(&self, wanted: &dyn Fn(u64) -> bool, key: &dyn Fn(u64) -> String) -> String {
-        let (mut made, copies): (Vec<Made>, Vec<Copy>) = {
+    /// The end of these waits' line, for the pipelines `wanted` (`key` names one), and the pipelines it
+    /// names, in its order: the rest of the line names the same ones (Fable M2, 12-15).
+    pub(crate) fn tail(&self, wanted: &dyn Fn(u64) -> bool, key: &dyn Fn(u64) -> String) -> (String, Vec<u64>) {
+        let (made, copies, pushed) = {
             let l = log();
-            (l.made.iter().filter(|m| wanted(m.id)).copied().collect(), l.copies.iter().copied().collect())
+            (l.made.iter().filter(|m| wanted(m.id)).copied().collect(), l.copies.iter().copied().collect::<Vec<_>>(), l.pushed)
         };
-        made.sort_by_key(|m| std::cmp::Reverse(m.done - m.taken));
+        self.tail_of(made, &copies, pushed, key)
+    }
+
+    fn tail_of(&self, mut made: Vec<Made>, copies: &[Copy], pushed: u64, key: &dyn Fn(u64) -> String) -> (String, Vec<u64>) {
+        made.sort_by_key(|m| (std::cmp::Reverse(m.done - m.taken), m.id));
         let (from, to) = (self.spans.first().map_or(0, |s| at(s.0)), self.spans.last().map_or(0, |s| at(s.1)));
-        let beside: Duration = self.spans.iter().map(|(a, b)| copied(&copies, *a, *b)).sum();
+        let beside: Duration = self.spans.iter().map(|(a, b)| copied(copies, *a, *b)).sum();
         let mut s = format!("; {} waits from {from} to {to} ms, {} ms in all, translating {} ms, {} ms beside a save's copy", self.spans.len(), self.total().as_millis(), self.translating.as_millis(), beside.as_millis());
+        if pushed > 0 {
+            s.push_str(&format!(" ({pushed} makings pushed out of the log, the oldest)"));
+        }
         for m in made.iter().take(NAMED) {
             s.push(' ');
-            s.push_str(&named(m, &copies, &key(m.id)));
+            s.push_str(&named(m, copies, &key(m.id)));
         }
         if made.len() > NAMED {
             s.push_str(&format!(" and {} more", made.len() - NAMED));
         }
-        s
+        (s, made.iter().take(NAMED).map(|m| m.id).collect())
     }
 }
 
@@ -209,6 +242,8 @@ impl Waits {
 pub(crate) fn present() -> Vec<String> {
     let mut l = log();
     l.made.clear();
+    l.asked.clear();
+    l.pushed = 0;
     std::mem::take(&mut l.lines)
 }
 
@@ -248,6 +283,41 @@ mod tests {
         assert_eq!(s, "[0x10 ab12 queued 2 read 903 ms, never given to the driver]");
     }
 
+    /// Fable M2: the line names the longest makings first, whatever their ids, and says which it named.
+    #[test]
+    fn the_line_names_the_longest_makings_and_says_which() {
+        let t = Instant::now();
+        // Ten makings; the slowest has the highest id.
+        let made: Vec<Made> = (1..=10).map(|id| Made { id, queued: t, taken: t, driver: Some(t), done: ms(t, if id == 10 { 900 } else { id }) }).collect();
+        let w = Waits::default();
+        let (s, ids) = w.tail_of(made, &[], 0, &|id| format!("k{id}"));
+        assert_eq!(ids, [10, 9, 8, 7, 6, 5], "{s}");
+        assert!(s.contains("[0xa k10 ") && s.ends_with(" and 4 more"), "{s}");
+        assert!(!s.contains("pushed out"), "{s}");
+    }
+
+    /// Fable M3: builds ahead nobody asked for do not push a draw's pipeline out; what is pushed out is counted.
+    #[test]
+    fn unasked_builds_ahead_push_nothing_out() {
+        let t = Instant::now();
+        let m = |id| Made { id, queued: t, taken: t, driver: Some(t), done: ms(t, 1) };
+        let mut l = Log::new();
+        l.asked.insert(1);
+        l.keep(m(1), true);
+        for id in 2..2002 {
+            l.keep(m(id), true);
+        }
+        assert_eq!(l.made.iter().map(|m| m.id).collect::<Vec<_>>(), [1], "only the asked build ahead is kept");
+        assert_eq!(l.pushed, 0);
+        // Other makings are kept, the newest KEPT, and the oldest pushed out are counted and said.
+        for id in 3000..3000 + KEPT as u64 + 5 {
+            l.keep(m(id), false);
+        }
+        assert_eq!((l.made.len(), l.pushed), (KEPT, 6));
+        let (s, _) = Waits::default().tail_of(l.made.iter().copied().collect(), &[], l.pushed, &|_| String::new());
+        assert!(s.contains(" (6 makings pushed out of the log, the oldest)"), "{s}");
+    }
+
     fn beside(s: &str) -> u64 {
         s.split(" ms beside a save's copy").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap()
     }
@@ -272,7 +342,7 @@ mod tests {
         gone.recv().unwrap();
         let in_driver = Instant::now();
         for id in [1, 2] {
-            making(id, Instant::now(), || {
+            making(id, Instant::now(), false, || {
                 to_driver();
                 std::thread::sleep(Duration::from_millis(5));
             });
@@ -284,18 +354,18 @@ mod tests {
         w.add(ms(in_driver, 10), ms(in_driver, 13));
         assert_eq!(w.total().as_millis(), 7);
         let key = |id: u64| format!("key{id}");
-        let s = w.tail(&|id| id == 1, &key);
+        let s = w.tail(&|id| id == 1, &key).0;
         assert!(s.contains("[0x1 key1 queued ") && !s.contains("key2"), "{s}");
         assert!(s.starts_with("; 2 waits from ") && s.contains(" 7 ms in all, translating 0 ms, 7 ms beside a save's copy"), "{s}");
         let mut whole = Waits::default();
         whole.add(began, Instant::now());
-        assert!(beside(&whole.tail(&|_| false, &key)) >= 55);
+        assert!(beside(&whole.tail(&|_| false, &key).0) >= 55);
         let lines = present();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("(test): copied out of the driver from ") && lines[0].contains(", 0 major faults), file ") && lines[0].ends_with("; 1.0 MB"), "{}", lines[0]);
         assert!(present().is_empty());
         // After the present the makings are gone, the copy is not: a pipeline it held up may be done later.
-        let s = whole.tail(&|_| true, &key);
+        let s = whole.tail(&|_| true, &key).0;
         assert!(!s.contains("key1") && beside(&s) >= 55, "{s}");
         // A copy that failed, or panicked, ends too.
         assert_eq!(save("test", || 0, || Err::<Vec<u8>, _>("no".to_string()), |_| Ok(())), Err("no".into()));

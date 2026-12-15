@@ -218,7 +218,8 @@ class Signals(unittest.TestCase):
         shutil.copy2(ROOT / "tools/save.sh", tools / "save-real.sh")
         (tools / "save.sh").write_text(SAVE_WRAP)
         (tools / "store-warm.sh").write_text(
-            "#!/bin/bash\n[ -z \"${STUB_WARM_KEY:-}\" ] || echo \"vk-store warm: 5 shaders wanted, 0 without a container, "
+            "#!/bin/bash\n[ -z \"${STUB_WARM_FAIL:-}\" ] || { echo \"vk-store: no device\"; exit 1; }\n"
+            "[ -z \"${STUB_WARM_KEY:-}\" ] || echo \"vk-store warm: 5 shaders wanted, 0 without a container, "
             "5 already translated, into tr-$STUB_WARM_KEY\"\n")
         stub = root / "stub"
         stub.mkdir()
@@ -261,8 +262,10 @@ class Signals(unittest.TestCase):
         for k in ("RUN_SECS", "WORLD_AT", "VKB_DXIL_PROBE", "HANG_CATCH", "HANG_SCHED", "D", "EXTRA_ENV",
                   "VKTORY_CONSOLE", "LOUD_ISSUES", "STUB_EXIT", "STUB_STUBBORN", "STUB_WS_NOKILL",
                   "STUB_SLOW_RESTORE", "MEASURE", "RUN_WAIT_SECS", "STORE_WARM", "MESA_SHADER_CACHE_MAX_SIZE",
-                  "STUB_WORLD", "STUB_RUN_KEY", "STUB_WARM_KEY"):
+                  "STUB_WORLD", "STUB_RUN_KEY", "STUB_WARM_KEY", "STUB_WARM_FAIL"):
             env.pop(k, None)
+        # A warm step that names its key, unless a test says otherwise (STUB_WARM_KEY="": a line without one).
+        env["STUB_WARM_KEY"] = "00000000000000aa"
         env.update(VKTORY_CONFIG=str(config), AUTOPRESS="0", VKTORY_LOCK="1" if lock else "0", VKTORY_SAVE="scene",
                    VKTORY_LOCK_DIR=str(root / "locks"), STUBDIR=str(stub),
                    MESA_SHADER_CACHE_DIR=str(root / "mesa"))      # empty: play.sh measures its size at start
@@ -503,6 +506,37 @@ class Signals(unittest.TestCase):
         self.send(p, signal.SIGTERM, False)
         _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, False)
         self.assertIn("COLD: ", end)
+
+    def test_not_warmed(self):
+        """Fable M1 (12-15): a run whose warm step failed or named no key ends with 3, like a cold one, with its
+        own first word; STORE_WARM=0 is no failure, and a title's own failure or a signal keeps its status."""
+        for name, extra, want, says in (
+            ("warm step failed", dict(STUB_WARM_FAIL="1", STUB_WARM_KEY="", STUB_EXIT="0"), 3, "NOT WARMED: "),
+            ("no key in its line", dict(STUB_WARM_KEY="", STUB_EXIT="0"), 3, "NOT WARMED: "),
+            ("STORE_WARM=0", dict(STORE_WARM="0", STUB_WARM_KEY="", STUB_EXIT="0"), 0, "warm key: none (STORE_WARM=0)"),
+            ("title failed", dict(STUB_WARM_KEY="", STUB_EXIT="5"), 5, "NOT WARMED: "),
+        ):
+            with self.subTest(name):
+                root, data, _, _, env = self.setup_tree(False, **extra)
+                p = self.start(root, env)
+                out = self.finish(p, root=root)
+                self.assertEqual(p.returncode, want, out)
+                run, = (data / "runs").iterdir()
+                self.assertTrue((run / "warm-key.txt").read_text().startswith(says), (run / "warm-key.txt").read_text())
+        # a timed run that ran its time, not warmed: 3, not 124
+        root, data, _, _, env = self.setup_tree(False, STUB_WARM_KEY="", RUN_SECS="1", STUB_WORLD="1")
+        p = self.start(root, env)
+        out = self.finish(p, root=root)
+        self.assertEqual(p.returncode, 3, out)
+        run, = (data / "runs").iterdir()
+        self.assertRegex((run / "log.txt").read_text(), r"(?m)^EXIT 124$")
+        # a signal: its 128+N stays, and the check's line goes to play-end.txt
+        root, data, saves, stub, env = self.setup_tree(False, STUB_WARM_KEY="")
+        p = self.start(root, env)
+        self.wait_up(p, stub)
+        self.send(p, signal.SIGTERM, False)
+        _, end, _ = self.check_end(p, root, data, saves, stub, 143, True, False)
+        self.assertIn("NOT WARMED: ", end)
 
     def test_reader_gone(self):
         root, data, saves, stub, env = self.setup_tree(True)

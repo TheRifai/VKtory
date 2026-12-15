@@ -62,7 +62,7 @@ class LogExit(unittest.TestCase):
         (root / "greenfield/tools/loud").mkdir(parents=True)
         (tools / "play.sh").write_text(play_text)
         shutil.copy2(ROOT / "tools/lib.sh", tools / "lib.sh")
-        (tools / "store-warm.sh").write_text("#!/bin/bash\nexit 0\n")
+        (tools / "store-warm.sh").write_text("#!/bin/bash\necho 'vk-store warm: 5 shaders wanted, 0 without a container, 5 already translated, into tr-00000000000000aa'\n")
         (root / "greenfield/tools/loud/loud-summary.py").write_text("#!/usr/bin/env python3\nraise SystemExit(0)\n")
         (tools / "proton-run.sh").write_text(STUB)
         for path in (tools / "play.sh", tools / "store-warm.sh", tools / "proton-run.sh",

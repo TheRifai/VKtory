@@ -263,7 +263,8 @@ warm_stale() {
 # warm_key_check: the translator key the warm step filled (store-warm.txt) against the one the run read (vk.log:
 # "shader cache tr-<key>"). The run's key is computed inside the renderer, on the run's device and environment,
 # so the two are compared after the run. Written to <run>/warm-key.txt; a key that differs is a cold run (every
-# shader translated during play): "COLD: ..." on stderr and in that file, and play.sh exits 3.
+# shader translated during play): "COLD: ..." on stderr and in that file, and play.sh exits 3. A warm step that
+# failed or named no key (STORE_WARM=0 aside) is "NOT WARMED: ..." and exits 3 too: nothing says the run was warm.
 warm_key_check() {
     local f=$D/warm-key.txt warm run
     warm=$(grep -a '^vk-store warm:' "$D/store-warm.txt" 2>/dev/null | grep -aoE 'tr-[0-9a-f]{16}' | head -1 || true)
@@ -271,7 +272,8 @@ warm_key_check() {
     if [ "${STORE_WARM:-1}" = 0 ]; then
         echo "warm key: none (STORE_WARM=0); run key ${run:-not in vk.log}" > "$f"
     elif [ -z "$warm" ]; then
-        echo "warm key: none (the warm step failed, see store-warm.txt); run key ${run:-not in vk.log}" > "$f"
+        echo "NOT WARMED: the warm step failed or named no translator key (see store-warm.txt); run key ${run:-not in vk.log}" | tee "$f" >&2
+        return 1
     elif [ -z "$run" ]; then
         echo "warm key $warm; run key not in vk.log (the renderer did not start?)" > "$f"
     elif [ "$warm" = "$run" ]; then

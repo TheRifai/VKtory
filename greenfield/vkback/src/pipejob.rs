@@ -551,7 +551,7 @@ impl Workers {
                     let with = if job.ahead.is_some() { vk::PipelineCache::null() } else { cache };
                     let made = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, with, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
                     // (A draw may wait for a build ahead that has begun: its making is kept too.)
-                    let r = if crate::shaderstore::is_warm_id(job.id) { made() } else { crate::waitlog::making(job.id, job.queued, made) };
+                    let r = if crate::shaderstore::is_warm_id(job.id) { made() } else { crate::waitlog::making(job.id, job.queued, job.ahead.is_some(), made) };
                     let push = |d: Done| {
                         umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push(d);
                         done.1.notify_all();

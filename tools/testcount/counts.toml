@@ -40,7 +40,7 @@ cmd = "cargo test -p umem -p frame -p vkback --lib --bin vk-store --locked"
 [greenfield.floor]
 "frame src/lib.rs" = 20
 "umem src/lib.rs" = 22
-"vkback src/lib.rs" = 305
+"vkback src/lib.rs" = 308
 "vk_store src/bin/vk-store.rs" = 8
 
 [policy]

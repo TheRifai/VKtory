@@ -250,7 +250,7 @@ stop_world_at_timer
             (root / "greenfield/tools/loud").mkdir(parents=True)
             shutil.copy2(PLAY, tools / "play.sh")
             shutil.copy2(ROOT / "tools/lib.sh", tools / "lib.sh")
-            (tools / "store-warm.sh").write_text("#!/bin/bash\nexit 0\n")
+            (tools / "store-warm.sh").write_text("#!/bin/bash\necho 'vk-store warm: 5 shaders wanted, 0 without a container, 5 already translated, into tr-00000000000000aa'\n")
             (tools / "lock.sh").write_text(
                 "#!/bin/bash\nset -euo pipefail\n"
                 "[[ $1 == gpu && $2 == play ]]\nshift 2\nexec \"$@\"\n"

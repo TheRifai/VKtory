@@ -103,8 +103,6 @@ impl From<&str> for NotMade {
 const OVERLAY_AFTER: Duration = Duration::from_millis(200);
 /// How long the line stays over the title's frames after a wait that showed it.
 const LINGER: Duration = Duration::from_millis(1500);
-/// The most pipelines one stall's line names.
-const LOG_NAMED: usize = 8;
 /// The line is shown again at most this often: about the display rate, so a long wait keeps the
 /// window presenting (a present whose last blit is not done yet is skipped, `Presenter::show`).
 const OVERLAY_EVERY: Duration = Duration::from_millis(16);
@@ -184,6 +182,7 @@ impl VulkanBackend {
     pub(crate) fn hold_want(&mut self, id: u64) {
         if self.live {
             self.hold.batch.insert(id);
+            crate::waitlog::asked(id);
         }
     }
 
@@ -231,15 +230,14 @@ impl VulkanBackend {
         (done, self.hold.batch.len())
     }
 
-    /// The frame's pipelines, at most [`LOG_NAMED`], for a stall's line: object, own key, whether
-    /// this was the key's first draw ever, whether a warm-up had started it, where build ahead
-    /// stands with it, and whether it has depth bias. Worked out only when a stall is written.
-    fn stall_names(&self) -> String {
-        let mut ids: Vec<u64> = self.hold.batch.iter().copied().collect();
-        ids.sort_unstable();
+    /// The build-ahead half of a stall's line: the pipelines the wait half named, in its order, each with its
+    /// own key, whether this was the key's first draw ever, whether a warm-up had started it, where build ahead
+    /// stands with it, and whether it has depth bias; then how many of the frame's pipelines stand where.
+    /// Worked out only when a stall is written.
+    fn stall_names(&self, order: &[u64]) -> String {
         let yes = |b: bool| if b { "yes" } else { "no" };
-        let mut out = String::new();
-        for &id in ids.iter().take(LOG_NAMED) {
+        let all: Vec<u64> = self.hold.batch.iter().copied().collect();
+        ahead_half(order, &all, |id| {
             let info = self.pipelines.get(&id);
             let own = info.and_then(|i| crate::warm::key(i, &self.cfg.shaders));
             let key = own.map_or_else(|| "?".into(), |k| k.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -249,12 +247,8 @@ impl VulkanBackend {
                 (None, ..) => "off",
             };
             let bias = info.and_then(|i| i.graphics.as_deref()).is_some_and(crate::premake::biased);
-            out += &format!(" [{id:#x} key={key} first-draw={} warm-started={} build-ahead={ahead} depth-bias={}]", yes(self.hold.first.contains(&id)), yes(self.hold.early.contains(&id)), yes(bias));
-        }
-        if ids.len() > LOG_NAMED {
-            out += &format!(" and {} more", ids.len() - LOG_NAMED);
-        }
-        out
+            (format!("[{id:#x} key={key} first-draw={} warm-started={} build-ahead={ahead} depth-bias={}]", yes(self.hold.first.contains(&id)), yes(self.hold.early.contains(&id)), yes(bias)), ahead)
+        })
     }
 
     /// The line's text and numbers: the batch's plus those of the earlier waits it still counts.
@@ -433,8 +427,8 @@ impl VulkanBackend {
                     Some(k) => k[..4].iter().map(|b| format!("{b:02x}")).collect(),
                     None => "no key".to_string(),
                 };
-                let tail = waits.tail(&|id| self.hold.batch.contains(&id), &key);
-                let named = self.stall_names();
+                let (tail, order) = waits.tail(&|id| self.hold.batch.contains(&id), &key);
+                let named = self.stall_names(&order);
                 log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up){tail}; build ahead:{named}", stalled.as_secs_f64()));
             }
         }
@@ -498,9 +492,39 @@ impl VulkanBackend {
     }
 }
 
+/// `order`'s pipelines as `one` writes them (text, where build ahead stands), then the count of `all` by
+/// where build ahead stands (Fable M2, 12-15: the two halves of a stall's line name the same pipelines).
+fn ahead_half(order: &[u64], all: &[u64], one: impl Fn(u64) -> (String, &'static str)) -> String {
+    let mut out = String::new();
+    for &id in order {
+        out.push(' ');
+        out.push_str(&one(id).0);
+    }
+    let mut standing: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for &id in all {
+        *standing.entry(one(id).1).or_default() += 1;
+    }
+    out.push_str(&format!(" (the frame's {}:", all.len()));
+    for (k, n) in standing {
+        out.push_str(&format!(" {k} {n}"));
+    }
+    out.push(')');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fable M2: with more than eight pipelines in a frame, the build-ahead half names the ones the wait half
+    /// named (the slowest has the highest id here), in that order, and counts the whole frame by standing.
+    #[test]
+    fn the_build_ahead_half_names_what_the_wait_half_named() {
+        let all: Vec<u64> = (1..=12).collect();
+        let s = ahead_half(&[12, 3], &all, |id| (format!("[{id:#x}]"), if id % 3 == 0 { "built" } else { "queued" }));
+        assert_eq!(s, " [0xc] [0x3] (the frame's 12: built 4 queued 8)");
+        assert_eq!(ahead_half(&[], &[], |_| (String::new(), "off")), " (the frame's 0:)");
+    }
 
     /// Audit A26 (rule 3): what the renderer does with a pipeline that is not made hangs on
     /// [`NotMade`], not on the wording of a message.
