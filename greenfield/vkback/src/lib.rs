@@ -407,6 +407,9 @@ pub struct VulkanBackend {
     /// Slots left null for a cause that can pass (`slotwrite::Exit::Retry`), and when each is
     /// written again (`take_retry_slots`).
     pub(crate) slot_retry: backoff::Backoff,
+    /// What a slot left null waits for (slot address -> texture address, format, width, height): only for the slots nulled
+    /// because their texture's source is not mapped (`lazy_source_gone`), for the log lines on how the wait ends.
+    pub(crate) slot_waits: HashMap<u64, (u64, u64, u64, u64)>,
     /// Slots nulled because the placed texture they showed was superseded (`supersede_placed`):
     /// Live takes their words out of its cache and remembers them (`Live::stale_words`).
     pub superseded: Vec<u64>,
@@ -800,6 +803,7 @@ impl VulkanBackend {
                 uncache: vec![],
                 retry_slots: vec![],
                 slot_retry: Default::default(),
+                slot_waits: HashMap::new(),
                 superseded: vec![],
                 remade: Default::default(),
                 refused_slots: Default::default(),

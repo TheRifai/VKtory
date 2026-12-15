@@ -69,6 +69,29 @@ pub(crate) enum After {
     Other,
 }
 
+/// The log category for how a retry owed by a slot ended (`None`: no note). `owed`: the slot had a retry scheduled
+/// (`slot_retry_done_at` gave its tries). A retry that fails again is the "left null" note, not an end.
+pub(crate) fn retry_end_note(owed: bool, exit: Exit) -> Option<&'static str> {
+    if !owed {
+        return None;
+    }
+    match exit {
+        Exit::Written => Some("slot written at a retry (what it lacked is there now)"),
+        Exit::Final(_) => Some("slot's retry ended without a view: its words are final (nothing written)"),
+        Exit::Uncached => Some("slot's retry ended without a view: its words were uncached for a new write"),
+        Exit::Own(_) => Some("slot's retry ended without a view: another mechanism took the slot"),
+        Exit::Retry => None,
+    }
+}
+
+/// What a slot waits for, as the tail of a log line (empty when unknown): the texture's address, format and size.
+pub(crate) fn wait_text(what: Option<(u64, u64, u64, u64)>) -> String {
+    match what {
+        Some((address, format, w, h)) => format!(" waiting for texture {address:#x} fmt {format} {w}x{h}"),
+        None => String::new(),
+    }
+}
+
 impl Exit {
     pub(crate) fn after(self) -> After {
         match self {
@@ -370,6 +393,9 @@ impl VulkanBackend {
                     let rd = ResourceDesc::from_words(r);
                     // A copy let go because its source went (srclife.rs), whose memory is not back: null, tried again.
                     if self.lazy_source_gone(id) {
+                        if let Some(&(_, frame::texture::TexKey::Placed { address, .. })) = self.lazy.get(&id) {
+                            self.slot_waits.insert(addr, (address, u64::from(rd.format), rd.width, u64::from(rd.height)));
+                        }
                         self.write_null_slot(index);
                         return Exit::Retry;
                     }
@@ -613,7 +639,8 @@ impl VulkanBackend {
                     crate::tlcap::nulled(addr, None, self.frame_no);
                 }
                 let tries = self.slot_retry_fail_at(addr, known_index);
-                self.note("slot left null for a cause that can pass (written again later)", || format!("{addr:#x} (try {tries})"));
+                let wait = wait_text(self.slot_waits.get(&addr).copied());
+                self.note("slot left null for a cause that can pass (written again later)", || format!("{addr:#x} (try {tries}){wait}"));
                 return;
             }
             After::Uncache => self.uncache.push(addr),
@@ -628,10 +655,13 @@ impl VulkanBackend {
             }
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
-        if let Some(tries) = self.slot_retry_done_at(addr, known_index)
-            && exit == Exit::Written
+        let owed = self.slot_retry_done_at(addr, known_index);
+        let wait = wait_text(if owed.is_some() { self.slot_waits.remove(&addr) } else { None });
+        if let Some(tries) = owed
+            && let Some(cat) = retry_end_note(true, exit)
         {
-            self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+            let why = if let Exit::Final(w) | Exit::Own(w) = exit { format!(": {w}") } else { String::new() };
+            self.note(cat, || format!("{addr:#x} after {tries} tries{wait}{why}"));
         }
     }
 
@@ -760,6 +790,42 @@ mod tests {
         assert_eq!(Exit::Retry.after(), After::Retry);
         assert_eq!(Exit::Uncached.after(), After::Uncache);
         assert_eq!(Exit::Own("refused_slots").after(), After::Other);
+    }
+
+    /// A slot whose retry was owed and whose other write ended without a view says so; today only a written view does
+    /// (drive45: 0x68dd900 left null, its retry never tried, nothing said how it ended).
+    #[test]
+    fn a_retry_that_ends_without_a_view_is_noted() {
+        assert!(retry_end_note(true, Exit::Written).is_some());
+        assert!(retry_end_note(true, Exit::Final("the words resolve to no view")).is_some());
+        assert!(retry_end_note(true, Exit::Uncached).is_some());
+        assert!(retry_end_note(true, Exit::Own("hold_new")).is_some());
+        // Not owed: nothing to end. A failure again is the "left null" note, not an end.
+        for e in [Exit::Written, Exit::Final("x"), Exit::Uncached, Exit::Own("x"), Exit::Retry] {
+            assert_eq!(retry_end_note(false, e), None);
+        }
+        assert_eq!(retry_end_note(true, Exit::Retry), None);
+    }
+
+    /// The categories differ, so a count by category tells the ends apart.
+    #[test]
+    fn the_ends_of_a_retry_have_their_own_categories() {
+        let a = retry_end_note(true, Exit::Written);
+        let b = retry_end_note(true, Exit::Final("x"));
+        let c = retry_end_note(true, Exit::Uncached);
+        let d = retry_end_note(true, Exit::Own("x"));
+        let all = [a, b, c, d];
+        for (i, x) in all.iter().enumerate() {
+            for y in &all[i + 1..] {
+                assert_ne!(x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_slot_waits_for_is_named_when_known() {
+        assert_eq!(wait_text(None), "");
+        assert_eq!(wait_text(Some((0xd81600000, 99, 1024, 512))), " waiting for texture 0xd81600000 fmt 99 1024x512");
     }
 
     /// The body of `write_slot`'s closure, from this file's own text.

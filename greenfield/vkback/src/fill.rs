@@ -508,7 +508,8 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&n_all.to_le_bytes());
             dispatches.push((self.detile.0, pc, n_all));
         }
-        let runs = if dispatches.is_empty() { runs.clone() } else { vec![] };
+        let mut visits = 0u64;
+        let per_piece = if dispatches.is_empty() && !runs.is_empty() { words_per_piece(runs, &pieces, &mut visits) } else { vec![] };
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
         let mut byte_copies = Vec::with_capacity(bytes_runs.len());
         if !bytes_runs.is_empty() {
@@ -529,17 +530,8 @@ impl VulkanBackend {
                 byte_copies.push((g.buffer, vk::BufferCopy { src_offset: g.offset, dst_offset: lin_off + l, size: n }));
             }
         }
-        for &(start, len, dev_addr) in pieces.iter().filter(|_| !runs.is_empty()) {
-            // Runs inside this piece, split at its edges; offsets made relative to the piece.
-            let end = start + len;
-            let mut words: Vec<u32> = vec![];
-            for r in &runs {
-                let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
-                if t0 >= t1 {
-                    continue;
-                }
-                words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
-            }
+        for (&(_, _, dev_addr), words) in pieces.iter().zip(per_piece) {
+            // Runs inside this piece, split at its edges; offsets made relative to the piece (`words_per_piece`).
             if words.is_empty() {
                 continue;
             }
@@ -885,6 +877,51 @@ pub(crate) struct RunSet {
     bytes: Vec<[u64; 3]>,
 }
 
+/// The word runs of a texture over several umem pieces, split at the pieces' edges: for each piece (in the order given) the
+/// runs inside it as (offset in the piece, linear offset, length) words, in run order. One pass over the runs: each run
+/// is looked up among the pieces (sorted by start, apart) and goes to every piece it touches. `visits` counts the
+/// (run, piece) pairs looked at: at most runs + pieces for runs that do not overlap (a run across an edge adds one),
+/// where a loop of every run for every piece looks at P x R.
+fn words_per_piece(runs: &[[u64; 3]], pieces: &[(u64, u64, u64)], visits: &mut u64) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![vec![]; pieces.len()];
+    // The pieces by start (they come sorted from `gpu_fill_prepare`; sorted here if not). Pieces that overlap are not
+    // searchable: every piece then takes its own look at every run, as before.
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    if !pieces.windows(2).all(|w| w[0].0 <= w[1].0) {
+        order.sort_by_key(|&i| pieces[i].0);
+    }
+    let apart = order.windows(2).all(|w| pieces[w[0]].0 + pieces[w[0]].1 <= pieces[w[1]].0);
+    if !apart {
+        for (k, &(start, len, _)) in pieces.iter().enumerate() {
+            for r in runs {
+                *visits += 1;
+                push_clipped(&mut out[k], r, start, start + len);
+            }
+        }
+        return out;
+    }
+    for r in runs {
+        let end = r[0] + r[2];
+        // The first piece that ends after the run starts.
+        let mut j = order.partition_point(|&i| pieces[i].0 + pieces[i].1 <= r[0]);
+        while j < order.len() && pieces[order[j]].0 < end {
+            *visits += 1;
+            let (start, len, _) = pieces[order[j]];
+            push_clipped(&mut out[order[j]], r, start, start + len);
+            j += 1;
+        }
+    }
+    out
+}
+
+/// The part of run `r` inside `start..end`, as words relative to `start` (nothing when it does not touch).
+fn push_clipped(words: &mut Vec<u32>, r: &[u64; 3], start: u64, end: u64) {
+    let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
+    if t0 < t1 {
+        words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
+    }
+}
+
 /// Splits detile runs into word runs (offsets and length on 4 bytes, for detile.comp) and byte runs.
 fn split_runs(runs: Vec<[u64; 3]>) -> (Vec<[u64; 3]>, Vec<[u64; 3]>) {
     runs.into_iter().partition(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0)
@@ -910,6 +947,101 @@ fn row_words(info: &frame::texture::TextureInfo) -> Option<(Vec<u32>, u32)> {
 mod tests {
     use super::*;
     use frame::d3d::ResourceDesc;
+
+    /// Today's loop, kept as the reference: every run for every piece.
+    fn words_per_piece_old(runs: &[[u64; 3]], pieces: &[(u64, u64, u64)]) -> Vec<Vec<u32>> {
+        let mut out = vec![];
+        for &(start, len, _) in pieces {
+            let end = start + len;
+            let mut words: Vec<u32> = vec![];
+            for r in runs {
+                let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
+                if t0 >= t1 {
+                    continue;
+                }
+                words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
+            }
+            out.push(words);
+        }
+        out
+    }
+
+    /// Random runs (disjoint in the tiled bytes, in random order) and random sorted pieces apart, with gaps between
+    /// them, zero pieces, one piece, runs across edges and across several pieces: the same words per piece as today's loop.
+    #[test]
+    fn splitting_runs_over_pieces_gives_the_words_of_the_old_loop() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m.max(1)
+        };
+        for case in 0..400 {
+            let n_pieces = if case % 20 == 0 { 0 } else { 1 + next(9) as usize };
+            let mut pieces = vec![];
+            let mut at = next(64);
+            for _ in 0..n_pieces {
+                let len = 1 + next(300);
+                pieces.push((at, len, if next(5) == 0 { ZERO_PIECE } else { 0x1000_0000 + at }));
+                at += len + next(80);
+            }
+            // Disjoint runs over 0..at+64, then shuffled.
+            let mut runs: Vec<[u64; 3]> = vec![];
+            let (mut t, mut l) = (next(20), 0u64);
+            while t < at + 64 {
+                let n = 1 + next(90);
+                runs.push([t, l, n]);
+                l += n;
+                t += n + next(30);
+            }
+            for i in (1..runs.len()).rev() {
+                runs.swap(i, next(i as u64 + 1) as usize);
+            }
+            let mut v = 0;
+            let got = words_per_piece(&runs, &pieces, &mut v);
+            assert_eq!(got, words_per_piece_old(&runs, &pieces), "case {case}: {pieces:?}");
+            assert!(v <= runs.len() as u64 + pieces.len() as u64, "case {case}: {v} visits");
+            // Pieces given out of order give the same words, each piece's own (sorted inside, as the caller's are).
+            if pieces.len() > 1 {
+                let mut turned = pieces.clone();
+                turned.reverse();
+                let mut v2 = 0;
+                let mut back = words_per_piece(&runs, &turned, &mut v2);
+                back.reverse();
+                assert_eq!(back, got, "case {case}: pieces out of order");
+            }
+        }
+        // Zero pieces: no words, no visits.
+        let mut v = 0;
+        assert!(words_per_piece(&[[0, 0, 8]], &[], &mut v).is_empty());
+        assert_eq!(v, 0);
+    }
+
+    /// Pieces that overlap (not what the caller gives) still give today's words.
+    #[test]
+    fn overlapping_pieces_give_the_old_words() {
+        let runs = [[0u64, 0, 100], [100, 100, 100]];
+        let pieces = [(0u64, 150u64, 1u64), (100, 100, 2)];
+        let mut v = 0;
+        assert_eq!(words_per_piece(&runs, &pieces, &mut v), words_per_piece_old(&runs, &pieces));
+    }
+
+    /// P pieces and R disjoint runs, one run across each piece edge: one pass visits at most R + P (run, piece) pairs.
+    /// (Today's loop visits all P x R.)
+    #[test]
+    fn splitting_runs_over_pieces_visits_at_most_runs_plus_pieces() {
+        let (p, per) = (64u64, 16u64);
+        let pieces: Vec<(u64, u64, u64)> = (0..p).map(|i| (i * 4096, 4096, 0x1000_0000 + i * 4096)).collect();
+        // 4096 / 256 = 16 runs of 256 bytes per piece, shifted by 128 so that one run crosses each edge.
+        let runs: Vec<[u64; 3]> = (0..p * per).map(|i| [i * 256 + 128, i * 256, 256]).collect();
+        let mut visits = 0;
+        let got = words_per_piece(&runs, &pieces, &mut visits);
+        assert_eq!(got.len(), pieces.len());
+        let r = runs.len() as u64;
+        assert!(visits <= r + p, "{visits} visits for {r} runs and {p} pieces (a pass over both is at most {})", r + p);
+    }
+
     use frame::texture::{TexKey, TextureInfo};
 
     /// A 256x256 R8 texture with its full chain (rec5 placed 0xb45fbc000)
