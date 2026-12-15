@@ -111,33 +111,33 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-impl Host {
-    pub fn of(instance: &ash::Instance, phys: ash::vk::PhysicalDevice) -> Result<Host, String> {
-        let (mut v12, mut v13) = (ash::vk::PhysicalDeviceVulkan12Properties::default(), ash::vk::PhysicalDeviceVulkan13Properties::default());
-        let mut p = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut v12).push_next(&mut v13);
-        // SAFETY: `phys` is a device of `instance` (the caller's), the chain is three live structs.
-        unsafe { instance.get_physical_device_properties2(phys, &mut p) };
-        let (rdna, lanes) = (p.properties.vendor_id == 0x1002, v13.max_subgroup_size);
-        if lanes != 32 && lanes != 64 {
-            return Err(format!("the device's subgroups have up to {lanes} lanes: the translator writes for 32 or 64"));
-        }
-        Ok(Host { lanes, rdna, min_lanes: v13.min_subgroup_size, denorm: [v12.shader_denorm_preserve_float16, v12.shader_denorm_preserve_float64].map(|b| b == ash::vk::TRUE) })
+/// The device's facts the translator is told (`Host`). Not a method of `Host`: whatever a method of a type of
+/// row.rs does belongs in row.rs (key_tests.rs, rule 4).
+pub fn host_of(instance: &ash::Instance, phys: ash::vk::PhysicalDevice) -> Result<Host, String> {
+    let (mut v12, mut v13) = (ash::vk::PhysicalDeviceVulkan12Properties::default(), ash::vk::PhysicalDeviceVulkan13Properties::default());
+    let mut p = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut v12).push_next(&mut v13);
+    // SAFETY: `phys` is a device of `instance` (the caller's), the chain is three live structs.
+    unsafe { instance.get_physical_device_properties2(phys, &mut p) };
+    let (rdna, lanes) = (p.properties.vendor_id == 0x1002, v13.max_subgroup_size);
+    if lanes != 32 && lanes != 64 {
+        return Err(format!("the device's subgroups have up to {lanes} lanes: the translator writes for 32 or 64"));
     }
+    Ok(Host { lanes, rdna, min_lanes: v13.min_subgroup_size, denorm: [v12.shader_denorm_preserve_float16, v12.shader_denorm_preserve_float64].map(|b| b == ash::vk::TRUE) })
+}
 
-    /// The first discrete GPU's, the device umem and [`crate::dev::Dev::new`] take: for a tool without one.
-    pub fn probe() -> Result<Host, String> {
-        let e = |x: ash::vk::Result| format!("vulkan: {x}");
-        // SAFETY: an instance of its own, destroyed before the return; nothing else holds its handles.
-        unsafe {
-            let entry = ash::Entry::load().map_err(|e| e.to_string())?;
-            let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::make_api_version(0, 1, 3, 0));
-            let instance = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
-            let host = umem::choose_device(&instance)
-                .map_err(|e| e.to_string())
-                .and_then(|p| Host::of(&instance, p));
-            instance.destroy_instance(None);
-            host
-        }
+/// `host_of` the first discrete GPU, the device umem and [`crate::dev::Dev::new`] take: for a tool without one.
+pub fn probe_host() -> Result<Host, String> {
+    let e = |x: ash::vk::Result| format!("vulkan: {x}");
+    // SAFETY: an instance of its own, destroyed before the return; nothing else holds its handles.
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| e.to_string())?;
+        let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::make_api_version(0, 1, 3, 0));
+        let instance = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
+        let host = umem::choose_device(&instance)
+            .map_err(|e| e.to_string())
+            .and_then(|p| host_of(&instance, p));
+        instance.destroy_instance(None);
+        host
     }
 }
 

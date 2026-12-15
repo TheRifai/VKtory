@@ -319,7 +319,7 @@ mod tests {
             unsafe { ((cpu + i) as *mut u8).write_volatile((i * 7 + i / 512) as u8) };
         }
         let dir = std::env::temp_dir().join("vkback-texcheck");
-        let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
+        let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::probe_host().expect("host"));
         let cfg = crate::Config { tools, capture: dir, shaders: vec![], skip_upload: Default::default(), heap_slots: crate::layout::HEAP_SLOTS, heap_addrs: Default::default() };
         let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
         let mut be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem.clone()))).expect("backend");

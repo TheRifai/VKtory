@@ -21,7 +21,7 @@ const EMPTY: [u32; 3] = [0; 3];
 pub(crate) fn setup() -> Live {
     let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
     let dir = std::env::temp_dir().join("vkback-twinslots");
-    let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
+    let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::probe_host().expect("host"));
     let cfg = crate::Config { tools, capture: dir, shaders: vec![], skip_upload: Default::default(), heap_slots: crate::layout::HEAP_SLOTS, heap_addrs: Default::default() };
     let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
     let be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem))).expect("backend");

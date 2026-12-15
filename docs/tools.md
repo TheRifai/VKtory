@@ -412,12 +412,17 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
   - `greenfield/vkback/src/shader/row.rs`, whole, in token form: what vkback asks of these tools, reads from their
     answers and adds to them, which answer belongs to which shader, and the row. Code that can change a row belongs
-    there. `src/shader/key_tests.rs` fails when another file starts a tool or makes a row, and when row.rs takes
-    something from the rest of the repository that the test does not name.
+    there. `src/shader/key_tests.rs` fails when another file starts a tool, makes a row or has an `impl` for a type of
+    row.rs, and when row.rs takes something from elsewhere that the test does not name (a path into this repository,
+    a crate, a macro, an attribute or a derived trait).
 - **What the key does not see:**
   - the database's writer (`shaderdb.rs`), which stores a row's parts as it gets them;
   - another version of a crate vkback uses, such as serde_json;
   - an import that hides a name on purpose (`use std::process::Command as C`).
+  - what the callers hand in: `Tools` (`shader/tools.rs`) passes the container read by stage and hash, the DXIL from the
+    database, an empty folder of its own, and the tools' paths and device facts `cache_folder` used. A wrong container
+    there gives a wrong row under the right key; the warm step's check below finds that too;
+  - `vk-store import`, which takes over the rows of an old cache folder (`shader::checked_meta`).
 
   A change there goes on using the rows made before it. The planned net is the warm step's check after a change of the
   tools' build: some hundred rows made again and compared. Until it exists, whoever changes one of these says so in the
