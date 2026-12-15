@@ -15,8 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "../../../../crates/victory-shader/build/srchash.rs"]
-mod srchash;
+use crate::marks::srchash;
 
 const ROW: &str = "src/shader/row.rs";
 

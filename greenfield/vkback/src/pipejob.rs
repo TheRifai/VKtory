@@ -783,7 +783,7 @@ mod tests {
             // The 16-bit formats take the bias representation path (`depth_bias`) with the stand-in on.
             crate::fmt::D16S8_AS_D32.store(stand_in || depth_format == 118, Relaxed);
             let gfx = super::Gfx { g, vbinds: vec![], vattrs: vec![] };
-            let job = super::Job { id: 1, n: 1, stages: vec![(vk::ShaderStageFlags::VERTEX, super::Code::Words(VS.to_vec()), None)], layout, gfx: Some(gfx), ahead: None };
+            let job = super::Job { id: 1, n: 1, stages: vec![(vk::ShaderStageFlags::VERTEX, super::Code::Words(VS.to_vec()), None)], layout, gfx: Some(gfx), ahead: None, queued: std::time::Instant::now() };
             let mut fed = vk::PipelineCreationFeedback::default();
             let p = super::make_fed(&d.dev, cache, &job, vk::PipelineCreateFlags::empty(), Some(&mut fed)).expect(name);
             unsafe { d.dev.destroy_pipeline(p, None) };
@@ -812,7 +812,7 @@ mod tests {
     /// inactive workers take nothing.
     #[test]
     fn builds_ahead_go_last_unless_a_draw_waits() {
-        let job = |id| super::Job { id, n: id, stages: vec![], layout: ash::vk::PipelineLayout::null(), gfx: None, ahead: None };
+        let job = |id| super::Job { id, n: id, stages: vec![], layout: ash::vk::PipelineLayout::null(), gfx: None, ahead: None, queued: std::time::Instant::now() };
         let mut q = super::Queues { active: 1, ..Default::default() };
         q.idle.push_back(job(1));
         q.idle.push_back(job(2));

@@ -18,7 +18,7 @@ pub const RECIPE: [(&str, &[&str]); 17] = [
     ("src/lib.rs", &["fn build_pipeline_lane(", "fn pipeline_layout(", "fn vertex_input(", "fn vs_signature(", "pub const RAW_TWIN"]),
     // The rectangle stage, and the tool that writes it (the translator's name does not cover that one).
     ("src/xlate.rs", &["fn rect_stage("]),
-    ("src/shader/tools.rs", &["fn rect_make("]),
+    ("src/shader/row.rs", &["fn rect_make("]),
     ("translate/src/bin/rect-gs.rs", &[]),
     // The device's features and extensions, and what is made of them.
     ("../umem/src/lib.rs", &["pub fn new(cfg: Config)", "pub fn has_conservative(", "pub fn has_depth_clip_enable(", "pub fn has_custom_border_color(", "pub fn has_mutable(", "pub fn has_maintenance5("]),

@@ -28,9 +28,10 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 #[path = "../build/recipe.rs"]
 mod recipe;
+// The token lexer, once for the crate's tests (also shader/key_tests.rs).
 #[cfg(test)]
 #[path = "../../../crates/victory-shader/build/srchash.rs"]
-mod srchash;
+pub(crate) mod srchash;
 
 /// With one of these set, to whatever value, there are no marks. RADV keeps no build under ACO_DEBUG, some RADV_DEBUG
 /// words, a shader dump or with a buffer for shader prints (`radv_device_is_cache_disabled`,
