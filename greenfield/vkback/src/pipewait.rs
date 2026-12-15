@@ -103,8 +103,6 @@ impl From<&str> for NotMade {
 const OVERLAY_AFTER: Duration = Duration::from_millis(200);
 /// How long the line stays over the title's frames after a wait that showed it.
 const LINGER: Duration = Duration::from_millis(1500);
-/// A stall this long is written to the log, with the pipelines waited for.
-const LOG_STALL: Duration = Duration::from_millis(100);
 /// The most pipelines one stall's line names.
 const LOG_NAMED: usize = 8;
 /// The line is shown again at most this often: about the display rate, so a long wait keeps the
@@ -131,6 +129,8 @@ pub struct Hold {
     dropped: u64,
     /// The first pipeline wait since the last frame shown.
     stall_began: Option<Instant>,
+    /// The draws' waits since the last present, for the log.
+    waits: crate::waitlog::Waits,
     /// The current draw's wait began (for `STUCK`).
     wait_began: Option<Instant>,
     last_line: Option<Instant>,
@@ -334,7 +334,9 @@ impl VulkanBackend {
 
     /// The draw's wait is over (made, failed or given up).
     pub(crate) fn wait_over(&mut self) {
-        self.hold.wait_began = None;
+        if let Some(began) = self.hold.wait_began.take() {
+            self.hold.waits.add(began, Instant::now());
+        }
     }
 
     /// Live: waits for the next translation job to end (5 ms at most, then the caller looks
@@ -345,7 +347,9 @@ impl VulkanBackend {
         }
         self.overlay_tick();
         let t0 = crate::tick::Tick::now();
+        let began = Instant::now();
         crate::xlate::wait(Duration::from_millis(5));
+        self.hold.waits.translating += began.elapsed();
         self.pf(what, t0);
         true
     }
@@ -422,11 +426,20 @@ impl VulkanBackend {
             self.hold.stats.0 += 1;
             self.hold.stats.3 += stalled;
             self.hold.stats.4 = self.hold.stats.4.max(stalled);
-            if stalled >= LOG_STALL || self.hold.last_line.is_some() {
+            let waits = std::mem::take(&mut self.hold.waits);
+            if waits.total() >= crate::waitlog::LOG_WAIT || self.hold.last_line.is_some() {
                 let (done, total) = self.hold_counts();
+                let key = |id: u64| match self.pipelines.get(&id).and_then(|info| crate::warm::key(info, &self.cfg.shaders)) {
+                    Some(k) => k[..4].iter().map(|b| format!("{b:02x}")).collect(),
+                    None => "no key".to_string(),
+                };
+                let tail = waits.tail(&|id| self.hold.batch.contains(&id), &key);
                 let named = self.stall_names();
-                log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up){named}", stalled.as_secs_f64()));
+                log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up){tail}; build ahead:{named}", stalled.as_secs_f64()));
             }
+        }
+        for line in crate::waitlog::present() {
+            log(&line);
         }
         // The line lingers after a wait that showed it; a wait while it lingers adds to it.
         let now = Instant::now();
@@ -466,7 +479,7 @@ impl VulkanBackend {
             if let Some(path) = self.pcache_path.clone().filter(|_| self.pcache_off.is_none()) {
                 let (dev, cache) = (self.d.dev.clone(), self.pcache);
                 let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
-                    let _ = pipejob::save_cache(&dev, cache, &path);
+                    let _ = pipejob::save_cache(&dev, cache, &path, "during play");
                 });
             }
         }

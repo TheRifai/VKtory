@@ -90,6 +90,7 @@ pub(crate) mod gpuprof;
 pub mod notes;
 pub mod landing;
 mod pipewait;
+mod waitlog;
 mod imgmake;
 mod xlate;
 pub mod shaderstore;
@@ -965,8 +966,10 @@ impl VulkanBackend {
             be.pcache_off = pipejob::cache_skip_reason(std::env::var("MESA_VK_TRACE").ok().as_deref(), std::env::var("ENABLE_VULKAN_RENDERDOC_CAPTURE").ok().as_deref());
             let (cache, how) = pipejob::load_cache(&be.d.dev, be.pcache_path.as_ref(), be.pcache_off);
             be.pcache = cache;
+            waitlog::start();
             match how {
-                pipejob::CacheLoad::Empty => {}
+                pipejob::CacheLoad::Empty if be.pcache_path.is_none() => eprintln!("vkback: pipeline cache off: neither loaded nor saved"),
+                pipejob::CacheLoad::Empty => eprintln!("vkback: pipeline cache starts empty (no file)"),
                 pipejob::CacheLoad::Loaded(n) => eprintln!("vkback: pipeline cache loaded: {:.1} MB", n as f64 / 1048576.0),
                 pipejob::CacheLoad::TooBig(n) => {
                     let ex = format!("{:.1} MB > {} MB: {:?}", n as f64 / 1048576.0, pipejob::MAX_CACHE_BYTES >> 20, be.pcache_path);
@@ -2263,7 +2266,7 @@ impl VulkanBackend {
         let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout };
         self.making_n += 1;
         let book = self.ahead.as_ref().filter(|_| ahead && self.live).map(|a| a.book.clone());
-        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx, ahead: book.clone() };
+        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx, ahead: book.clone(), queued: std::time::Instant::now() };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
             if self.workers.is_none() {
@@ -3941,7 +3944,8 @@ impl Drop for VulkanBackend {
             w.close();
         }
         if let Some(path) = self.pcache_path.as_ref().filter(|_| self.pcache_off.is_none()) {
-            let _ = pipejob::save_cache(&self.d.dev, self.pcache, path);
+            let _ = pipejob::save_cache(&self.d.dev, self.pcache, path, "at exit");
+            waitlog::present().iter().for_each(|line| eprintln!("{line}"));
         }
         // The helper writes the descriptor buffers freed below.
         self.aside_join();
