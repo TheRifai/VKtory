@@ -199,7 +199,8 @@ fn the_titles_clock_follows_real_time_only_with_the_change() {
     let prepared = crate::prepare(&std::fs::read(path).unwrap()).unwrap();
     let f = victory_sites::build(&prepared.original_hash.to_hex()).and_then(|b| b.frame_rate.as_ref()).unwrap();
     // One folder for every run: a mapped file cannot be deleted, only written anew.
-    let loaded = crate::load(&prepared, &std::env::temp_dir().join("victory-loader-title-tests")).unwrap();
+    let dir = std::env::temp_dir().join("victory-loader-title-tests");
+    let loaded = crate::load(&prepared, &dir).unwrap();
     let base = loaded.base();
 
     // The title's settings, of which the function reads the frame rate: ours, with 30 in it.
@@ -229,9 +230,9 @@ fn the_titles_clock_follows_real_time_only_with_the_change() {
             (rate, timer[0], timer[1])
         }
     };
-    let (rate, ms, steps) = seconds_game();
+    let (rate, stock_ms, steps) = seconds_game();
     assert_eq!((rate, steps), (30.0, 40));
-    assert!((1332..=1334).contains(&ms), "one second of 25 ms frames moved the game {ms} ms");
+    assert!((1332..=1334).contains(&stock_ms), "one second of 25 ms frames moved the game {stock_ms} ms");
 
     // SAFETY: the mapped executable, none of whose code runs.
     let done = unsafe { lift(base, loaded.info().size_of_image as usize, f, Mode::Rate(40), |p| crate::hooks::apply(base, p)) };
@@ -239,4 +240,5 @@ fn the_titles_clock_follows_real_time_only_with_the_change() {
     let (rate, ms, steps) = seconds_game();
     assert_eq!((rate, steps), (1000.0, 40));
     assert!((999..=1001).contains(&ms), "one second of 25 ms frames moved the game {ms} ms");
+    eprintln!("ran on the title mapped from {}: {stock_ms} ms, then {ms} ms", dir.display());
 }

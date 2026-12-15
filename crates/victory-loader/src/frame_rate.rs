@@ -134,6 +134,14 @@ pub(crate) unsafe fn start(base: usize, size: usize, hash: &blake3::Hash) -> Opt
         None => Err("its places are not known for this title build".into()),
     };
     match done {
+        #[cfg(feature = "diagnostics")]
+        Ok(interval_us) if mode == Mode::ClockOnly => {
+            tracing::warn!(
+                interval_us,
+                "VICTORY_FRAME_RATE=clock-only: a counter-check, the game runs too fast; never play or save with it"
+            );
+            Some(interval_us)
+        }
         Ok(interval_us) => {
             tracing::info!(?mode, interval_us, "VICTORY_FRAME_RATE is on");
             Some(interval_us)
