@@ -200,6 +200,14 @@ issue lookup. Search for any UNKNOWN kind before opening an issue with its exact
 "Read the loud errors after every game run"). `--strict` exits 3 when a kind has no known owner.
 Matching rules are in the script's docstring.
 
+### The title's clocks beside real time (VICTORY_CLOCK_LOG)
+- **Answers:** whether the game runs at the right speed (`VICTORY_FRAME_RATE`), and how many frames it began.
+- **Run:** `VICTORY_CLOCK_LOG=1`, then `grep 'title clocks' log.txt`: a line every 10 s (victory-loader `frame_rate.rs`).
+  Game speed is the growth of `game_ms` over the growth of `wall_ms` between two lines of the same scene. What each field is:
+  `docs/learnings/present.md`, "Lifting the title's 30 fps limit".
+- **Cost:** one thread that wakes every 10 s and reads a few words. **Limits:** only for a build whose clocks are known; a
+  pause stops `game_ms`, slow motion slows it, and a frame over 66.7 ms moves the game by 66.7 ms only.
+
 ### Thread stacks at set times (VICTORY_STACKS)
 `VICTORY_STACKS=<s>,<s>,...` (victory-loader `stacks.rs`; `VICTORY_STACKS_REGS=1` adds registers) prints every
 thread's stack as module+rva at those seconds: the way to find what the title waits on. **Limit:** it suspends each

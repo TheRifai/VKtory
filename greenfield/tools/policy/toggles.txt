@@ -33,6 +33,7 @@ TARGET path
 VICTORY_ALLOC_LOCK ab
 VICTORY_BCPACK_TABLES path
 VICTORY_CACHE_DIR path
+VICTORY_CLOCK_LOG debug  1 = a line every 10 s with the title's clocks beside real time (victory-loader frame_rate.rs)
 VICTORY_CLZERO_ASK debug
 VICTORY_CONFIG path
 VICTORY_CRASH_SAVE debug
@@ -43,6 +44,7 @@ VICTORY_DUMP_MATCH test
 VICTORY_DXIL test
 VICTORY_EMIT_DUMP test
 VICTORY_FAIL_DUMP test
+VICTORY_FRAME_RATE option  off, 31..=240 or uncapped: lifts the title's 30 fps limit (victory-loader frame_rate.rs)
 VICTORY_GAME_DIR path
 VICTORY_GROUP_SYNC debug
 VICTORY_HOST_MAX_WAVE test

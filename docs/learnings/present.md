@@ -13,6 +13,9 @@
   so a frame finished while the previous blit still waits behind the GPU is shown instead of dropped. See "The blit
   ring" below.
 
+- **Frame rate (2026-12-15, `VICTORY_FRAME_RATE`, default off until its gate):** lifts the title's 30 fps limit.
+  See "Lifting the title's 30 fps limit" below.
+
 ## Earlier state (2026-11-27)
 
 - Done and in greenfield/main (c51a0cb4): vkback presents into the title's own Wine window
@@ -134,6 +137,33 @@ waits for its fence and writes the PPM on the renderer thread), not the window.
 - Overlay (compile line) frames did not occur in any present-scale run (stalls stay under the 200 ms threshold even with a
   cold RADV cache), so the overlay's compose over the filtered held copy was not seen on screen; the held copy itself is
   filled every frame (keep is on by default) and ran clean under VK_LAYER_KHRONOS_validation.
+
+## Lifting the title's 30 fps limit (2026-12-15)
+
+Code: `crates/victory-loader/src/frame_rate.rs` (the change of the title, `VICTORY_CLOCK_LOG`), victory-gpu `frame.rs`
+(`keep_interval`). Places and code from PengVIn (4789c53, GPL-3.0). **No game run yet.** Offsets are 1.0.2.1's, read in
+the executable.
+
+- **Our frame clock alone must not go faster.** *Solid* (read, and the title's own functions called in the test
+  `the_titles_clock_follows_real_time_only_with_the_change`): `+0x2226040` moves a timer by the frame's measured time,
+  kept between the shortest step (`+0x6849844`) and 1/15 s. The shortest step is 1/(frame-rate setting), 1/30 s. So 40
+  frames of 25 ms move the game 1.33 s in one second.
+- **The change:** the rate that the shortest step is made from (`+0x2241fd0`) becomes 1000, so the step is 1 ms. For a named
+  rate, the two reads of the setting that make the title's frame time (`+0x1e0fc62`, `+0x224359a`) give that rate.
+- **Our clock keeps the rate's interval itself.** The title takes its interval from a table of whole parts of the display's
+  rate (`+0x247ab10`): on our 60 Hz mode it would ask for 16.7 ms at 40 fps.
+- **What else follows the title's frame time:** its clean-up per frame (all at 30 fps, 0.7 of it at 40, half from 60), a
+  script query for the rate, and a limiter that only its menus and loading screens use.
+- **`uncapped` leaves the title's rate at 30:** the clean-up per frame stays as it is, so it can never fall behind, and scripts
+  are told 30. 40 is the consistent rate to play at; `uncapped` is for measuring.
+- **Values:** `off`, `uncapped`, 31 to 240. **Only 40 and `uncapped` are to be gated.** `clock-only` (diagnostics builds) is the
+  counter-check: our clock at 25 ms without the change, so the game must run too fast. Never play with it.
+- **`VICTORY_CLOCK_LOG=1`** logs `title clocks` every 10 s: `wall_ms`, `game_ms`, `game_steps`, `unlimited_ms`, `frames`,
+  `shortest_step_ms` and `world` (weekday, day, month, year, hours, minutes, seconds, milliseconds). Game speed is the growth
+  of `game_ms` over the growth of `wall_ms`. A timer is milliseconds (u32), then its number of steps (u32). `game_ms`
+  (`+0xabbef40`) stops in a pause and slows in slow motion; `unlimited_ms` (`+0x74fa558`) does too, but without the shortest
+  and longest step. Cost: one thread that wakes every 10 s.
+- **Not looked at:** game code that counts frames instead of time, sound against picture in cutscenes, a steady 60.
 
 ## Pacing: vsync, full screen, VRR (present-pacing, 2026-11-29/30)
 

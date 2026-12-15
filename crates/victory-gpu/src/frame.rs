@@ -6,12 +6,15 @@
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
+//! With `VICTORY_FRAME_RATE` (victory-loader `frame_rate.rs`) the clock keeps that rate's interval
+//! instead of the one the title sets.
+//!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -35,6 +38,33 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// The interval the clock keeps whatever the title sets, in microseconds; 0: the title's.
+static KEPT: AtomicU32 = AtomicU32::new(0);
+
+/// Keeps the clock at `us` microseconds whatever interval the title sets. Called before the title
+/// runs, and only with the interval victory-loader's `frame_rate.rs` gives, which has changed the title's
+/// own clock to match.
+pub fn keep_interval(us: u32) {
+    if late_waits() {
+        tracing::warn!("VICTORY_LATE_WAITS=1 with VICTORY_FRAME_RATE: a late frame sleeps to the next tick");
+    }
+    KEPT.store(us, Ordering::Relaxed);
+}
+
+/// The clock's interval when the title asks for `asked` microseconds (0: it named none).
+fn interval(asked: u32) -> Duration {
+    match (KEPT.load(Ordering::Relaxed), asked) {
+        (0, 0) => SIXTIETH,
+        (0, us) | (us, _) => Duration::from_micros(u64::from(us)),
+    }
+}
+
+/// `VICTORY_LATE_WAITS=1`: a wait whose tick passed sleeps to the next one.
+fn late_waits() -> bool {
+    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -49,10 +79,7 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
+    let interval = interval(length);
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -80,7 +107,7 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -100,7 +127,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: interval(0),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -135,8 +162,7 @@ pub(crate) extern "system" fn wait(
     // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
     // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
-    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+    if !late_waits()
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -194,8 +220,37 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    /// The clock is one for the process: the tests that use it wait for each other.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The interval the clock has after the title set `asked`, and the one it starts with when a
+    /// wait comes before any was set.
+    fn set_and_unset(asked: u32) -> [u128; 2] {
+        let null = std::ptr::null();
+        assert_eq!(set_interval(null, null, asked, 3, 0), S_OK);
+        let set = clock().take().unwrap().interval.as_micros();
+        let _ = next_tick(0);
+        [set, clock().take().unwrap().interval.as_micros()]
+    }
+
+    #[test]
+    fn a_kept_interval_replaces_every_one_of_the_titles() {
+        let _alone = alone();
+        assert_eq!(set_and_unset(33_333), [33_333, 16_667]);
+        assert_eq!(set_and_unset(0), [16_667, 16_667]);
+        keep_interval(25_000);
+        let kept = [set_and_unset(33_333), set_and_unset(16_667), set_and_unset(0)];
+        KEPT.store(0, Ordering::Relaxed);
+        assert_eq!(kept, [[25_000; 2]; 3]);
+        assert_eq!(set_and_unset(33_333), [33_333, 16_667]);
+    }
+
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        let _alone = alone();
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;

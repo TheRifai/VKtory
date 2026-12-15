@@ -25,6 +25,8 @@
 mod console_insn;
 mod crash;
 #[cfg(windows)]
+mod frame_rate;
+#[cfg(windows)]
 mod hooks;
 pub mod prepare;
 pub(crate) mod publish;
@@ -48,6 +50,8 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use frame_rate::{log_clocks, validate_switches};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
