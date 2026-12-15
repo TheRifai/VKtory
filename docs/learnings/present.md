@@ -155,7 +155,8 @@ the executable.
 - **What else follows the title's frame time:** its clean-up per frame (all at 30 fps, 0.7 of it at 40, half from 60), a
   script query for the rate, and a limiter that only its menus and loading screens use.
 - **`uncapped` leaves the title's rate at 30:** the clean-up per frame stays as it is, so it can never fall behind, and scripts
-  are told 30. 40 is the consistent rate to play at; `uncapped` is for measuring.
+  are told 30. 40 is the consistent rate to play at; `uncapped` is for measuring. It still keeps 240 a second (4,167 us):
+  without any limit the start screens ran at about 1000 (gate run, 2026-12-16).
 - **Values:** `off`, `uncapped`, 31 to 240. **Only 40 and `uncapped` are to be gated.** `clock-only` (diagnostics builds) is the
   counter-check: our clock at 25 ms without the change, so the game must run too fast. Never play with it.
 - **`VICTORY_CLOCK_LOG=1`** logs `title clocks` every 10 s: `wall_ms`, `game_ms`, `game_steps`, `unlimited_ms`, `frames`,

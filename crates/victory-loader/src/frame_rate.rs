@@ -32,7 +32,7 @@ enum Mode {
     Title,
     /// This many frames a second.
     Rate(u32),
-    /// As many as the PC makes.
+    /// As many as the PC makes, up to [`TOP_RATE`].
     Uncapped,
     /// 25 ms frames without the title's change: the game must run too fast, or the clock line does not
     /// show what it is there to show.
@@ -57,6 +57,9 @@ static CLOCK_LOG: Switch<bool> = Switch::new(
     },
 );
 
+/// The highest rate. `uncapped` keeps it too: the title's start screens would run at about 1000 a second.
+const TOP_RATE: u32 = 240;
+
 fn parse(value: &str) -> Result<Mode, String> {
     match value {
         "off" => Ok(Mode::Title),
@@ -66,7 +69,7 @@ fn parse(value: &str) -> Result<Mode, String> {
         _ => value
             .parse()
             .ok()
-            .filter(|rate| (31..=240).contains(rate))
+            .filter(|rate| (31..=TOP_RATE).contains(rate))
             .map(Mode::Rate)
             .ok_or_else(|| "expected off, uncapped or 31..=240 (frames a second)".to_owned()),
     }
@@ -96,7 +99,7 @@ impl Mode {
         match self {
             Mode::Title => None,
             Mode::Rate(rate) => Some((1_000_000 + rate / 2) / rate),
-            Mode::Uncapped => Some(1_000),
+            Mode::Uncapped => Mode::Rate(TOP_RATE).interval(),
             #[cfg(feature = "diagnostics")]
             Mode::ClockOnly => Some(25_000),
         }

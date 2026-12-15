@@ -82,7 +82,7 @@ fn a_rate_changes_all_three_places() {
 #[test]
 fn uncapped_changes_the_shortest_step_only() {
     let mut image = Image::new();
-    assert_eq!(image.lift(Mode::Uncapped), Ok(1_000));
+    assert_eq!(image.lift(Mode::Uncapped), Ok(4_167), "240 a second at most, also on the start screens");
     assert_eq!(image.changes(&Image::new()), [with(&sites().step, &[0xb8, 0xe8, 0x03, 0, 0, 0xeb, 0x0d])]);
 }
 
