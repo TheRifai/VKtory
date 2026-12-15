@@ -675,10 +675,11 @@ impl VulkanBackend {
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
         let owed = self.slot_retry_done_at(addr, known_index);
-        let wait = wait_text(if owed.is_some() { self.slot_waits.remove(&addr) } else { None }) + &words_text(words);
+        let waited = if owed.is_some() { self.slot_waits.remove(&addr) } else { None };
         if let Some(tries) = owed
             && let Some(cat) = retry_end_note(true, exit)
         {
+            let wait = wait_text(waited) + &words_text(words);
             let why = if let Exit::Final(w) | Exit::Own(w) = exit { format!(": {w}") } else { String::new() };
             self.note(cat, || format!("{addr:#x} after {tries} tries{wait}{why}"));
         }
@@ -799,6 +800,22 @@ impl VulkanBackend {
 
 #[cfg(test)]
 mod tests {
+    /// A7 (Fable, 12-15): the note text of a slot's retry end is built only when a retry ended,
+    /// never on an ordinary slot write (about 125,000 a present in the city: it cost 11 to 17 ms).
+    /// Reads this file's own text: `slot_exit` must not call the text builders before the
+    /// `owed` branch.
+    #[test]
+    fn slot_exit_formats_nothing_on_the_ordinary_path() {
+        let src = include_str!("slotwrite.rs");
+        let body = &src[src.find("fn slot_exit(").unwrap()..];
+        let body = &body[..body.find("pub fn retry_dropped").unwrap()];
+        let after_hold = &body[body.find("let owed = self.slot_retry_done_at").unwrap()..];
+        let branch = after_hold.find("if let Some(tries) = owed").unwrap();
+        let before_branch = &after_hold[..branch];
+        assert!(!before_branch.contains("wait_text(") && !before_branch.contains("words_text("), "text built before the owed branch:\n{before_branch}");
+        assert!(after_hold[branch..].contains("words_text("), "the retry-end note still names the words");
+    }
+
     use super::*;
 
     /// Rule 24 for each kind of exit: the words stay in live's cache only where the slot shows
