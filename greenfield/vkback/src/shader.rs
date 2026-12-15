@@ -41,7 +41,7 @@ pub struct Translated {
     /// The wave sizes dxil-spirv reads from the DXIL (`Waves`); `None` from a cache made before
     /// vkback kept them in the meta.
     pub waves: Option<Waves>,
-    /// A vertex shader's input signature, from its container (`fmt::input_signature`: semantic
+    /// A vertex shader's input signature, from its container (`input_signature`: semantic
     /// name, index, register, system value), for the pipeline's vertex input. Kept in the meta
     /// (`vs_inputs`) when the shader is translated, so the renderer needs no container.
     pub inputs: Option<Vec<(String, u32, u32, u32)>>,
@@ -51,46 +51,6 @@ pub struct Translated {
     pub kept_per_lane: Option<String>,
 }
 
-/// A program's wave sizes as dxil-spirv reports them (dxil-probe's `wave` and `hwave`, from
-/// `dxil_spv_converter_get_compute_wave_size_range` and `..._heuristic_{min,max}_wave_size`): the
-/// `[WaveSize]` range the DXIL declares (victory-shader sets it where the console's lanes matter,
-/// lower.rs `s.wave_size`) and dxil-spirv's suggestion (wave32 for groups of up to 32 threads with
-/// subgroup operations). vkd3d-proton picks the subgroup size from the same numbers
-/// (vkd3d-shader dxil.c:1713-1765, state.c:3195-3283); `pipejob::subgroup_size` mirrors it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Waves {
-    pub min: u32,
-    pub max: u32,
-    pub preferred: u32,
-    pub heuristic_min: u32,
-    pub heuristic_max: u32,
-}
-
-impl Waves {
-    /// From dxil-probe's JSON line.
-    pub fn from_probe(stdout: &str) -> Option<Waves> {
-        let line = stdout.lines().find(|l| l.contains("\"status\""))?;
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        Self::from_meta(&serde_json::json!({ "waves": { "wave": v["wave"], "hwave": v["hwave"] } }))
-    }
-
-    /// From a cached meta file's `waves` (written by `keep_in_meta`).
-    fn from_meta(meta: &serde_json::Value) -> Option<Waves> {
-        let a = |k: &str, i: usize| meta["waves"][k][i].as_u64().map(|x| x as u32);
-        Some(Waves { min: a("wave", 0)?, max: a("wave", 1)?, preferred: a("wave", 2)?, heuristic_min: a("hwave", 0)?, heuristic_max: a("hwave", 1)? })
-    }
-
-    /// Keeps the numbers in a meta file's JSON (the one place their format is written).
-    fn keep_in_meta(self, meta: &mut serde_json::Value) {
-        meta["waves"] = serde_json::json!({ "wave": [self.min, self.max, self.preferred], "hwave": [self.heuristic_min, self.heuristic_max] });
-    }
-}
-
-/// Push block base (words) of a console stage.
-pub fn push_base_of(stage: &str) -> u32 {
-    if stage == "pixel" || stage == "PS" { 32 } else { 0 }
-}
-
 /// A translation's key in `Mem`: the hash, with the push base when it is not 0 (the stem of the
 /// SPIR-V file's name while the cache was files).
 fn stem(stage: &str, hash: &str) -> String {
@@ -98,11 +58,6 @@ fn stem(stage: &str, hash: &str) -> String {
         0 => hash.to_owned(),
         base => format!("{hash}.b{base}"),
     }
-}
-
-/// A console stage whose container carries the input signature the pipeline needs.
-fn has_inputs(stage: &str) -> bool {
-    stage == "vertex"
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,66 +111,100 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// What the translator is told of the device (victory-shader `set_vkback_host`): its widest subgroup
-/// and whether it is AMD hardware. translate-dir's `--host`, so in its fingerprint and the cache's key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Host {
-    pub lanes: u32,
-    pub rdna: bool,
-    /// dxil-probe's `--device` with `lanes`: the smallest subgroup, DenormPreserve for 16- and 64-bit floats.
-    pub min_lanes: u32,
-    pub denorm: [bool; 2],
+/// The device's facts the translator is told (`Host`). Not a method of `Host`: whatever a method of a type of
+/// row.rs does belongs in row.rs (key_tests.rs, rule 4).
+pub fn host_of(instance: &ash::Instance, phys: ash::vk::PhysicalDevice) -> Result<Host, String> {
+    let (mut v12, mut v13) = (ash::vk::PhysicalDeviceVulkan12Properties::default(), ash::vk::PhysicalDeviceVulkan13Properties::default());
+    let mut p = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut v12).push_next(&mut v13);
+    // SAFETY: `phys` is a device of `instance` (the caller's), the chain is three live structs.
+    unsafe { instance.get_physical_device_properties2(phys, &mut p) };
+    let (rdna, lanes) = (p.properties.vendor_id == 0x1002, v13.max_subgroup_size);
+    if lanes != 32 && lanes != 64 {
+        return Err(format!("the device's subgroups have up to {lanes} lanes: the translator writes for 32 or 64"));
+    }
+    Ok(Host { lanes, rdna, min_lanes: v13.min_subgroup_size, denorm: [v12.shader_denorm_preserve_float16, v12.shader_denorm_preserve_float64].map(|b| b == ash::vk::TRUE) })
 }
 
-impl Host {
-    pub fn of(instance: &ash::Instance, phys: ash::vk::PhysicalDevice) -> Result<Host, String> {
-        let (mut v12, mut v13) = (ash::vk::PhysicalDeviceVulkan12Properties::default(), ash::vk::PhysicalDeviceVulkan13Properties::default());
-        let mut p = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut v12).push_next(&mut v13);
-        // SAFETY: `phys` is a device of `instance` (the caller's), the chain is three live structs.
-        unsafe { instance.get_physical_device_properties2(phys, &mut p) };
-        let (rdna, lanes) = (p.properties.vendor_id == 0x1002, v13.max_subgroup_size);
-        if lanes != 32 && lanes != 64 {
-            return Err(format!("the device's subgroups have up to {lanes} lanes: the translator writes for 32 or 64"));
-        }
-        Ok(Host { lanes, rdna, min_lanes: v13.min_subgroup_size, denorm: [v12.shader_denorm_preserve_float16, v12.shader_denorm_preserve_float64].map(|b| b == ash::vk::TRUE) })
-    }
-
-    /// The first discrete GPU's, the device umem and [`crate::dev::Dev::new`] take: for a tool without one.
-    pub fn probe() -> Result<Host, String> {
-        let e = |x: ash::vk::Result| format!("vulkan: {x}");
-        // SAFETY: an instance of its own, destroyed before the return; nothing else holds its handles.
-        unsafe {
-            let entry = ash::Entry::load().map_err(|e| e.to_string())?;
-            let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::make_api_version(0, 1, 3, 0));
-            let instance = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
-            let host = umem::choose_device(&instance)
-                .map_err(|e| e.to_string())
-                .and_then(|p| Host::of(&instance, p));
-            instance.destroy_instance(None);
-            host
-        }
-    }
-
-    pub(crate) fn args(self) -> [String; 2] {
-        ["--host".into(), format!("{},{}", self.lanes, self.rdna as u8)]
-    }
-
-    pub fn probe_args(self) -> [String; 2] {
-        ["--device".into(), format!("{},{},{},{}", self.min_lanes, self.lanes, self.denorm[0] as u8, self.denorm[1] as u8)]
+/// `host_of` the first discrete GPU, the device umem and [`crate::dev::Dev::new`] take: for a tool without one.
+pub fn probe_host() -> Result<Host, String> {
+    let e = |x: ash::vk::Result| format!("vulkan: {x}");
+    // SAFETY: an instance of its own, destroyed before the return; nothing else holds its handles.
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| e.to_string())?;
+        let app = ash::vk::ApplicationInfo::default().api_version(ash::vk::make_api_version(0, 1, 3, 0));
+        let instance = entry.create_instance(&ash::vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
+        let host = umem::choose_device(&instance)
+            .map_err(|e| e.to_string())
+            .and_then(|p| host_of(&instance, p));
+        instance.destroy_instance(None);
+        host
     }
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries: one translator build.
-/// Part of the shader cache's key (`cache_folder`) and the key of the warm-up list
-/// (`warm::Warm::open`), so translations made by another build are not reused (they were, keyed
-/// by the loop limit alone: the "stale translator trap" in docs/learnings/live-bridge.md). `None`
-/// if either cannot be read.
-pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Option<String> {
+/// The converter's name, as dxil-probe's list of needed libraries and the loader's answer have it.
+const CONVERTER: &str = "libdxil-spirv";
+
+/// The bytes that turn DXIL into SPIR-V: dxil-probe itself, then the dxil-spirv library it loads.
+/// dxil-probe is a small wrapper, and the library beside it can be built again without a change in
+/// the wrapper, so both are in the cache's key.
+///
+/// Which file is loaded depends on the probe's run path and on `LD_LIBRARY_PATH`, so the system's
+/// loader is asked (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does: it lists the libraries and does not
+/// start the program). A probe that does not name the library has it linked in, and its own bytes
+/// say everything. That is loud: a script that starts another probe looks the same, and a change of
+/// that one would go unseen (`VKB_DXIL_PROBE` is the program itself). `Err`: a file cannot be read, or the probe names the library and the loader does
+/// not say where it is.
+fn converter(probe: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut parts = vec![read(probe)?];
+    if !parts[0].windows(CONVERTER.len()).any(|w| w == CONVERTER.as_bytes()) {
+        eprintln!("vkback: WARNING {} does not name {CONVERTER}: the shader cache is keyed by the probe file's bytes alone", probe.display());
+        return Ok(parts);
+    }
+    let o = Command::new(probe).env("LD_TRACE_LOADED_OBJECTS", "1").output().map_err(|e| format!("{}: {e}", probe.display()))?;
+    // `<tab>libdxil-spirv-c-shared.so.2 => /path/libdxil-spirv-c-shared.so.2 (0x...)`, or `=> not found`.
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let Some((name, at)) = line.trim().split_once(" => ") else { continue };
+        if name.starts_with(CONVERTER) {
+            if at == "not found" {
+                return Err(format!("{}: the loader does not say where {name} is", probe.display()));
+            }
+            parts.push(read(Path::new(at.rsplit_once(" (").map_or(at, |(p, _)| p)))?);
+        }
+    }
+    if !o.status.success() || parts.len() == 1 {
+        return Err(format!("{}: needs {CONVERTER}, and the loader does not say where it is ({}) {}", probe.display(), o.status, String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(parts)
+}
+
+/// BLAKE3 (16 hex digits) of the translate-dir binary and of `converter`'s parts: one build of the
+/// tools, for the log (`cache_folder`'s second value).
+fn tools_fingerprint(translate_dir: &Path, converter: &[Vec<u8>]) -> Result<String, String> {
     let mut h = blake3::Hasher::new();
-    for p in [translate_dir, probe] {
-        h.update(&std::fs::read(p).ok()?);
+    h.update(&std::fs::read(translate_dir).map_err(|e| format!("{}: {e}", translate_dir.display()))?);
+    for part in converter {
+        h.update(part);
     }
-    Some(h.finalize().to_hex()[..16].to_owned())
+    Ok(h.finalize().to_hex()[..16].to_owned())
+}
+
+/// `cache_folder`'s name: BLAKE3 of translate-dir's two words, vkback's own (`VKBACK_ROW_HASH`,
+/// build.rs: row.rs, what it asks of the tools and adds to their answer), `converter`'s parts, what
+/// dxil-probe is told of the device, and the value of `DXIL_SPIRV_CONFIG` (`config`), from which the
+/// library takes settings that change what it writes.
+fn folder_name(said: &str, row: &str, converter: &[Vec<u8>], host: Host, config: Option<&std::ffi::OsStr>) -> String {
+    let mut h = blake3::Hasher::new();
+    // Each part by its own hash: no two lists of parts read as one text.
+    for part in [said.as_bytes(), row.as_bytes(), host.probe_args()[1].as_bytes()] {
+        h.update(blake3::hash(part).as_bytes());
+    }
+    // Not set and set to nothing are two settings.
+    h.update(blake3::hash(&config.map_or(vec![], |c| [b"=", c.as_encoded_bytes()].concat())).as_bytes());
+    for part in converter {
+        h.update(blake3::hash(part).as_bytes());
+    }
+    format!("tr-{}", &h.finalize().to_hex()[..16])
 }
 
 /// Check the probe's resource remapper before opening a cache or making a pipeline.
@@ -241,8 +230,9 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 }
 
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
-/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
+/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment,
+/// of dxil-probe with the dxil-spirv library it loads (`converter`), of the device's facts
+/// dxil-probe is told and of vkback's own part (`folder_name`). Also: the tools' build (`tools_fingerprint`), for the log. It
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
@@ -258,21 +248,28 @@ pub fn check_probe_bindings(probe: &Path) -> Result<(), String> {
 /// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
 /// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
 ///
-/// `Err`: the probe's resource bindings are incompatible, a tool cannot be read or translate-dir
-/// does not answer `--fingerprint`. The callers refuse to start without a valid cache key.
+/// translate-dir's answer is two hex words: victory-shader's fingerprint (its source in token
+/// form, so comments and tests do not count, and the switches) and translate-dir's own (its
+/// source in token form, Cargo.toml and Cargo.lock: every crate it links, at its locked version).
+/// Together they say everything its translations depend on, so its binary's bytes are not in the
+/// key and a rebuild that changes no code keeps the cache. dxil-probe and its library (C++ builds,
+/// made rarely) are keyed by their bytes; until 2026-12-14 the library was not in the key at all.
+///
+/// `Err`: the probe's resource bindings are incompatible (`check_probe_bindings`), a tool cannot be
+/// read, or translate-dir does not answer `--fingerprint` with two words (a build from before
+/// 2026-12-14). There is no key to fall back on that would not share a database between
+/// translators, so the callers refuse to start.
 pub fn cache_folder(translate_dir: &Path, probe: &Path, host: Host) -> Result<(String, String), String> {
     check_probe_bindings(probe)?;
-    let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
+    let converter = converter(probe)?;
+    let build = tools_fingerprint(translate_dir, &converter)?;
     let o = Command::new(translate_dir).arg("--fingerprint").args(host.args()).output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
+    let words: Vec<&str> = said.split(' ').collect();
+    if !o.status.success() || words.len() != 2 || !words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(format!("{} does not answer --fingerprint with two hex words (built before 2026-12-14? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
     }
-    let mut h = blake3::Hasher::new();
-    h.update(said.as_bytes());
-    h.update(build.as_bytes());
-    h.update(host.probe_args()[1].as_bytes());
-    Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
+    Ok((folder_name(&said, env!("VKBACK_ROW_HASH"), &converter, host, std::env::var_os("DXIL_SPIRV_CONFIG").as_deref()), build))
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the
@@ -341,36 +338,17 @@ pub fn samplers(meta: &serde_json::Value) -> Vec<SamplerDesc> {
         .unwrap_or_default()
 }
 
-/// (user dwords, root descriptors in the order the probe numbers them). `Err`: the meta is not
-/// of the shape translate-dir writes (an object with a `user_data` list of number rows and
-/// number lists of roots); it was `unwrap`ped, a panic on the translation thread (audit A25).
-pub fn interface(meta: &serde_json::Value) -> Result<(u32, Vec<(char, u32)>), String> {
-    let rows = meta["user_data"].as_array().ok_or("meta: no user_data list")?;
-    let mut max = 0u64;
-    for u in rows {
-        max = max.max(u[0].as_u64().ok_or_else(|| format!("meta: user_data entry {u} has no index"))? + 1);
-    }
-    let dwords = (max as u32).div_ceil(4) * 4;
-    let mut roots = vec![];
-    for (k, c) in [("root_cbvs", 'c'), ("root_srvs", 's'), ("root_uavs", 'u')] {
-        for s in meta[k].as_array().into_iter().flatten() {
-            roots.push((c, s.as_u64().ok_or_else(|| format!("meta: {k} entry {s} is not a number"))? as u32));
-        }
-    }
-    Ok((dwords, roots))
-}
-
 /// An entry of the cache as it was kept in files (before 2026-11-28), checked as a row is checked
 /// when it is read, for the import (`vk-store import`): its meta as a row holds it. A vertex
 /// shader's (`vertex_container`) gets the container's input signature, which a translation made
-/// now has from the start (`Tools::probe_one`).
+/// now has from the start (row.rs `probe_one`).
 pub fn checked_meta(meta: &[u8], spirv: &[u8], vertex_container: Option<&[u8]>) -> Result<Vec<u8>, String> {
     spirv_words(spirv)?;
     parse("", meta)?;
     let Some(container) = vertex_container else { return Ok(meta.to_vec()) };
     let mut v: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
     if v.get("vs_inputs").is_none() {
-        v["vs_inputs"] = serde_json::json!(crate::fmt::input_signature(container));
+        v["vs_inputs"] = serde_json::json!(input_signature(container));
     }
     Ok(serde_json::to_vec(&v).unwrap())
 }
@@ -379,8 +357,13 @@ fn samplers_len(m: &serde_json::Value) -> u32 {
     m["static_samplers"].as_u64().unwrap_or(0) as u32
 }
 
+mod row;
 mod tools;
+pub use row::{input_signature, interface, push_base_of, Host, Waves};
+use row::has_inputs;
 pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod key_tests;

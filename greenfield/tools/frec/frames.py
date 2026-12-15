@@ -13,8 +13,8 @@ handles them); world clock from autorun.txt 'in the world at'. For every frame i
   - from sched.txt (schedsamp.py): on-CPU and run-queue wait per thread group;
   - from perf.data (perfrun.sh, CLOCK_MONOTONIC samples): the top leaf functions per thread group in the frame.
 Prints the distribution over ALL frames of the window (except frames with fresh shader work, frec pexl/xl/pipe:
-exempt from the goal, counted apart), the class split of the frames over min_ms (default 33.3), and
-the N (20) slowest frames with their cause class and evidence. Classes (largest share of the frame wins):
+exempt from the goal, counted apart), the same numbers once more with every frame counted, the class split of the
+frames over min_ms (default 33.3), and the N (20) slowest frames with their cause class and evidence. Classes (largest share of the frame wins):
   gpu, render:<group> (pipeline, texture/stream, slots/descriptors, submit/present, other), title:<sub>
   (heap-sync, io, title-cpu, title-blocked; title-cpu from sched.txt's presenting title thread (frec ttid), the PE's
 GetThreadTimes moved in 10 ms ticks under Wine)."""
@@ -239,9 +239,10 @@ def classify(x):
 for x in frames:
     x['cls'], _ = classify(x)
 # Frames with fresh shader work (user rule, 2026-11-29: a one-time cost, exempt from the 30 fps goal): translations
-# that missed the PE side's cache (frec `pexl`), vkback translations (`xl`: store misses) and pipelines made in the
-# frame (`pipe`: not made by the store's warm-up). Reported apart, left out of the distribution, the classes and the
-# ranking. With a warmed cache any of them during gameplay is a precompilation gap (a finding).
+# that missed the PE side's cache (frec `pexl`), vkback translations (`xl`: store misses) and pipelines made while
+# the frame ran (`pipe`: by any maker thread, for a draw or ahead of one). Reported apart, left out of the
+# distribution, the classes and the ranking. With a warmed cache any of them during gameplay is a precompilation gap
+# (a finding).
 fresh = lambda x: x['fr'].get('pexl', 0) or x['fr'].get('xl', 0) or x['fr'].get('pipe', 0)
 ovlf = [x for x in frames if fresh(x)]
 frames = [x for x in frames if not fresh(x)]
@@ -353,6 +354,16 @@ sm = lambda k: sum(x['fr'].get(k, 0) for x in ovlf)
 print(f'frames with fresh shader work (exempt, not counted above): {len(ovlf)}, {sum(x["f"] for x in ovlf):.0f} ms, '
       f'{sum(1 for x in ovlf if x["f"] > MIN)} over {MIN:g} ms; PE cache misses {sm("pexl")}, vkback translations {sm("xl")}, '
       f'pipelines made {sm("pipe")}' + (f'; world {ovlf[0]["w"]:.1f}..{ovlf[-1]["w"]:.1f} s' if ovlf else ''))
+# The same numbers with no frame left out: a player sees the fresh frames too. Stays below the first summary line, whose
+# `over <ms>` and `above the line` abba.py takes as the first of the report.
+ea = sorted(x['f'] for x in frames + ovlf)
+pa = lambda q: ea[min(len(ea) - 1, int(q * len(ea)))]
+eo = [f for f in ea if f > MIN]
+print(f'every frame counted: {len(ea)} frames, mean {sum(ea)/len(ea):.1f} ms ({1000*len(ea)/sum(ea):.2f} fps), p50 {pa(.5):.1f} p90 {pa(.9):.1f} '
+      f'p99 {pa(.99):.1f} max {ea[-1]:.1f}; over {MIN:g} ms: {len(eo)} frames ({100*len(eo)/len(ea):.1f} %), {sum(f-MIN for f in eo):.0f} ms above '
+      f'the line; >= 50 ms: {sum(f >= 50 for f in ea)}, >= 100 ms: {sum(f >= 100 for f in ea)}; the frames with fresh shader work among them: '
+      f'{len(ovlf)}, {sum(x["f"] for x in ovlf):.0f} ms of whole frames, {sum(x["f"] > MIN for x in ovlf)} over {MIN:g} ms'
+      + (f', longest {max(x["f"] for x in ovlf):.1f} ms' if ovlf else ''))
 qs = sorted((b - a_) / 1e6 for a_, b in zip(qpres, qpres[1:]) if A <= (b - world) / 1e9 < B)
 if qs: print(f'display side (qpresent): {len(qs)} shown, p50 {qs[len(qs)//2]:.1f} p90 {qs[int(.9*len(qs))]:.1f} p99 {qs[int(.99*len(qs))]:.1f} max {qs[-1]:.1f} ms')
 # On the display (vkback present.rs `onscreen`: vkWaitForPresentKHR returned; needs VK_KHR_present_wait and VKB_LAT): the
