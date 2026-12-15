@@ -5,7 +5,7 @@
 //! **This whole file is in the translator key** (build.rs, `VKBACK_ROW_HASH`; `cache_folder`), in
 //! token form: a comment leaves the key alone, any other change starts a new database. So code that
 //! can change a row belongs here, and code that cannot belongs elsewhere (tools.rs: threads,
-//! transactions, what is kept in memory). `key_tests.rs` has the three rules that keep it so.
+//! transactions, what is kept in memory). `key_tests.rs` has the four rules that keep it so.
 use super::spirv_words;
 use crate::shaderdb::Write;
 use std::path::{Path, PathBuf};

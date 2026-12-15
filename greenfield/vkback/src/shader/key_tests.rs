@@ -10,9 +10,8 @@
 //!    see row.rs call it.
 //!
 //! "Other file": vkback's source and vkback-unix's, test code left out. Rules 1 and 2 count by
-//! file, so a call moved inside a file passes them. Not seen at all: what the database's writer does
-//! to a row (shaderdb.rs), what the callers hand in (docs/tools.md), another version of a crate such
-//! as serde_json, and an import that hides a name on purpose.
+//! file, so a call moved inside a file passes them. What the rules and the key do not see at all is
+//! listed in docs/tools.md, "What the key does not see".
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -110,8 +109,8 @@ fn takes(t: &[String]) -> Vec<String> {
     for (name, next) in names(t) {
         let root = name.split("::").next().unwrap();
         let bracket = t.get(next + 1).is_some_and(|x| ["(", "[", "{"].contains(&x.as_str()));
-        // `pub(super)` takes nothing.
-        let ours = ["crate", "super"].contains(&root) && !(name == root && t.get(next).is_some_and(|x| x == ")"));
+        // Ours wherever `crate` or `super` stands in the path (`self::super::x` too); `pub(super)` takes nothing.
+        let ours = name.split("::").any(|w| ["crate", "super"].contains(&w)) && !(name == root && t.get(next).is_some_and(|x| x == ")"));
         // A module or crate (lowercase) before `::`; not `collect::<T>`.
         let other = !ours && name.starts_with(char::is_lowercase) && name.starts_with(&format!("{root}::")) && !name.starts_with(&format!("{root}::<"));
         if ours && !TAKES.contains(&name.as_str())
@@ -193,6 +192,8 @@ fn the_rules_see_each_way_in() {
         ("use crate::fmt::*;", "crate::fmt::*"),
         ("use super::{spirv_words, stem};", "super::{"),
         ("use super::super::fmt;", "super::super::fmt"),
+        ("use self::super::fmt;", "self::super::fmt"),
+        ("fn f() { self::super::spirv_words(w) }", "self::super::spirv_words"),
         ("fn f() { g(super::MAGIC) }", "super::MAGIC"),
         ("use umem::loud;", "umem::loud"),
         ("fn f() { unsafe { libc::getenv(p) } }", "libc::getenv"),

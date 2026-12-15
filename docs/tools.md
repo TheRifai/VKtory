@@ -417,8 +417,12 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
     a crate, a macro, an attribute or a derived trait).
 - **What the key does not see:**
   - the database's writer (`shaderdb.rs`), which stores a row's parts as it gets them;
-  - another version of a crate vkback uses, such as serde_json;
-  - an import that hides a name on purpose (`use std::process::Command as C`).
+  - another version of a crate vkback uses, such as serde_json, or other features of it (serde_json's `preserve_order`
+    changes the order of an object's keys in the JSON it writes);
+  - an import that hides a name on purpose (`use std::process::Command as C`);
+  - an `impl` for a type of row.rs under another name (a type alias) or made by a macro: rule 4 reads the type's own
+    name in the `impl`'s head;
+  - a program started without `Command`, such as through `libc`'s `fork` and `exec`: rule 1 counts `Command::`;
   - what the callers hand in: `Tools` (`shader/tools.rs`) passes the container read by stage and hash, the DXIL from the
     database, an empty folder of its own, and the tools' paths and device facts `cache_folder` used. A wrong container
     there gives a wrong row under the right key; the warm step's check below finds that too;
