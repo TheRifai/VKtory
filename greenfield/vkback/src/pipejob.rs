@@ -40,6 +40,8 @@ pub struct Job {
     pub stages: Vec<(vk::ShaderStageFlags, Code, Option<crate::shader::Waves>)>,
     pub layout: vk::PipelineLayout,
     pub gfx: Option<Gfx>,
+    /// When it was handed to the workers (waitlog.rs).
+    pub queued: std::time::Instant,
 }
 
 /// Pipelines made whose shaders use fragment shader interlock, and those whose alpha to coverage
@@ -228,6 +230,7 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
             }
             sci.push(ci);
         }
+        crate::waitlog::to_driver();
         let r = match &job.gfx {
             Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
             None => {
@@ -503,7 +506,8 @@ impl Workers {
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let made = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let r = if crate::shaderstore::is_warm_id(job.id) { made() } else { crate::waitlog::making(job.id, job.queued, made) };
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
                 }
@@ -654,19 +658,22 @@ pub fn load_cache(dev: &ash::Device, path: Option<&PathBuf>, skip: Option<&'stat
 
 /// Writes the cache's data to `path` (through a temporary file, so a run stopped meanwhile leaves
 /// the old file). Returns the bytes written. The data is everything the cache holds, which includes every entry
-/// `load_cache` read: the file only ever grows (entries of pipelines no run makes any more stay).
-pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -> Result<usize, String> {
+/// `load_cache` read: the file only ever grows (entries of pipelines no run makes any more stay). `why` is for
+/// the log (waitlog.rs): the driver keeps every other use of `cache` waiting during the copy.
+pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf, why: &str) -> Result<usize, String> {
     if cache == vk::PipelineCache::null() {
         return Ok(0);
     }
-    let data = unsafe { dev.get_pipeline_cache_data(cache) }.map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(data.len())
+    let copy = || unsafe { dev.get_pipeline_cache_data(cache) }.map_err(|e| e.to_string());
+    let write = |data: &[u8]| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    };
+    crate::waitlog::save(why, || crate::lat::thread_usage().1[3], copy, write)
 }
 
 #[cfg(test)]

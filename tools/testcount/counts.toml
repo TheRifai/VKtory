@@ -55,11 +55,11 @@ cmd = "xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real
 [x11.floor]
 "vkback src/lib.rs" = 1
 
-# vkback's GPU tests (ignored without the card): every ignored lib test but the X11 one (x11 suite) and valdump's
-# (it reads a module named by VALDUMP_SPV and returns without one).
+# vkback's GPU tests (ignored without the card): every ignored lib test but the X11 one (x11 suite), valdump's
+# (it reads a module named by VALDUMP_SPV and returns without one) and waitlog's (it needs this machine's saved cache).
 [vkback-gpu]
 dir = "greenfield"
-cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump"
+cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump --skip waitlog"
 [vkback-gpu.floor]
 "vkback src/lib.rs" = 20
 
