@@ -317,7 +317,7 @@ bindings. `shader::check_probe_bindings` derives the expected line from the rend
 constants. With the current layout, the probe prints `0 0 0 1 1 1 1 1`. The check also applies
 to `vk-xlcost`.
 
-The probe binary's hash selects a new translation database after rebuilding. Old databases can
+The bytes of the probe and of the dxil-spirv library it loads select a new translation database after rebuilding. Old databases can
 stay on disk. The check covers the probe's resource binding map. See the [run setup learning](learnings/running-the-game.md).
 
 ### Whole-store DXIL diff between two translator builds (uprev/xl/ab.sh) — standard pre-run check for translator changes
@@ -418,6 +418,46 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   shader store's tool; commands and what they cost: `docs/learnings/shader-db.md`, "Tools", and the top of
   `greenfield/vkback/src/bin/vk-store.rs`.
 
+### The translator key (`tr-<key>`, `shader::cache_folder`)
+- **Answers:** which translations a run may reuse. Each key has its own database (`<store>/db/tr-<key>.sqlite`).
+- **In the key:**
+  - victory-shader: its `src` in token form (`crates/victory-shader/build/srchash.rs`: comments, doc comments and
+    `#[cfg(test)]` code do not count), its Cargo.toml, every `VICTORY_*` switch's value and the host settings;
+  - translate-dir: its `main.rs` in token form, its Cargo.toml and its Cargo.lock (every crate it links, at its version);
+  - dxil-probe's bytes and those of the `libdxil-spirv` library it loads (the system's loader is asked which one).
+    A probe that does not name the library is keyed by its own bytes alone, with a WARNING line on stderr;
+  - the device's facts dxil-probe is told, and `DXIL_SPIRV_CONFIG`, which the library reads;
+  - `greenfield/vkback/src/shader/row.rs`, whole, in token form: what vkback asks of these tools, reads from their
+    answers and adds to them, which answer belongs to which shader, and the row. Code that can change a row belongs
+    there. `src/shader/key_tests.rs` fails when another file starts a tool, makes a row or has an `impl` for a type of
+    row.rs, and when row.rs takes something from elsewhere that the test does not name (a path into this repository,
+    a crate, a macro, an attribute or a derived trait).
+- **What the key does not see:**
+  - the database's writer (`shaderdb.rs`), which stores a row's parts as it gets them;
+  - another version of a crate vkback uses, such as serde_json, or other features of it (serde_json's `preserve_order`
+    changes the order of an object's keys in the JSON it writes);
+  - an import that hides a name on purpose (`use std::process::Command as C`);
+  - an `impl` for a type of row.rs under another name (a type alias) or made by a macro: rule 4 reads the type's own
+    name in the `impl`'s head;
+  - a program started without `Command`, such as through `libc`'s `fork` and `exec`: rule 1 counts `Command::`;
+  - what the callers hand in: `Tools` (`shader/tools.rs`) passes the container read by stage and hash, the DXIL from the
+    database, an empty folder of its own, and the tools' paths and device facts `cache_folder` used. A wrong container
+    there gives a wrong row under the right key; the warm step's check below finds that too;
+  - `vk-store import`, which takes over the rows of an old cache folder (`shader::checked_meta`).
+
+  A change there goes on using the rows made before it. The planned net is the warm step's check after a change of the
+  tools' build: some hundred rows made again and compared. Until it exists, whoever changes one of these says so in the
+  PR and translates into an empty store to compare.
+- **Left out on purpose:** the Rust compiler and the build profile's flags (the translator is plain deterministic code;
+  `debug_assertions` and the `diagnostics` feature are in), the system's C and C++ libraries, and what the root Cargo.toml
+  gives every crate (the version line, the edition, the features of thiserror, zlib-rs and blake3). An edition change
+  is a change of the translator: bump `TRANSLATOR_VERSION` with it.
+  Also the library's debug variables `DXIL_SPIRV_GRAPHVIZ_PATH` and `DXIL_SPIRV_STRUCTURIZE_TEST_PATH`: only a library
+  built with `DXIL_SPIRV_DEBUG_DUMPING` reads them.
+  `rect-gs` is keyed by its bytes inside each database (`rect_tool` in row.rs).
+- **To read what the source's token form leaves out:** `cargo test -p victory-shader what_the_key_leaves_out -- --ignored --nocapture`.
+- A new key is cold: its shaders are translated once more, by the warm step or during play.
+
 ### Shader store warm step, warm key and clean-up (vk-store, store-warm.sh, play.sh)
 - **Answers:** whether a run started with every recorded shader already translated under the translator key it
   reads ("warm"), or translated during play ("cold").
@@ -428,11 +468,7 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   the warm step's key with the one in vk.log (`shader cache tr-<key>`); on a mismatch play.sh prints
   `COLD: warm key X != run key Y` and exits 3 (measure.sh still writes the report, with the COLD line on top).
   By hand: `VKB_DXIL_PROBE=<probe> tools/store-warm.sh <bin dir>`.
-- **The key** (`shader::cache_folder`): `translate-dir --fingerprint` answers two hex words, victory-shader's
-  fingerprint (its `src` in token form, `crates/victory-shader/build/srchash.rs`, plus every `VICTORY_*`
-  switch's value and the host settings) and translate-dir's own (its `main.rs` in token form, its Cargo.toml and
-  Cargo.lock); with dxil-probe's bytes and the device's facts they make `tr-<key>`. Comments, doc comments and
-  `#[cfg(test)]` code do not move it; a rebuild alone does not either.
+- **The key:** see "The translator key" above.
 - **Where:** `greenfield/vkback/src/bin/vk-store.rs`, `tools/store-warm.sh`, `tools/play.sh` (`warm_stale`,
   `warm_key_check`). **Cost:** seconds when warm; a whole-store translation (minutes, all cores) for a new key.
 - **Limits:** the run's key is computed inside the renderer, so a mismatch is seen only after the run. The warm
@@ -582,6 +618,8 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   difference is kernel time: perf samples user space only). Ranks the N slowest with a cause class (gpu,
   render:<group>, title:<heap-sync|io|title-cpu|title-blocked>). Frames with fresh shader work (PE cache misses `pexl`,
   vkback translations `xl`, pipelines made `pipe`) are exempt from the goal (maintainer rule 2026-11-29) and counted apart;
+  the line `every frame counted:` gives the same numbers with them in, and how many and how long they were: read it for
+  any change to when pipelines are made, and for what a player sees;
   goal runs need both caches warm (pexl = xl = 0 after the first frames), else warm first and drop that run. Also:
   renderer labels ranked by own time over all frames over the line (`-l N`), per-frame means, class split of the
   frames >= 100 / >= 50 ms.
@@ -616,7 +654,7 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   (called from `pf_span`, lib.rs), counters in pipejob.rs `make`, xlate.rs `run`, vkback-unix `live_events`/
   `live_frame` (`OP_LIVE_FRAME`, codes.rs); PE side victory-gpu vklive.rs `frame_note` (queue.rs present),
   `FRAME_SYNC_US` (descriptor/sync.rs), `FRAME_IO` (victory-hle dstorage `enqueue_request`);
-  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
+  `greenfield/tools/frec/{frames.py,schedsamp.py,perfrun.sh}` (tests `test_frames.py`, `test_schedsamp.py`). Grown from <scratch>/spikes/frames.py (stream-spikes).
 - **Cost (measured, boat30-2):** the frec line itself: 6 perf samples of `Rec::at_present` over a whole 150 s run
   (~12 ms in all); own time per label 2.8 ns (3.5M in 9.9 ms; ~0.1 ms a frame at ~35k labels); perf at 500 Hz with
   frame-pointer chains moved a synthetic 8-thread load by <1 % (36.9M against 36.5-36.8M iterations in 8 s,

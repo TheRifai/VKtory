@@ -115,7 +115,7 @@ impl Dev {
             warn_old_mesa(&instance, phys);
             let props = instance.get_physical_device_properties(phys);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::pipejob::LANES.store(crate::shader::Host::of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
+            crate::pipejob::LANES.store(crate::shader::host_of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
             let family = instance
                 .get_physical_device_queue_family_properties(phys)
                 .iter()
@@ -205,7 +205,7 @@ impl Dev {
             let family = m.queue_family();
             warn_old_mesa(&instance, phys);
             let name = instance.get_physical_device_properties(phys).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::pipejob::LANES.store(crate::shader::Host::of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
+            crate::pipejob::LANES.store(crate::shader::host_of(&instance, phys)?.lanes, std::sync::atomic::Ordering::Relaxed);
             let queue = dev.get_device_queue(family, 0);
             let pool = dev
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)

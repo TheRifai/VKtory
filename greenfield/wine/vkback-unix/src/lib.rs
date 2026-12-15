@@ -107,7 +107,7 @@ extern "C" fn close_fd(args: *mut c_void) -> i32 {
 }
 
 fn host(m: &Memory) -> Result<vkback::shader::Host, String> {
-    vkback::shader::Host::of(m.instance(), m.physical_device())
+    vkback::shader::host_of(m.instance(), m.physical_device())
 }
 
 extern "C" fn init(args: *mut c_void) -> i32 {

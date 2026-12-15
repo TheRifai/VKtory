@@ -176,39 +176,6 @@ pub fn blend_op(o: u32) -> ash::vk::BlendOp {
     }
 }
 
-/// The input signature of a DXBC container (ISG1, or ISGN): (semantic name, index, register,
-/// system value).
-pub fn input_signature(container: &[u8]) -> Vec<(String, u32, u32, u32)> {
-    let u = |o: usize| container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let mut out = vec![];
-    if container.get(..4) != Some(b"DXBC") {
-        return out;
-    }
-    let Some(parts) = u(28) else { return out };
-    for i in 0..parts as usize {
-        let Some(off) = u(32 + 4 * i) else { break };
-        let off = off as usize;
-        let four = container.get(off..off + 4);
-        let (stride, isg1) = match four {
-            Some(b"ISG1") => (32, true),
-            Some(b"ISGN") => (24, false),
-            _ => continue,
-        };
-        let data = off + 8;
-        let (Some(n), Some(first)) = (u(data), u(data + 4)) else { break };
-        for e in 0..n as usize {
-            let at = data + first as usize + e * stride;
-            let at = if isg1 { at + 4 } else { at };
-            let (Some(name_off), Some(index), Some(sysval), Some(reg)) = (u(at), u(at + 4), u(at + 8), u(at + 16)) else { break };
-            let name_at = data + name_off as usize;
-            let name: String = container.get(name_at..).unwrap_or(&[]).iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
-            out.push((name, index, reg, sysval));
-        }
-        break;
-    }
-    out
-}
-
 pub fn is_bc(f: F) -> bool {
     matches!(f.as_raw(), 131..=146)
 }

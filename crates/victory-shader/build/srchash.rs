@@ -1,12 +1,12 @@
 //! The token form of Rust source, for the translator's cache key: comments, doc comments,
 //! whitespace and test-only code (`#[cfg(test)]`, `#[cfg(all(test, ...))]` items and the module
 //! files they declare) leave the key alone; a change to any other token moves it. A rebuild
-//! after a comment or a test change keeps every cached translation (each key is ~1 GB and a full
-//! re-translation ~4 minutes of all cores).
+//! after a comment or a test change keeps every cached translation (each key is ~1 GB, and making
+//! it again takes ~4 minutes of CPU). What is left out could hide a change: `left_out` lists it.
 //!
-//! Shared by victory-shader's build.rs (its `src`) and translate-dir's (its own source,
-//! `Cargo.toml` and `Cargo.lock`, which pin every dependency of the translator), through
-//! `#[path]`; victory-shader's tests include it too. Each user takes a part, hence the
+//! Shared by victory-shader's build.rs (its `src`), translate-dir's (its own source,
+//! `Cargo.toml` and `Cargo.lock`, which pin every dependency of the translator) and vkback's (its
+//! `shader/row.rs`), through `#[path]`; tests include it too. Each user takes a part, hence the
 //! `dead_code` allowance. Idea after larp-amd `2e27d2c` / KittyGasm `71eda57` (they parse with
 //! `syn`); this is our own lexer, so the build scripts need no dependency.
 #![allow(dead_code)]
@@ -73,6 +73,11 @@ fn quoted(c: &[char], at: usize, q: char) -> usize {
 /// and whitespace are dropped. Two texts with the same tokens compile alike; this is not a full
 /// lexer, only one that never puts a comment's text into a token.
 pub fn lex(text: &str) -> Vec<String> {
+    lex_at(text).into_iter().map(|(t, _)| t).collect()
+}
+
+/// `lex`, each token with the number of characters before it.
+fn lex_at(text: &str) -> Vec<(String, usize)> {
     let c: Vec<char> = text.chars().collect();
     let s = |a: usize, b: usize| c[a..b.min(c.len())].iter().collect::<String>();
     let mut out = vec![];
@@ -122,7 +127,7 @@ pub fn lex(text: &str) -> Vec<String> {
                         k += 1;
                     }
                     let end = (k + 1 + hashes).min(c.len());
-                    out.push(s(at, end));
+                    out.push((s(at, end), at));
                     i = end;
                     continue;
                 }
@@ -130,14 +135,14 @@ pub fn lex(text: &str) -> Vec<String> {
             }
             if (matches!(word.as_str(), "b" | "c") && here == Some('"')) || (word == "b" && here == Some('\'')) {
                 let end = quoted(&c, i, here.unwrap_or('"'));
-                out.push(s(at, end));
+                out.push((s(at, end), at));
                 i = end;
                 continue;
             }
-            out.push(word);
+            out.push((word, at));
         } else if ch == '"' {
             let end = quoted(&c, i, '"');
-            out.push(s(i, end));
+            out.push((s(i, end), i));
             i = end;
         } else if ch == '\'' {
             let end = if next == Some('\\') {
@@ -152,10 +157,10 @@ pub fn lex(text: &str) -> Vec<String> {
                 }
                 k
             };
-            out.push(s(i, end));
+            out.push((s(i, end), i));
             i = end;
         } else if "()[]{};,".contains(ch) {
-            out.push(ch.to_string());
+            out.push((ch.to_string(), i));
             i += 1;
         } else {
             let at = i;
@@ -169,7 +174,7 @@ pub fn lex(text: &str) -> Vec<String> {
             if i == at {
                 i += 1;
             }
-            out.push(s(at, i));
+            out.push((s(at, i), at));
         }
     }
     out
@@ -255,12 +260,18 @@ fn item_end(t: &[String], mut at: usize) -> usize {
 /// The tokens of `text` without its test-only items, and the names of the modules it declares
 /// test-only in files of their own (`#[cfg(test)] mod name;`).
 pub fn strip(text: &str) -> (Vec<String>, Vec<String>) {
-    let t = lex(text);
-    let (mut kept, mut test_mods) = (vec![], vec![]);
+    let (kept, test_mods, _) = strip_spans(&lex(text));
+    (kept, test_mods)
+}
+
+/// `strip` over tokens, and the ranges of tokens it left out.
+fn strip_spans(t: &[String]) -> (Vec<String>, Vec<String>, Vec<std::ops::Range<usize>>) {
+    let (mut kept, mut test_mods, mut spans) = (vec![], vec![], vec![]);
     let mut i = 0;
     while i < t.len() {
-        if let Some(after) = test_cfg(&t, i) {
-            let end = item_end(&t, after);
+        if let Some(after) = test_cfg(t, i) {
+            let end = item_end(t, after);
+            spans.push(i..end);
             let item: Vec<&str> = t[after..end].iter().map(String::as_str).collect();
             // `.. mod name ;` (after any further attributes, `pub`): its file is a test file.
             if let [.., "mod", name, ";"] = item.as_slice() {
@@ -272,10 +283,20 @@ pub fn strip(text: &str) -> (Vec<String>, Vec<String>) {
             i += 1;
         }
     }
-    (kept, test_mods)
+    (kept, test_mods, spans)
 }
 
-fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// What `strip` leaves out of `text`: each span's first and last line and its last tokens, for a
+/// reader who checks that no code the translator runs is in one.
+pub fn left_out(text: &str) -> Vec<(usize, usize, String)> {
+    let at = lex_at(text);
+    let t: Vec<String> = at.iter().map(|(t, _)| t.clone()).collect();
+    let line = |token: usize| 1 + text.chars().take(at[token].1).filter(|&c| c == '\n').count();
+    strip_spans(&t).2.into_iter().map(|r| (line(r.start), line(r.end - 1), t[r.start.max(r.end.saturating_sub(3))..r.end].join(" "))).collect()
+}
+
+/// Every `.rs` file under `dir`.
+pub fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -307,7 +328,10 @@ pub fn tree(src: &Path, read: impl Fn(&Path) -> String) -> Vec<(String, Vec<Stri
     of_files(src, files, read)
 }
 
-/// `tree` over the files given.
+/// `tree` over the files given. A test-only module's file is left out only if its name says so too
+/// (`*_tests.rs`): `#[cfg(test)] mod x;` alone does not tell which file that is (it may stand in an
+/// inline module, have a `#[path]`, or pair with a `#[cfg(not(test))] mod x;`), and a file too many
+/// in the key costs a cache miss, a file too few hides a change.
 fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String) -> Vec<(String, Vec<String>)> {
     files.sort();
     let mut stripped = vec![];
@@ -315,7 +339,7 @@ fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String)
     for f in &files {
         let (tokens, test_mods) = strip(&read(f));
         let dir = module_dir(f);
-        for m in test_mods {
+        for m in test_mods.iter().filter(|m| m.ends_with("_tests")) {
             excluded.push(dir.join(format!("{m}.rs")));
             excluded.push(dir.join(m));
         }
@@ -328,11 +352,34 @@ fn of_files(src: &Path, mut files: Vec<PathBuf>, read: impl Fn(&Path) -> String)
         .collect()
 }
 
-/// The hash of `tree(src)`.
-pub fn tree_hash(src: &Path, h: &mut Fnv) {
-    for (rel, tokens) in tree(src, |p| std::fs::read_to_string(p).unwrap_or_default()) {
-        h.part(&rel, tokens.iter().map(String::as_str));
+/// Every `VICTORY_*` switch in `tree`: the string literals (raw ones too) that are such a name.
+pub fn switches(tree: &[(String, Vec<String>)]) -> std::collections::BTreeSet<String> {
+    let name = |t: &str| {
+        let s = t.split_once('"')?.1.trim_end_matches('#').strip_suffix('"')?;
+        let rest = s.strip_prefix("VICTORY_")?;
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')).then(|| s.to_owned())
+    };
+    tree.iter().flat_map(|(_, tokens)| tokens).filter_map(|t| name(t)).collect()
+}
+
+/// victory-shader's word of the key: its tree in token form and its manifest (which features are
+/// on by default, and those of the crates it uses: no lock file says that).
+pub fn crate_hash(tree: &[(String, Vec<String>)], manifest: &str) -> String {
+    let mut h = Fnv::start();
+    for (rel, tokens) in tree {
+        h.part(rel, tokens.iter().map(String::as_str));
     }
+    h.part("Cargo.toml", [manifest]);
+    h.hex()
+}
+
+/// translate-dir's word of the key: its source in token form, its manifest and its lock file.
+pub fn tool_hash(main: &str, manifest: &str, lock: &str) -> String {
+    let mut h = Fnv::start();
+    h.part("main.rs", strip(main).0.iter().map(String::as_str));
+    h.part("Cargo.toml", [manifest]);
+    h.part("Cargo.lock", [lock]);
+    h.hex()
 }
 
 #[cfg(test)]
@@ -440,5 +487,47 @@ mod tests {
         let kept: Vec<String> = of_files(Path::new("/src"), files.to_vec(), text).into_iter().map(|(rel, _)| rel).collect();
         assert_eq!(kept, ["emit/mod.rs", "emit/x_tests_not.rs", "emit/y.rs", "lib.rs"]);
         assert_eq!(module_dir(Path::new("/src/emit/y.rs")), Path::new("/src/emit/y"));
+    }
+
+    #[test]
+    fn a_compiled_file_is_not_left_out_for_a_test_module_of_its_name() {
+        for root in [
+            "mod foo;\nmod inner {\n    #[cfg(test)]\n    mod foo;\n}\n",
+            "#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\n#[path = \"stub.rs\"]\nmod foo;\n",
+            "#[cfg(not(test))]\nmod foo;\n#[cfg(test)]\npub mod foo;\n",
+        ] {
+            let text = |p: &Path| if p.ends_with("lib.rs") { root.to_owned() } else { "fn f() {}".to_owned() };
+            let files = ["/src/lib.rs", "/src/foo.rs", "/src/foo/deep.rs"].map(PathBuf::from);
+            let kept: Vec<String> = of_files(Path::new("/src"), files.to_vec(), text).into_iter().map(|(rel, _)| rel).collect();
+            assert_eq!(kept, ["foo/deep.rs", "foo.rs", "lib.rs"], "{root}");
+        }
+    }
+
+    #[test]
+    fn switches_are_the_literals_that_name_one() {
+        // `V_` stands for the switches' prefix: the toggle policy (vkback's tests/policy.rs) takes
+        // whole names in any file for switches somebody reads.
+        let text = r##"fn f() { g("V_A"); g(r"V_B2"); g(r#"V_C"#); g("V_"); g("V_D is on"); g("XV_E"); } // "V_F"
+#[cfg(test)]
+mod tests { const T: &str = "V_G"; }"##;
+        let found = switches(&[("a.rs".to_owned(), strip(&text.replace("V_", "VICTORY_")).0)]);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["A", "B2", "C"].map(|n| format!("VICTORY_{n}")));
+    }
+
+    #[test]
+    fn the_list_of_what_is_left_out_has_its_lines() {
+        let text = "fn f() {}\n// why\n#[cfg(test)]\nmod t {\n    fn g() { h(); }\n}\nfn i() {}\n#[cfg(test)]\nmod u;\n";
+        assert_eq!(left_out(text), [(3, 6, "; } }".to_owned()), (8, 9, "mod u ;".to_owned())]);
+        assert!(left_out("fn f() {}").is_empty());
+    }
+
+    #[test]
+    fn each_part_of_the_tool_moves_its_word() {
+        let (main, toml, lock) = ("fn main() { f(); }", "[features]\na = []\n", "name = \"x\"\nversion = \"1.0.0\"\n");
+        let k = tool_hash(main, toml, lock);
+        assert_eq!(tool_hash("// a comment\nfn main() {\n    f();\n}\n#[cfg(test)]\nmod tests {}\n", toml, lock), k);
+        assert_ne!(tool_hash("fn main() { g(); }", toml, lock), k);
+        assert_ne!(tool_hash(main, "[features]\nb = []\n", lock), k);
+        assert_ne!(tool_hash(main, toml, "name = \"x\"\nversion = \"1.0.1\"\n"), k);
     }
 }

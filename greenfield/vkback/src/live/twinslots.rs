@@ -10,18 +10,19 @@ use frame::d3d::ResourceDesc;
 use frame::objects::{Object, ResourceInfo};
 use frame::views::{VIEW_TAG, View};
 
-const HEAP: u64 = 0x70_0000_0000;
+/// Where the view heap [`setup`] makes starts.
+pub(super) const HEAP: u64 = 0x70_0000_0000;
 const SIZE: u32 = 64;
 const LIST: u64 = 0x6100_0000;
 const QUEUE: u64 = 0x6200_0000;
 /// A slot's words that are no view.
 const EMPTY: [u32; 3] = [0; 3];
 
-/// A live backend on a umem device of its own, with no title (also flatviews.rs's zero-check test).
+/// A live backend on a umem device of its own, with no title.
 pub(crate) fn setup() -> Live {
     let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
     let dir = std::env::temp_dir().join("vkback-twinslots");
-    let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
+    let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::probe_host().expect("host"));
     let cfg = crate::Config { tools, capture: dir, shaders: vec![], skip_upload: Default::default(), heap_slots: crate::layout::HEAP_SLOTS, heap_addrs: Default::default() };
     let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
     let be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem))).expect("backend");

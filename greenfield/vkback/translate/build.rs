@@ -15,10 +15,5 @@ fn main() {
         println!("cargo:rerun-if-changed={f}");
     }
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-    let mut h = srchash::Fnv::start();
-    h.part("main.rs", srchash::strip(&read("src/main.rs")).0.iter().map(String::as_str));
-    for f in ["Cargo.toml", "Cargo.lock"] {
-        h.part(f, [read(f).as_str()]);
-    }
-    println!("cargo:rustc-env=TRANSLATE_DIR_SOURCE_HASH={}", h.hex());
+    println!("cargo:rustc-env=TRANSLATE_DIR_SOURCE_HASH={}", srchash::tool_hash(&read("src/main.rs"), &read("Cargo.toml"), &read("Cargo.lock")));
 }

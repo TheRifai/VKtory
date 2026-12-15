@@ -94,3 +94,42 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
         u64::from(buffer.NumElements) * element,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::placed_view;
+
+    /// A placed buffer view names the same memory with the junk of its description and without.
+    #[test]
+    fn a_cleaned_view_names_the_same_memory() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        let mut named = 0;
+        for n in 0..20_000u32 {
+            let mut resource: [u32; 14] = std::array::from_fn(|_| next());
+            let mut desc: [u32; 16] = std::array::from_fn(|_| next());
+            // Every view dimension: a view of a buffer is read as a buffer view, whatever it says it is.
+            (resource[0], desc[1], desc[11]) = (1, n % 13, 0xd);
+            desc[0] %= 133;
+            for unordered in [false, true] {
+                // The 64-bit first element stays small: its product with the stride is no overflow test.
+                let union = if unordered { 2 } else { 4 };
+                (desc[union], desc[union + 1]) = (desc[union] >> 8, 0);
+                desc[union + 3] = if n % 2 == 0 { 0 } else { desc[union + 3] >> 20 };
+                let raw = placed_view(unordered, resource, desc, false);
+                let cleaned = placed_view(unordered, resource, desc, true);
+                assert_ne!(raw, cleaned);
+                let range = buffer_range(&raw);
+                named += u32::from(range.is_some());
+                assert_eq!(range, buffer_range(&cleaned), "unordered {unordered}: {desc:x?}");
+            }
+        }
+        assert!(named > 20_000, "{named}");
+    }
+}

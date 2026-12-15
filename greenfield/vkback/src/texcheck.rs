@@ -309,7 +309,8 @@ mod tests {
     #[ignore = "needs the GPU (umem device)"]
     fn texcheck_in_place_reads_a_gpu_only_view_on_the_gpu() {
         let mem = std::sync::Arc::new(umem::Memory::new(umem::Config { full_features: true, ..Default::default() }).expect("umem"));
-        let w = umem::reserve(Some(0x2b00_0000_0000), 256 << 20).expect("reserve");
+        // Below 2^45: umem makes no always-bound window at or above it.
+        let w = umem::reserve(Some(0x1b00_0000_0000), 256 << 20).expect("reserve");
         let pool = mem.create_pool(umem::Kind::GttCached, 64 << 20, 4 << 20).unwrap();
         let (cpu, gpu) = (w, w + (128 << 20));
         mem.pool_view(pool, 0, 64 << 10, cpu).unwrap();
@@ -319,7 +320,7 @@ mod tests {
             unsafe { ((cpu + i) as *mut u8).write_volatile((i * 7 + i / 512) as u8) };
         }
         let dir = std::env::temp_dir().join("vkback-texcheck");
-        let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::Host::probe().expect("host"));
+        let tools = crate::shader::Tools::live(None, dir.join("tr"), dir.join("none"), dir.join("none"), crate::shader::probe_host().expect("host"));
         let cfg = crate::Config { tools, capture: dir, shaders: vec![], skip_upload: Default::default(), heap_slots: crate::layout::HEAP_SLOTS, heap_addrs: Default::default() };
         let dev = crate::dev::Dev::from_umem(mem.clone()).expect("dev");
         let mut be = crate::VulkanBackend::with_dev(cfg, dev, Some(crate::tmem::TitleMemory::new(mem.clone()))).expect("backend");

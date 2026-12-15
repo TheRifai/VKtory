@@ -7,7 +7,8 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 # The dxil-spirv commit vkback's translations are tested with. A different commit changes the
-# SPIR-V; shader caches are keyed by the dxil-probe binary's hash, so they rebuild on their own.
+# SPIR-V; shader caches are keyed by the bytes of dxil-probe and of the library it loads, so they
+# rebuild on their own.
 DXIL_SPIRV_COMMIT=${DXIL_SPIRV_COMMIT:-b540c8a2484eecc7c2155994c806bbd8a8706f41}
 DEPS=$VKTORY_DATA/deps
 SRC=$DEPS/dxil-spirv

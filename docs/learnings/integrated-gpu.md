@@ -13,7 +13,7 @@ Nothing here says anything about the reference card's numbers.
 
 ### What was wrong
 
-`umem::Memory::new`, `vkback::Dev::new`, `vkback::shader::Host::probe`, `vk-mutprobe` and the
+`umem::Memory::new`, `vkback::Dev::new`, `vkback::shader::probe_host`, `vk-mutprobe` and the
 native GPU tests all chose the first `DISCRETE_GPU` and stopped with `no discrete GPU` when
 none existed. That rejection happened before any capability check: RADV on the APU offers
 sparse binding, sparse residency, capture replay and the opaque-FD export umem needs.

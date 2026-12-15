@@ -12,7 +12,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p victor
 [root.floor]
 "victory_core src/lib.rs" = 18
 "victory_formats src/lib.rs" = 49
-"victory_shader src/lib.rs" = 242
+"victory_shader src/lib.rs" = 264
 "victory_sites src/lib.rs" = 6
 "xtask src/main.rs" = 8
 
@@ -21,7 +21,7 @@ cmd = "cargo test -p victory-shader -p victory-formats -p victory-core -p victor
 dir = "."
 cmd = "cargo test -p victory-gpu --lib --locked"
 [gpu-lib.floor]
-"victory_gpu src/lib.rs" = 61
+"victory_gpu src/lib.rs" = 67
 
 # Explicit Proton check on Linux with vktory.conf. CI does not provision Proton.
 [loader-windows]
@@ -63,7 +63,7 @@ cmd = "xvfb-run -a cargo test -p vkback --lib --locked present::xcb::tests::real
 dir = "greenfield"
 cmd = "cargo test -p vkback --lib --locked -- --ignored --test-threads=1 --skip present::xcb --skip valdump --skip radv_does_not_hash_depth_bias --skip waitlog"
 [vkback-gpu.floor]
-"vkback src/lib.rs" = 11
+"vkback src/lib.rs" = 20
 
 # The fact premake::mark_key rests on, with Mesa's disk cache off: again after every Mesa update.
 [vkback-bias]

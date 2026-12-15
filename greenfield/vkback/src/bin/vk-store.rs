@@ -187,7 +187,7 @@ fn run_key() -> Result<RunKey, String> {
     // No default: the live renderer's is a path compiled into vkback-unix; the run scripts pass it.
     let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("VKB_DXIL_PROBE not set")?;
     // The card's translations, as the run's (vkback-unix).
-    let host = vkback::shader::Host::probe()?;
+    let host = vkback::shader::probe_host()?;
     let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe, host).map_err(|e| format!("no shader cache key: {e}"))?;
     Ok(RunKey { folder, translate_dir, probe, host })
 }
