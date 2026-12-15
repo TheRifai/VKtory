@@ -509,6 +509,7 @@ impl VulkanBackend {
             dispatches.push((self.detile.0, pc, n_all));
         }
         let mut visits = 0u64;
+        let overlap = dispatches.is_empty() && !runs.is_empty() && !pieces_apart(&pieces);
         let per_piece = if dispatches.is_empty() && !runs.is_empty() { words_per_piece(runs, &pieces, &mut visits) } else { vec![] };
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
         let mut byte_copies = Vec::with_capacity(bytes_runs.len());
@@ -562,6 +563,9 @@ impl VulkanBackend {
             pc[16..24].copy_from_slice(&rb_addr.to_le_bytes());
             pc[24..28].copy_from_slice(&((words.len() / 3) as u32).to_le_bytes());
             dispatches.push((self.detile.0, pc, (words.len() / 3) as u32));
+        }
+        if overlap {
+            self.note("texture pieces overlap: the split looked at every run for every piece", || format!("{address:#x}, {} pieces", pieces.len()));
         }
         Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
     }
@@ -877,11 +881,18 @@ pub(crate) struct RunSet {
     bytes: Vec<[u64; 3]>,
 }
 
+/// Whether the pieces (any order) do not overlap: what the one-pass search needs.
+fn pieces_apart(pieces: &[(u64, u64, u64)]) -> bool {
+    let mut v: Vec<(u64, u64)> = pieces.iter().map(|p| (p.0, p.1)).collect();
+    v.sort_unstable();
+    v.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
+}
+
 /// The word runs of a texture over several umem pieces, split at the pieces' edges: for each piece (in the order given) the
 /// runs inside it as (offset in the piece, linear offset, length) words, in run order. One pass over the runs: each run
 /// is looked up among the pieces (sorted by start, apart) and goes to every piece it touches. `visits` counts the
 /// (run, piece) pairs looked at: at most runs + pieces for runs that do not overlap (a run across an edge adds one),
-/// where a loop of every run for every piece looks at P x R.
+/// where a loop of every run for every piece looks at P x R. (`visits` is for the test; the game drops it.)
 fn words_per_piece(runs: &[[u64; 3]], pieces: &[(u64, u64, u64)], visits: &mut u64) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = vec![vec![]; pieces.len()];
     // The pieces by start (they come sorted from `gpu_fill_prepare`; sorted here if not). Pieces that overlap are not
@@ -1016,6 +1027,57 @@ mod tests {
         let mut v = 0;
         assert!(words_per_piece(&[[0, 0, 8]], &[], &mut v).is_empty());
         assert_eq!(v, 0);
+    }
+
+    /// A4: a piece of length 0, a run of length 0, and the pieces in any order (shuffled, not only reversed).
+    #[test]
+    fn empty_pieces_and_runs_and_shuffled_pieces_give_the_old_words() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m.max(1)
+        };
+        for case in 0..300 {
+            let mut pieces = vec![];
+            let mut at = next(10);
+            for _ in 0..(2 + next(6)) {
+                let len = if next(4) == 0 { 0 } else { 1 + next(120) };
+                pieces.push((at, len, 0x1000 + at));
+                at += len + next(30);
+            }
+            let mut runs: Vec<[u64; 3]> = vec![];
+            let (mut t, mut l) = (0u64, 0u64);
+            while t < at + 20 {
+                let n = if next(5) == 0 { 0 } else { 1 + next(60) };
+                runs.push([t, l, n]);
+                l += n;
+                t += n + next(15);
+            }
+            let want = words_per_piece_old(&runs, &pieces);
+            let mut v = 0;
+            assert_eq!(words_per_piece(&runs, &pieces, &mut v), want, "case {case} in order");
+            // The same pieces in a shuffled order: each piece's words are its own, whatever its place in the list.
+            let mut idx: Vec<usize> = (0..pieces.len()).collect();
+            for i in (1..idx.len()).rev() {
+                idx.swap(i, next(i as u64 + 1) as usize);
+            }
+            let shuffled: Vec<_> = idx.iter().map(|&i| pieces[i]).collect();
+            let got = words_per_piece(&runs, &shuffled, &mut v);
+            for (k, &i) in idx.iter().enumerate() {
+                assert_eq!(got[k], want[i], "case {case} shuffled");
+            }
+        }
+    }
+
+    /// The pieces' check: sorted and apart is what the search needs; touching is apart.
+    #[test]
+    fn pieces_apart_means_sorted_or_not_but_not_overlapping() {
+        assert!(pieces_apart(&[(0, 10, 1), (10, 5, 2), (30, 1, 3)]));
+        assert!(pieces_apart(&[(30, 1, 3), (0, 10, 1)]));
+        assert!(!pieces_apart(&[(0, 10, 1), (9, 5, 2)]));
+        assert!(pieces_apart(&[]));
     }
 
     /// Pieces that overlap (not what the caller gives) still give today's words.

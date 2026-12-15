@@ -79,9 +79,22 @@ pub(crate) fn retry_end_note(owed: bool, exit: Exit) -> Option<&'static str> {
         Exit::Written => Some("slot written at a retry (what it lacked is there now)"),
         Exit::Final(_) => Some("slot's retry ended without a view: its words are final (nothing written)"),
         Exit::Uncached => Some("slot's retry ended without a view: its words were uncached for a new write"),
+        // hold_new nulls the slot and writes it again once the GPU passed the batches before its image: not an end without a view.
+        Exit::Own(w) if w.starts_with("hold_new") => Some("slot's retry ended: held until the GPU passed the batches before its image (written after)"),
         Exit::Own(_) => Some("slot's retry ended without a view: another mechanism took the slot"),
         Exit::Retry => None,
     }
+}
+
+/// The wait a log line may name. A retry exit for another cause (not the source-gone path of this very write) names none:
+/// the stored wait is an old one. The end of a wait names the wait it ended.
+pub(crate) fn wait_to_name(set_by_this_write: bool, exit: Exit, entry: Option<(u64, u64, u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+    if exit == Exit::Retry && !set_by_this_write { None } else { entry }
+}
+
+/// The new words of a slot write, as the tail of a log line.
+pub(crate) fn words_text(w: [u32; 3]) -> String {
+    format!(" new words {:08x} {:08x} {:08x}", w[0], w[1], w[2])
 }
 
 /// What a slot waits for, as the tail of a log line (empty when unknown): the texture's address, format and size.
@@ -395,6 +408,7 @@ impl VulkanBackend {
                     if self.lazy_source_gone(id) {
                         if let Some(&(_, frame::texture::TexKey::Placed { address, .. })) = self.lazy.get(&id) {
                             self.slot_waits.insert(addr, (address, u64::from(rd.format), rd.width, u64::from(rd.height)));
+                            self.slot_wait_set = Some(addr);
                         }
                         self.write_null_slot(index);
                         return Exit::Retry;
@@ -592,7 +606,7 @@ impl VulkanBackend {
         }
     };
         let exit = body();
-        self.slot_exit(addr, known_index, exit);
+        self.slot_exit(addr, known_index, exit, words);
         self.stride_zeros_owed();
         self.stage_write_end();
     }
@@ -628,7 +642,8 @@ impl VulkanBackend {
 
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the
     /// words out of live's cache, or nothing.
-    fn slot_exit(&mut self, addr: u64, known_index: Option<u32>, exit: Exit) {
+    fn slot_exit(&mut self, addr: u64, known_index: Option<u32>, exit: Exit, words: [u32; 3]) {
+        let fresh = self.slot_wait_set.take() == Some(addr);
         // Written otherwise (or null for another cause): no longer a refused slot waiting for room.
         if !self.refused_slots.is_empty() && !matches!(exit, Exit::Own(w) if w.starts_with("refused_slots")) {
             self.refused_slots.done(addr);
@@ -639,7 +654,11 @@ impl VulkanBackend {
                     crate::tlcap::nulled(addr, None, self.frame_no);
                 }
                 let tries = self.slot_retry_fail_at(addr, known_index);
-                let wait = wait_text(self.slot_waits.get(&addr).copied());
+                let entry = self.slot_waits.get(&addr).copied();
+                if !fresh {
+                    self.slot_waits.remove(&addr);
+                }
+                let wait = wait_text(wait_to_name(fresh, exit, entry));
                 self.note("slot left null for a cause that can pass (written again later)", || format!("{addr:#x} (try {tries}){wait}"));
                 return;
             }
@@ -656,7 +675,7 @@ impl VulkanBackend {
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
         let owed = self.slot_retry_done_at(addr, known_index);
-        let wait = wait_text(if owed.is_some() { self.slot_waits.remove(&addr) } else { None });
+        let wait = wait_text(if owed.is_some() { self.slot_waits.remove(&addr) } else { None }) + &words_text(words);
         if let Some(tries) = owed
             && let Some(cat) = retry_end_note(true, exit)
         {
@@ -671,7 +690,8 @@ impl VulkanBackend {
     pub fn retry_dropped(&mut self, addr: u64, why: &str) {
         self.slot_retry_done(addr);
         self.refused_slots.done(addr);
-        self.note(why, || format!("{addr:#x}"));
+        let wait = wait_text(self.slot_waits.remove(&addr));
+        self.note(why, || format!("{addr:#x}{wait}"));
     }
 
     /// Before a slot is written (`write_view`): what it showed goes (its image, twin, copy of an
@@ -820,6 +840,33 @@ mod tests {
                 assert_ne!(x, y);
             }
         }
+    }
+
+    /// A1: a retry exit for another cause (not the source-gone path of this very write) names no wait: the entry is old.
+    #[test]
+    fn a_retry_for_another_cause_names_no_old_wait() {
+        let w = Some((0xd81600000u64, 99u64, 1024u64, 512u64));
+        assert_eq!(wait_to_name(false, Exit::Retry, w), None);
+        assert_eq!(wait_to_name(true, Exit::Retry, w), w);
+        // The end of a wait names the wait it ended.
+        assert_eq!(wait_to_name(false, Exit::Written, w), w);
+        assert_eq!(wait_to_name(false, Exit::Final("x"), w), w);
+        assert_eq!(wait_to_name(false, Exit::Retry, None), None);
+    }
+
+    /// A3: a slot taken by hold_new is written after: its end does not read as final.
+    #[test]
+    fn a_hold_new_end_does_not_read_as_final() {
+        let held = retry_end_note(true, Exit::Own("hold_new: uncached there")).unwrap();
+        let other = retry_end_note(true, Exit::Own("refused_slots: uncached")).unwrap();
+        assert_ne!(held, other);
+        assert!(held.contains("written after"), "{held}");
+        assert!(!held.contains("without a view"), "{held}");
+    }
+
+    #[test]
+    fn the_words_of_an_end_are_in_its_text() {
+        assert_eq!(words_text([0x1, 0xabc, 0xffff_ffff]), " new words 00000001 00000abc ffffffff");
     }
 
     #[test]
