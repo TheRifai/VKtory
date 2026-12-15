@@ -520,26 +520,39 @@ pub(crate) mod tap {
         }
     }
 
-    /// Events are kept while one of these lives.
-    pub(crate) struct Tap(());
+    /// Events are kept while one of these lives. In it: how far [`Tap::more`] has read.
+    pub(crate) struct Tap(std::cell::Cell<usize>);
 
     impl Tap {
         pub(crate) fn new() -> Tap {
-            TAPPED.lock().unwrap().0 += 1;
-            Tap(())
+            let mut t = TAPPED.lock().unwrap();
+            t.0 += 1;
+            Tap(std::cell::Cell::new(t.1.len()))
         }
 
         /// The events so far, of all tests' threads: kind, number, payload.
         pub(crate) fn events(&self) -> Vec<(u8, u64, Vec<u8>)> {
+            Self::read_from(0).0
+        }
+
+        /// The events since the last call (or since this was made).
+        pub(crate) fn more(&self) -> Vec<(u8, u64, Vec<u8>)> {
+            let (events, end) = Self::read_from(self.0.get());
+            self.0.set(end);
+            events
+        }
+
+        /// The events from byte `at` of those kept on, and where they end.
+        fn read_from(mut at: usize) -> (Vec<(u8, u64, Vec<u8>)>, usize) {
             super::flush();
             let bytes = &TAPPED.lock().unwrap().1;
-            let (mut at, mut out) = (0, Vec::new());
+            let mut out = Vec::new();
             while at < bytes.len() {
                 let len = u32::from_le_bytes(bytes[at + 9..at + 13].try_into().unwrap()) as usize;
                 out.push((bytes[at], u64::from_le_bytes(bytes[at + 1..at + 9].try_into().unwrap()), bytes[at + 13..at + 13 + len].to_vec()));
                 at += 13 + len;
             }
-            out
+            (out, at)
         }
     }
 
