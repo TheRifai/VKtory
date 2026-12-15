@@ -138,4 +138,5 @@ Runs: <scratch>/bisect/b1..b13 (bisect agent) and <scratch>/expfix/e1..e6, f1..f
 <scratch>/verify/run2.sh <abs run dir>`. Black config: BIN=cold/bin with the default STORE_WARM. Good config:
 `STORE_WARM=0` plus `VKB_SHADER_STORE=0`. For pre-run translations without the in-run store, run
 `int/store-warm.sh <run dir>` by hand first (VK_STORE=cold/bin/vk-store), then run2.sh with STORE_WARM=0 (b3, b4).
-Note: VKB_SHADER_STORE=0 in EXTRA_ENV also skips the warm step (store-warm.sh reads it).
+Note: VKB_SHADER_STORE=0 in EXTRA_ENV also skips the warm step (store-warm.sh reads it). Since 2026-12-15 play.sh
+then ends with 3 (`NOT WARMED:`) unless STORE_WARM=0 is set too.

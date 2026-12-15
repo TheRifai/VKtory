@@ -466,7 +466,9 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   `<run>/store-warm.txt` ends with `store warm: N stale of M (tr-<key>)`: of the M wanted shaders that have a
   container, N were not in the key's database before this warm step. After the run `<run>/warm-key.txt` compares
   the warm step's key with the one in vk.log (`shader cache tr-<key>`); on a mismatch play.sh prints
-  `COLD: warm key X != run key Y` and exits 3 (measure.sh still writes the report, with the COLD line on top).
+  `COLD: warm key X != run key Y` and exits 3. A warm step that failed or named no key prints `NOT WARMED: ...` and
+  exits 3 too. Both only where the run would have said 0 or 124; `STORE_WARM=0` is not checked and keeps the status,
+  so `VKB_SHADER_STORE=0` without `STORE_WARM=0` ends with 3. measure.sh still writes the report, with the line on top.
   By hand: `VKB_DXIL_PROBE=<probe> tools/store-warm.sh <bin dir>`.
 - **The key:** see "The translator key" above.
 - **Where:** `greenfield/vkback/src/bin/vk-store.rs`, `tools/store-warm.sh`, `tools/play.sh` (`warm_stale`,
@@ -600,8 +602,8 @@ stay on disk. The check covers the probe's resource binding map. See the [run se
   QUIT down ignored. Queue runs get INT (only QUIT is ignored there) and are stopped with TERM anyway. Test:
   `tools/test_play_signals.py`.
 - play.sh's status: the title's own; 124 when a limit ended the run (`RUN_SECS` after world entry, or no world within
-  `RUN_WAIT_SECS`; `<run>/run-secs.txt` says which); 3 when the run was cold (`<run>/warm-key.txt`) and would have said
-  0 or 124; 128+N after a signal, whatever else happened. log.txt's `EXIT` line has the title's own or 124 or 128+N,
+  `RUN_WAIT_SECS`; `<run>/run-secs.txt` says which); 3 when the run was cold (`COLD:`) or the warm step failed or named
+  no key (`NOT WARMED:`, `<run>/warm-key.txt`) and the run would have said 0 or 124 (`STORE_WARM=0` keeps 0); 128+N after a signal, whatever else happened. log.txt's `EXIT` line has the title's own or 124 or 128+N,
   never 3. Same test.
 - Each launch creates its own timestamped run directory with a unique suffix, including when two
   launches start in the same second. The directory name also identifies its pre-run save backup.

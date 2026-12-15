@@ -37,7 +37,9 @@
 #                   ends the run (see that file; HANG_CATCH_TEST=N, HANG_CATCH_WINEDBG=0); its lines: <run>/hangcatch.txt
 #   HANG_SCHED=1    also sample the title's threads with schedsamp.py (<run>/sched.txt)
 # The warm step's translator key and the run's are compared after the run (<run>/warm-key.txt): when they differ
-# the run was cold, a "COLD: warm key X != run key Y" line goes to stderr and the status is 3.
+# the run was cold, a "COLD: warm key X != run key Y" line goes to stderr and the status is 3. A warm step that
+# failed or named no key is "NOT WARMED: ..." and 3 too; STORE_WARM=0 is not checked and keeps the status (so
+# VKB_SHADER_STORE=0 without STORE_WARM=0, which leaves the warm step nothing to do, ends with 3).
 # F9 in the game window marks a moment: a "vkback mark N" line in vk.log and the frame as <run>/shot-markN.png.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
