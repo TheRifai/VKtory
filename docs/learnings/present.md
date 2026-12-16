@@ -11,7 +11,7 @@
   more. Details and numbers: "Pacing: vsync, full screen, VRR" below.
 - **Blit ring (2026-12-07, `VKB_BLIT_RING`, default 0 until its gate):** up to three blits in flight instead of one,
   so a frame finished while the previous blit still waits behind the GPU is shown instead of dropped. See "The blit
-  ring" below.
+  ring" below. With a lifted `VICTORY_FRAME_RATE` it goes on by itself.
 
 - **Frame rate (2026-12-15, `VICTORY_FRAME_RATE`, default off until its gate):** lifts the title's 30 fps limit.
   See "Lifting the title's 30 fps limit" below.
@@ -159,6 +159,13 @@ the executable.
   without any limit the start screens ran at about 1000 (gate run, 2026-12-16).
 - **Values:** `off`, `uncapped`, 31 to 240. **Only 40 and `uncapped` are to be gated.** `clock-only` (diagnostics builds) is the
   counter-check: our clock at 25 ms without the change, so the game must run too fast. Never play with it.
+- **The blit ring goes on with a lifted rate** (`tools/proton-run.sh` sets `VKB_BLIT_RING=1` and logs an INFO line). With one
+  slot, uncapped showed fewer frames than 30 fps mode: boat 24.0 of 35.2 made a second, prison 19.3 of 36.4. With the ring:
+  36.0 of 36.0 and 37.2 of 37.2 (2026-12-16, untimed runs). `VKB_BLIT_RING=0` set by hand is obeyed, with a WARN line. The
+  script reads the switch, not the loader: if the loader leaves the change out (another title build), the ring is still on.
+- **In 30 fps mode the game runs 7-10 % fast** (city, boat and prison, 2026-12-16). The title times its steps by when the GPU
+  has finished a frame, 25 to 45 ms apart here, and counts each step under 33.3 ms as 33.3 ms. With a lifted rate the
+  shortest step is 1 ms, and the game keeps real time.
 - **`VICTORY_CLOCK_LOG=1`** logs `title clocks` every 10 s: `wall_ms`, `game_ms`, `game_steps`, `unlimited_ms`, `frames`,
   `shortest_step_ms` and `world` (weekday, day, month, year, hours, minutes, seconds, milliseconds). Game speed is the growth
   of `game_ms` over the growth of `wall_ms`. A timer is milliseconds (u32), then its number of steps (u32). `game_ms`
