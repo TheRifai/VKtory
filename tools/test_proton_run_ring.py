@@ -17,6 +17,12 @@ WINE = '#!/bin/bash\necho "ring=${VKB_BLIT_RING-unset}"\n'
 GAMESCOPE = '#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done\nshift\nDISPLAY=:9 "$@"\n'
 
 
+def values(*kinds):
+    """The values of these kinds that the loader's own test reads too."""
+    lines = [line.split() for line in (TOOLS / "frame-rate-values.txt").read_text().splitlines() if line[0] != "#"]
+    return [value for kind, *of_kind in lines if kind in kinds for value in of_kind]
+
+
 class Ring(unittest.TestCase):
     def start(self, display=":9", **switches):
         """proton-run.sh's lines (stdout and stderr) with these switches set."""
@@ -40,7 +46,7 @@ class Ring(unittest.TestCase):
         return run.stdout.splitlines()
 
     def test_a_rate_the_title_keeps_changes_nothing(self):
-        for rate in (None, "", "off", "30", "241", "fast"):
+        for rate in (None, "", *values("kept", "refused")):
             switches = {} if rate is None else {"VICTORY_FRAME_RATE": rate}
             for ring in (None, "0", "1"):
                 given = {} if ring is None else {"VKB_BLIT_RING": ring}
@@ -48,7 +54,7 @@ class Ring(unittest.TestCase):
                     self.assertEqual(self.start(**switches, **given), [f"ring={ring or 'unset'}"])
 
     def test_a_lifted_rate_puts_the_ring_on_and_says_so_once(self):
-        for rate in ("31", "40", "240", "uncapped", "clock-only"):
+        for rate in values("lifted", "diagnostics"):
             for display in (":9", None):
                 with self.subTest(rate=rate, display=display):
                     line, ring = self.start(display, VICTORY_FRAME_RATE=rate)

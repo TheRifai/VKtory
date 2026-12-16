@@ -54,10 +54,28 @@ fn the_switch_takes_off_uncapped_and_rates_over_30() {
     assert_eq!(ask(Some("uncapped")), Ok(Mode::Uncapped));
     assert_eq!(ask(Some("40")), Ok(Mode::Rate(40)));
     assert_eq!(ask(Some("240")), Ok(Mode::Rate(240)));
-    for bad in ["", "0", "30", "241", "-40", "40.5", "on", "OFF"] {
-        assert!(ask(Some(bad)).is_err(), "{bad:?} was taken");
+    assert!(ask(Some("")).is_err());
+}
+
+#[test]
+fn the_loader_lifts_the_rates_that_the_start_script_puts_the_ring_on_for() {
+    let mut seen = 0;
+    for line in include_str!("../../../tools/frame-rate-values.txt").lines().filter(|l| !l.starts_with('#')) {
+        let (kind, values) = line.split_once(' ').unwrap();
+        for value in values.split(' ') {
+            let mode = FRAME_RATE.parse_raw(Ok(value.into()));
+            let right = match kind {
+                "kept" => mode == Ok(Mode::Title),
+                "lifted" => mode.as_ref().is_ok_and(|m| *m != Mode::Title),
+                "diagnostics" => mode.is_ok() == cfg!(feature = "diagnostics"),
+                "refused" => mode.is_err(),
+                _ => panic!("{kind}"),
+            };
+            assert!(right, "{value:?} must be {kind}, but is {mode:?}");
+            seen += 1;
+        }
     }
-    assert_eq!(ask(Some("clock-only")).is_ok(), cfg!(feature = "diagnostics"));
+    assert!(seen > 15, "only {seen} values");
 }
 
 #[test]

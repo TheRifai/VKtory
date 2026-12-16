@@ -66,9 +66,10 @@ fn parse(value: &str) -> Result<Mode, String> {
         "uncapped" => Ok(Mode::Uncapped),
         #[cfg(feature = "diagnostics")]
         "clock-only" => Ok(Mode::ClockOnly),
-        _ => value
-            .parse()
-            .ok()
+        // Plain digits only, as in tools/proton-run.sh: `parse` alone takes "040" and "+40" too.
+        _ => Some(value)
+            .filter(|v| v.starts_with(|c| matches!(c, '1'..='9')))
+            .and_then(|v| v.parse().ok())
             .filter(|rate| (31..=TOP_RATE).contains(rate))
             .map(Mode::Rate)
             .ok_or_else(|| "expected off, uncapped or 31..=240 (frames a second)".to_owned()),
