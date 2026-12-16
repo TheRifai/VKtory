@@ -19,6 +19,9 @@ pub struct Build {
     pub watchdog: &'static [Patch<'static>],
     /// The range allocator fixes, applied unless `VICTORY_ALLOC_LOCK=0` (victory-loader `hooks.rs`).
     pub range_allocator: Option<RangeAllocator>,
+    /// The title's frame rate and clocks (`VICTORY_FRAME_RATE`, `VICTORY_CLOCK_LOG`; victory-loader
+    /// `frame_rate.rs`).
+    pub frame_rate: Option<FrameRate>,
     /// Functions the diagnostics hook engine may count (`VICTORY_HOOKS`).
     pub sites: &'static [Site],
 }
@@ -59,6 +62,43 @@ impl RangeAllocator {
     /// The `call` site as a byte range, for overlap checks: (rva, length).
     pub fn call_range(&self) -> (usize, usize) {
         (self.call, self.call_bytes.len())
+    }
+}
+
+/// A stretch of code that must hold exactly `bytes` before anything in it is changed.
+#[derive(Debug)]
+pub struct Window {
+    pub what: &'static str,
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Where the title takes its frame rate and its clock's shortest step from, and its clocks (the change
+/// itself and why: victory-loader `frame_rate.rs`). Offsets are from the image base.
+#[derive(Debug)]
+pub struct FrameRate {
+    /// The two reads of the frame-rate setting that make the title's frame time. Each begins with a
+    /// six-byte load of the setting into eax.
+    pub reads: [Window; 2],
+    /// The test and read of the setting that make the rate of the shortest step, up to and with the
+    /// five-byte conversion of rax to a float.
+    pub step: Window,
+    /// The shortest step, in seconds (f32).
+    pub shortest_step: usize,
+    /// The game's timer: it stops in a pause, and its steps are kept between the shortest and 1/15 s.
+    /// Milliseconds (u32), then its number of steps (u32).
+    pub game_timer: usize,
+    /// As `game_timer`, with the measured time as its step, unlimited.
+    pub unlimited_timer: usize,
+    /// The world's date and time, eight u32: weekday, day, month, year, hours, minutes, seconds,
+    /// milliseconds.
+    pub world_clock: usize,
+}
+
+impl FrameRate {
+    /// All three stretches of code.
+    pub fn windows(&self) -> [&Window; 3] {
+        [&self.reads[0], &self.reads[1], &self.step]
     }
 }
 
@@ -165,6 +205,9 @@ mod tests {
             if let Some(r) = &b.range_allocator {
                 ranges.push((r.free_test.what, (r.free_test.rva, r.free_test.expect.len())));
                 ranges.push((r.call_what, r.call_range()));
+            }
+            if let Some(f) = &b.frame_rate {
+                ranges.extend(f.windows().map(|w| (w.what, (w.rva, w.bytes.len()))));
             }
             ranges.extend(b.sites.iter().map(|s| (s.name, (s.rva, s.displaced))));
             for (i, (name, r)) in ranges.iter().enumerate() {

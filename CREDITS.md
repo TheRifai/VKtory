@@ -37,6 +37,9 @@ fxceless (BC7 rotation in BCPack).
   found by Lightje and DecayingEagle (VIctory-xmem issue #142); adapted from VIctory-xmem
   `range_allocator.rs` by vMohammad24 (a8df01c) and VIctory-xmem-bazzite `alloc_race.rs` by
   HioShan (d5d4534), GPL-3.0.
+- Lifting the title's 30 fps limit (`VICTORY_FRAME_RATE`, `crates/victory-loader/src/frame_rate.rs`): the
+  three places in the title and the code written there from PengVIn `pengvin-loader` `frame_rate.rs`
+  (4789c53), GPL-3.0.
 - In-game performance panel (`greenfield/vkback/src/overlay.rs`): the idea and what it shows, and the font
   `overlay/font.rs` (the ASCII part of its `font.rs`, unchanged), from larp ("CNF", gamingwithhomie/larp,
   018661f), GPL-3.0-or-later.

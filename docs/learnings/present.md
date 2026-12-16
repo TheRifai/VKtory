@@ -11,7 +11,10 @@
   more. Details and numbers: "Pacing: vsync, full screen, VRR" below.
 - **Blit ring (2026-12-07, `VKB_BLIT_RING`, default 0 until its gate):** up to three blits in flight instead of one,
   so a frame finished while the previous blit still waits behind the GPU is shown instead of dropped. See "The blit
-  ring" below.
+  ring" below. With a lifted `VICTORY_FRAME_RATE` it goes on by itself.
+
+- **Frame rate (2026-12-15, `VICTORY_FRAME_RATE`, default off until its gate):** lifts the title's 30 fps limit.
+  See "Lifting the title's 30 fps limit" below.
 
 ## Earlier state (2026-11-27)
 
@@ -134,6 +137,43 @@ waits for its fence and writes the PPM on the renderer thread), not the window.
 - Overlay (compile line) frames did not occur in any present-scale run (stalls stay under the 200 ms threshold even with a
   cold RADV cache), so the overlay's compose over the filtered held copy was not seen on screen; the held copy itself is
   filled every frame (keep is on by default) and ran clean under VK_LAYER_KHRONOS_validation.
+
+## Lifting the title's 30 fps limit (2026-12-15)
+
+Code: `crates/victory-loader/src/frame_rate.rs` (the change of the title, `VICTORY_CLOCK_LOG`), victory-gpu `frame.rs`
+(`keep_interval`). Places and code from PengVIn (4789c53, GPL-3.0). Run in the city, the boat scene and the
+prison, and 30 minutes in the city (2026-12-16, untimed). Offsets are 1.0.2.1's, read in the executable.
+
+- **Our frame clock alone must not go faster.** *Solid* (read, and the title's own functions called in the test
+  `the_titles_clock_follows_real_time_only_with_the_change`): `+0x2226040` moves a timer by the frame's measured time,
+  kept between the shortest step (`+0x6849844`) and 1/15 s. The shortest step is 1/(frame-rate setting), 1/30 s. So 40
+  frames of 25 ms move the game 1.33 s in one second.
+- **The change:** the rate that the shortest step is made from (`+0x2241fd0`) becomes 1000, so the step is 1 ms. For a named
+  rate, the two reads of the setting that make the title's frame time (`+0x1e0fc62`, `+0x224359a`) give that rate.
+- **Our clock keeps the rate's interval itself.** The title takes its interval from a table of whole parts of the display's
+  rate (`+0x247ab10`): on our 60 Hz mode it would ask for 16.7 ms at 40 fps.
+- **What else follows the title's frame time:** its clean-up per frame (all at 30 fps, 0.7 of it at 40, half from 60), a
+  script query for the rate, and a limiter that only its menus and loading screens use.
+- **`uncapped` leaves the title's rate at 30:** the clean-up per frame stays as it is, so it can never fall behind, and scripts
+  are told 30. 40 is the consistent rate to play at; `uncapped` is for measuring. It still keeps 240 a second (4,167 us):
+  without any limit the start screens ran at about 1000 (gate run, 2026-12-16).
+- **Values:** `off`, `uncapped`, 31 to 240. **Only 40 and `uncapped` have been run.** `clock-only` (diagnostics builds) is the
+  counter-check: our clock at 25 ms without the change, so the game must run too fast. Never play with it.
+- **The blit ring goes on with a lifted rate** (`tools/proton-run.sh` sets `VKB_BLIT_RING=1` and logs an INFO line). With one
+  slot, uncapped showed fewer frames than 30 fps mode: boat 24.0 of 35.2 made a second, prison 19.5 of 36.4. With the ring:
+  36.0 of 36.0 and 37.2 of 37.2 (2026-12-16, untimed runs). `VKB_BLIT_RING=0` set by hand is obeyed, with a WARN line. The
+  script reads the switch, not the loader: if the loader leaves the change out (another title build), the ring is still on.
+- **In 30 fps mode the game runs 7-10 % fast** (one minute of city, boat and prison; 5.7 % over 30 minutes; 2026-12-16).
+  The title times its steps by when the GPU has finished a frame, 25 to 45 ms apart here, and counts each step under 33.3
+  ms as 33.3 ms. With a lifted rate the shortest step is 1 ms, and the game keeps real time.
+- **`VICTORY_CLOCK_LOG=1`** logs `title clocks` every 10 s: `wall_ms`, `game_ms`, `game_steps`, `unlimited_ms`, `frames`,
+  `shortest_step_ms` and `world` (weekday, day, month, year, hours, minutes, seconds, milliseconds). Game speed is the growth
+  of `game_ms` over the growth of `wall_ms`. A timer is milliseconds (u32), then its number of steps (u32). `game_ms`
+  (`+0xabbef40`) stops in a pause and slows in slow motion; `unlimited_ms` (`+0x74fa558`) does too, but without the shortest
+  and longest step. Cost: one thread that wakes every 10 s.
+- **30 minutes in the city:** `uncapped` against off, same plan: 32.7 against 28.3 frames shown a second, 0.62 % against
+  0.89 % of frames over 66.7 ms, game speed 0.993 against 1.057. It starts at about 38 a second and is near 29 in the evening.
+- **Not looked at:** game code that counts frames instead of time, sound against picture in cutscenes, a steady 60.
 
 ## Pacing: vsync, full screen, VRR (present-pacing, 2026-11-29/30)
 

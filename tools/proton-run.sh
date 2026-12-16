@@ -30,6 +30,22 @@ if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     exit "${rc:-1}"
 fi
 
+# With a lifted frame rate (the values of victory-loader's frame_rate.rs) one blit slot drops finished frames: the
+# blit ring goes on with it (vkback present/ring.rs). Set by hand, the ring's switch is obeyed.
+rate=${VICTORY_FRAME_RATE:-off} lifted=
+case "$rate" in
+    uncapped|clock-only) lifted=1 ;;
+    [1-9][0-9]|[1-9][0-9][0-9]) if [ "$rate" -ge 31 ] && [ "$rate" -le 240 ]; then lifted=1; fi ;;
+esac
+if [ -n "$lifted" ]; then
+    if [ -z "${VKB_BLIT_RING+set}" ]; then
+        export VKB_BLIT_RING=1
+        echo "INFO VICTORY_FRAME_RATE=$rate: VKB_BLIT_RING=1 goes with it, so that finished frames are shown"
+    elif [ "$VKB_BLIT_RING" = 0 ]; then
+        echo "WARN VICTORY_FRAME_RATE=$rate with VKB_BLIT_RING=0: many finished frames will be dropped, not shown" >&2
+    fi
+fi
+
 # The load_probe integration test needs a Windows DLL from a separate Cargo workspace.
 # Build it on the host in its own target dir, separate from the outer Cargo target directory.
 exe=${1:-}

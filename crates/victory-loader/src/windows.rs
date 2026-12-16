@@ -26,6 +26,7 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    frame_interval: Option<u32>,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -74,10 +75,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
-    let loaded = LoadedImage {
+    let mut loaded = LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
+        frame_interval: None,
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
@@ -95,6 +97,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: as above, and this is the executable.
         let applied = unsafe { crate::hooks::alloc_lock(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "range allocator fixes (VICTORY_ALLOC_LOCK, default on)");
+        // SAFETY: as above.
+        loaded.frame_interval =
+            unsafe { crate::frame_rate::start(loaded.base(), loaded.info.size_of_image as usize, &prepared.original_hash) };
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
@@ -207,6 +212,12 @@ impl LoadedImage {
     /// Parsed from the original image (imports, entry point, TLS callbacks).
     pub fn info(&self) -> &ImageInfo {
         &self.info
+    }
+
+    /// The interval our frame clock has to keep, in microseconds, when `VICTORY_FRAME_RATE` changed
+    /// the title's rate.
+    pub fn frame_interval(&self) -> Option<u32> {
+        self.frame_interval
     }
 
     /// Address of an export of the image, if it has one by that name.

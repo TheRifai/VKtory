@@ -1,0 +1,7 @@
+# Values of VICTORY_FRAME_RATE that the loader and proton-run.sh must read alike: a rate lifted without the blit ring
+# drops finished frames. Read by victory-loader's frame_rate_tests.rs and by test_proton_run_ring.py.
+# kept: the title's rate. lifted: a changed one. diagnostics: lifted, in diagnostics builds only. refused: no start.
+kept off
+lifted 31 40 99 100 240 uncapped
+diagnostics clock-only
+refused 0 30 241 1000 040 0040 +40 -40 40.5 4O 40fps on OFF Uncapped

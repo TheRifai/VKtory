@@ -80,6 +80,9 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    if let Some(us) = image.frame_interval() {
+        victory_gpu::frame::keep_interval(us);
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -179,6 +182,7 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    victory_loader::log_clocks(image.base(), &hash, victory_gpu::frame::current);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -60,13 +60,17 @@ fn run_validation(lookup: Option<&dyn Fn(&str) -> Result<String, VarError>>) -> 
     let own = validate_switch_list(&switches, lookup);
     let gpu = victory_gpu::validate_switches(lookup);
     #[cfg(windows)]
+    let loader = victory_loader::validate_switches(lookup);
+    #[cfg(not(windows))]
+    let loader: Result<(), String> = Ok(());
+    #[cfg(windows)]
     let umem = match lookup {
         Some(f) => crate::modules::umem::SO_PATH.check_with(f).map(|_| ()),
         None => crate::modules::umem::SO_PATH.read_env().map(|_| ()),
     };
     #[cfg(not(windows))]
     let umem: Result<(), String> = Ok(());
-    let errors: Vec<_> = [own, gpu, umem].into_iter().filter_map(Result::err).collect();
+    let errors: Vec<_> = [own, gpu, loader, umem].into_iter().filter_map(Result::err).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
@@ -112,6 +116,8 @@ mod tests {
             ("VICTORY_MAP_THREADS", "0"),
             ("VICTORY_PROCESS_PRIORITY", "high"),
             ("VICTORY_UMEM_SO", "   "),
+            ("VICTORY_FRAME_RATE", "30"),
+            ("VICTORY_CLOCK_LOG", "yes"),
         ]);
         #[cfg(all(windows, feature = "diagnostics"))]
         cases.push(("VICTORY_KEYS", "abc:Enter"));

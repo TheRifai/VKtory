@@ -1,5 +1,6 @@
 //! Compatibility hooks for known title builds, applied by default: the watchdog hooks always,
-//! the range allocator fixes unless `VICTORY_ALLOC_LOCK=0`.
+//! the range allocator fixes unless `VICTORY_ALLOC_LOCK=0`. (`VICTORY_FRAME_RATE`, off by default, is in
+//! `frame_rate.rs`.)
 //!
 //! The per-build facts (build keys, offsets, the bytes replaced) live in `victory-sites`, every
 //! fact about the title's binary in one crate. Every hook checks the build's hash and the exact
@@ -251,7 +252,7 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize 
 
 /// # Safety
 /// See `disarm_watchdog`.
-unsafe fn apply(base: usize, p: &Patch) -> bool {
+pub(crate) unsafe fn apply(base: usize, p: &Patch) -> bool {
     let at = (base + p.rva) as *mut u8;
     // SAFETY: the offset is inside the mapped .text of this exact build.
     let now = unsafe { std::slice::from_raw_parts(at, p.expect.len()) };
